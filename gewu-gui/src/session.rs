@@ -58,6 +58,7 @@ const STREAM_INTERVAL: Duration = Duration::from_millis(100);
 enum TabSource {
     Ask,
     Observer,
+    Child(u64),
 }
 
 /// A frame forwarded from a tab's ask or observer stream; `None` marks the
@@ -242,14 +243,37 @@ pub struct GuiSession {
     tab_tx: Option<mpsc::UnboundedSender<TabEvent>>,
     /// Replies produced by background plugin requests. They are written from
     /// the connection loop so the WebSocket sink has one owner.
-    out_tx: Option<mpsc::UnboundedSender<ServerMsg>>,
+    out_tx: Option<mpsc::UnboundedSender<Deferred>>,
+}
+
+enum Deferred {
+    Browser(ServerMsg),
+    Children {
+        tab: u64,
+        owner: String,
+        cursor: Option<i64>,
+        result: gewu_client::Result<serde_json::Value>,
+    },
+    ChildWatch {
+        tab: u64,
+        generation: u64,
+        result: gewu_client::Result<(Client, AskStream)>,
+    },
+    ChildPage {
+        tab: u64,
+        generation: u64,
+        period: String,
+        upper: i64,
+        cursor: i64,
+        result: gewu_client::Result<serde_json::Value>,
+    },
 }
 
 enum Incoming {
     Socket(Option<Result<Message, axum::Error>>),
     Tab(Option<TabEvent>),
     Update(bool),
-    Out(Option<ServerMsg>),
+    Out(Option<Deferred>),
 }
 
 impl GuiSession {
@@ -405,7 +429,7 @@ impl GuiSession {
         // Keep a sender alive so `tab_rx.recv()` only yields real events.
         let _tab_keepalive = tab_tx.clone();
         self.tab_tx = Some(tab_tx.clone());
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMsg>();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Deferred>();
         self.out_tx = Some(out_tx);
 
         match self.admin.ping().await {
@@ -440,7 +464,7 @@ impl GuiSession {
                     tab.workspace = info.active_workspace;
                 }
             }
-            if let Err(e) = self.observe(id, session_id, true).await {
+            if let Err(e) = self.observe(id, session_id).await {
                 warn!("failed to restore observer for tab {id}: {e}");
             }
         }
@@ -494,7 +518,9 @@ impl GuiSession {
                     }
                 }
                 Incoming::Out(Some(message)) => {
-                    send_msg(&mut sender, &message).await?;
+                    if let Err(error) = self.handle_deferred(message, &mut sender).await {
+                        self.send_error(&mut sender, error.to_string()).await?;
+                    }
                 }
                 Incoming::Out(None) => break,
                 Incoming::Update(true) => {
@@ -745,6 +771,10 @@ impl GuiSession {
     }
 
     async fn refresh_tree_cache(&mut self) -> Result<()> {
+        if self.workspace.active_tab().parent_session_id.is_some() {
+            self.file_cache.clear();
+            return Ok(());
+        }
         if self
             .workspace
             .tab(self.workspace.active_id())
@@ -846,6 +876,11 @@ impl GuiSession {
             .workspace
             .tab(tab_id)
             .ok_or_else(|| ClientError::Protocol(format!("unknown tab {tab_id}")))?;
+        if tab.parent_session_id.is_some() {
+            return Err(ClientError::Protocol(
+                "child views use owner-scoped task controls".into(),
+            ));
+        }
         let session_id = tab.model.session_id.clone();
         let workspace = tab.workspace.clone();
         self.ensure_client(tab_id).await?;
@@ -908,7 +943,7 @@ impl GuiSession {
         Ok(())
     }
 
-    async fn observe(&mut self, tab_id: u64, session_id: String, restore: bool) -> Result<()> {
+    async fn observe(&mut self, tab_id: u64, session_id: String) -> Result<()> {
         let observer = self
             .endpoint
             .connect_with_token(self.server_token.as_deref())
@@ -916,21 +951,7 @@ impl GuiSession {
         let mut stream = observer.watch_session(session_id).await?;
         let tx = self.tab_tx.clone().expect("running event loop");
         let task = tokio::spawn(async move {
-            let mut first = true;
             while let Some(frame) = stream.next_frame().await {
-                // After our own turn finishes, the local model already has
-                // every event. Do not replace it with an idle snapshot and
-                // shift block indices by discarding connection-local notes.
-                let skip = first
-                    && !restore
-                    && matches!(
-                        &frame,
-                        Ok(ServerMessage::SessionSnapshot { busy: false, .. })
-                    );
-                first = false;
-                if skip {
-                    continue;
-                }
                 if tx
                     .send(TabEvent {
                         tab_id,
@@ -957,6 +978,12 @@ impl GuiSession {
     /// On focusing a tab: make sure it has a connection and refresh usage.
     async fn activate_active(&mut self, sender: &mut Sender) -> Result<()> {
         let tab_id = self.workspace.active_id();
+        if self.workspace.active_tab().parent_session_id.is_some() {
+            if !self.conns.get(&tab_id).is_some_and(|c| c.observing) {
+                self.observe_child(tab_id).await?;
+            }
+            return self.send_status(sender).await;
+        }
         let Some(session_id) = self
             .workspace
             .tab(tab_id)
@@ -977,7 +1004,7 @@ impl GuiSession {
         }
 
         if !self.conns.get(&tab_id).is_some_and(|conn| conn.observing) {
-            if let Err(error) = self.observe(tab_id, session_id.clone(), true).await {
+            if let Err(error) = self.observe(tab_id, session_id.clone()).await {
                 self.workspace
                     .tab_mut(tab_id)
                     .expect("active tab")
@@ -1008,6 +1035,13 @@ impl GuiSession {
 
     /// Refresh a tab's context usage after an ask, silently on failure.
     async fn refresh_usage(&mut self, tab_id: u64) {
+        if self
+            .workspace
+            .tab(tab_id)
+            .is_some_and(|t| t.parent_session_id.is_some())
+        {
+            return;
+        }
         let Some(client) = self.client(tab_id) else {
             return;
         };
@@ -1027,13 +1061,402 @@ impl GuiSession {
         }
     }
 
+    /// Fetch one bounded page of child summaries so rows carry their titles.
+    async fn load_children(&mut self, tab: u64, cursor: Option<i64>) -> Result<()> {
+        let view = self
+            .workspace
+            .tab(tab)
+            .filter(|view| view.parent_session_id.is_none())
+            .context("child summaries require a parent view")?;
+        let owner = view
+            .model
+            .session_id
+            .clone()
+            .context("parent has no session")?;
+        let client = self.admin_client().await?;
+        let out = self
+            .out_tx
+            .clone()
+            .context("GUI reply channel unavailable")?;
+        tokio::spawn(async move {
+            let result = client
+                .observe(&owner, gewu_protocol::Observation::Subagents { cursor })
+                .await;
+            let _ = out.send(Deferred::Children {
+                tab,
+                owner,
+                cursor,
+                result,
+            });
+        });
+        Ok(())
+    }
+
+    async fn open_child(
+        &mut self,
+        parent: u64,
+        child_id: String,
+        sender: &mut Sender,
+    ) -> Result<()> {
+        let tab = self
+            .workspace
+            .tab_mut(parent)
+            .context("unknown parent view")?;
+        if tab.parent_session_id.is_some() {
+            return self
+                .send_error(sender, "open children from their parent session")
+                .await;
+        }
+        let owner = tab
+            .model
+            .session_id
+            .clone()
+            .context("parent has no session")?;
+        let workspace = tab.workspace.clone();
+        let profile = tab
+            .children
+            .iter()
+            .find(|c| c.session_id == child_id)
+            .map(|c| c.profile.clone())
+            .unwrap_or_else(|| "child".into());
+        let known = tab
+            .children
+            .iter()
+            .any(|c| c.session_id == child_id && !c.title.trim().is_empty());
+        if !known {
+            self.load_children(parent, None).await?;
+        }
+        let tab = self.workspace.tab_mut(parent).expect("parent tab");
+        if !tab.children.iter().any(|c| c.session_id == child_id) {
+            tab.children.push(gewu_protocol::SubagentSummary {
+                session_id: child_id.clone(),
+                profile: profile.clone(),
+                model: None,
+                title: String::new(),
+            });
+        }
+        let existing = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|t| {
+                t.parent_session_id.as_deref() == Some(&owner)
+                    && t.model.session_id.as_deref() == Some(&child_id)
+            })
+            .map(|t| t.id);
+        let id = if let Some(id) = existing {
+            self.workspace.switch_to_id(id);
+            id
+        } else {
+            let id = self.workspace.open_blank_in_workspace(workspace);
+            let tab = self.workspace.tab_mut(id).expect("opened");
+            tab.parent_session_id = Some(owner);
+            tab.model.set_session(Some(child_id));
+            tab.agent = profile;
+            tab.child = Some(Default::default());
+            id
+        };
+        if !self.conns.get(&id).is_some_and(|c| c.observing) {
+            self.observe_child(id).await?;
+        }
+        self.send_active_full(sender).await
+    }
+
+    async fn return_parent(&mut self, tab: u64, sender: &mut Sender) -> Result<()> {
+        let owner = self
+            .workspace
+            .tab(tab)
+            .and_then(|t| t.parent_session_id.as_ref())
+            .context("not a child view")?;
+        let parent = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|t| t.parent_session_id.is_none() && t.model.session_id.as_ref() == Some(owner))
+            .map(|t| t.id)
+            .context("parent is no longer open")?;
+        self.workspace.switch_to_id(parent);
+        self.refresh_tree_cache().await?;
+        self.send_active_full(sender).await?;
+        self.activate_active(sender).await
+    }
+
+    async fn detach_child(&mut self, tab: u64) {
+        if let Some(mut conn) = self.conns.remove(&tab) {
+            if let Some(task) = conn.task.take() {
+                task.abort();
+            }
+            if let Some(observer) = conn.observer.take() {
+                observer.close().await;
+            }
+        }
+    }
+
+    async fn observe_child(&mut self, tab: u64) -> Result<()> {
+        self.detach_child(tab).await;
+        let view = self.workspace.tab_mut(tab).context("unknown child view")?;
+        let owner = view.parent_session_id.clone().context("not a child view")?;
+        let id = view.model.session_id.clone().context("unknown child")?;
+        let history = view.child.as_mut().context("missing child history")?;
+        history.generation += 1;
+        history.connecting = true;
+        history.error = None;
+        history.loading = false;
+        let generation = history.generation;
+        self.conns.entry(tab).or_default().observing = true;
+        let endpoint = self.endpoint.clone();
+        let token = self.server_token.clone();
+        let out = self
+            .out_tx
+            .clone()
+            .context("GUI reply channel unavailable")?;
+        let task = tokio::spawn(async move {
+            let result = async {
+                let client = endpoint.connect_with_token(token.as_deref()).await?;
+                let stream = client.watch_task(&owner, &id).await?;
+                Ok((client, stream))
+            }
+            .await;
+            let _ = out.send(Deferred::ChildWatch {
+                tab,
+                generation,
+                result,
+            });
+        });
+        self.conns.entry(tab).or_default().task = Some(task);
+        Ok(())
+    }
+
+    async fn load_child_history(&mut self, tab: u64, automatic: bool) -> Result<()> {
+        let view = self.workspace.tab_mut(tab).context("unknown child view")?;
+        let owner = view.parent_session_id.clone().context("not a child view")?;
+        let id = view.model.session_id.clone().context("unknown child")?;
+        let history = view.child.as_mut().context("missing child history")?;
+        let snapshot = history
+            .snapshot
+            .as_ref()
+            .context("child snapshot not ready")?;
+        let Some(cursor) = snapshot.next_cursor else {
+            return Ok(());
+        };
+        if history.loading {
+            return Ok(());
+        }
+        if automatic && history.join_budget == 0 {
+            return Ok(());
+        }
+        if automatic {
+            history.join_budget -= 1;
+        }
+        history.loading = true;
+        let (generation, period, upper) = (
+            history.generation,
+            snapshot.period_id.clone(),
+            snapshot.history_upper,
+        );
+        let client = self.admin_client().await?;
+        let out = self
+            .out_tx
+            .clone()
+            .context("GUI reply channel unavailable")?;
+        tokio::spawn(async move {
+            let result = client
+                .observe(
+                    &owner,
+                    gewu_protocol::Observation::Subagent {
+                        child_session_id: id,
+                        cursor: Some(cursor),
+                        upper_bound: Some(upper),
+                    },
+                )
+                .await;
+            let _ = out.send(Deferred::ChildPage {
+                tab,
+                generation,
+                period,
+                upper,
+                cursor,
+                result,
+            });
+        });
+        Ok(())
+    }
+
+    async fn handle_deferred(&mut self, reply: Deferred, sender: &mut Sender) -> Result<()> {
+        match reply {
+            Deferred::Browser(message) => send_msg(sender, &message).await?,
+            Deferred::Children {
+                tab,
+                owner,
+                cursor,
+                result,
+            } => {
+                let Some(view) = self.workspace.tab_mut(tab).filter(|t| {
+                    t.model.session_id.as_deref() == Some(&owner) && t.parent_session_id.is_none()
+                }) else {
+                    return Ok(());
+                };
+                let value = result?;
+                let children: Vec<gewu_protocol::SubagentSummary> =
+                    serde_json::from_value(value["agents"].clone())?;
+                for child in children {
+                    if let Some(existing) = view
+                        .children
+                        .iter_mut()
+                        .find(|c| c.session_id == child.session_id)
+                    {
+                        *existing = child;
+                    } else {
+                        view.children.push(child);
+                    }
+                }
+                if cursor.is_none() || view.next_child_cursor == cursor {
+                    view.next_child_cursor = value["next_cursor"].as_i64();
+                }
+                self.send_tabs(sender).await?;
+            }
+            Deferred::ChildWatch {
+                tab,
+                generation,
+                result,
+            } => {
+                if self
+                    .workspace
+                    .tab(tab)
+                    .and_then(|t| t.child.as_ref())
+                    .is_none_or(|h| h.generation != generation)
+                {
+                    if let Ok((client, _)) = result {
+                        client.close().await;
+                    }
+                    return Ok(());
+                }
+                match result {
+                    Ok((client, mut stream)) => {
+                        let tx = self.tab_tx.clone().context("GUI tab channel unavailable")?;
+                        let task = tokio::spawn(async move {
+                            while let Some(frame) = stream.next_frame().await {
+                                if tx
+                                    .send(TabEvent {
+                                        tab_id: tab,
+                                        frame: Some(frame),
+                                        source: TabSource::Child(generation),
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            let _ = tx.send(TabEvent {
+                                tab_id: tab,
+                                frame: None,
+                                source: TabSource::Child(generation),
+                            });
+                        });
+                        let conn = self.conns.entry(tab).or_default();
+                        conn.observer = Some(client);
+                        conn.task = Some(task);
+                    }
+                    Err(error) => {
+                        let history = self.workspace.tab_mut(tab).unwrap().child.as_mut().unwrap();
+                        history.connecting = false;
+                        history.error = Some(error.to_string());
+                        self.conns.entry(tab).or_default().observing = false;
+                        self.send_after_tab_change(tab, sender).await?;
+                    }
+                }
+            }
+            Deferred::ChildPage {
+                tab,
+                generation,
+                period,
+                upper,
+                cursor,
+                result,
+            } => {
+                let Some(view) = self.workspace.tab_mut(tab) else {
+                    return Ok(());
+                };
+                if !view.child_page(generation, &period, upper, cursor, result)? {
+                    return Ok(());
+                }
+                let joining = view.child.as_ref().unwrap().join_until.is_some();
+                if self.workspace.active_id() == tab {
+                    let view = self.workspace.tab(tab).unwrap();
+                    send_msg(
+                        sender,
+                        &ServerMsg::TranscriptMerge {
+                            html: view::transcript_html(view),
+                        },
+                    )
+                    .await?;
+                }
+                if joining {
+                    self.load_child_history(tab, true).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_client(
         &mut self,
         msg: ClientMsg,
         sender: &mut Sender,
         tab_tx: &mpsc::UnboundedSender<TabEvent>,
     ) -> Result<()> {
+        let generic_tab = match &msg {
+            ClientMsg::Ask { tab, .. }
+            | ClientMsg::Interrupt { tab }
+            | ClientMsg::SwitchAgent { tab, .. }
+            | ClientMsg::SwitchModel { tab, .. }
+            | ClientMsg::SwitchReasoningEffort { tab, .. }
+            | ClientMsg::SwitchWorkspace { tab, .. }
+            | ClientMsg::AddWorkspace { tab, .. }
+            | ClientMsg::RevertChat { tab, .. }
+            | ClientMsg::AnswerQuestion { tab, .. }
+            | ClientMsg::RejectQuestion { tab, .. }
+            | ClientMsg::Plugin { tab, .. }
+            | ClientMsg::Workflow { tab, .. }
+            | ClientMsg::LoadChildren { tab, .. }
+            | ClientMsg::BashDetach { tab, .. } => Some(*tab),
+            ClientMsg::ReadFile { .. }
+            | ClientMsg::ToggleDir { .. }
+            | ClientMsg::RefreshTree
+            | ClientMsg::Download { .. }
+            | ClientMsg::PreviewFile { .. }
+            | ClientMsg::UploadFiles { .. }
+            | ClientMsg::AttachFiles { .. } => Some(self.workspace.active_id()),
+            _ => None,
+        };
+        if generic_tab.is_some_and(|id| {
+            self.workspace
+                .tab(id)
+                .is_some_and(|t| t.parent_session_id.is_some())
+        }) {
+            return self
+                .send_error(
+                    sender,
+                    "this action is unavailable in a child view; use task follow-up or Stop task",
+                )
+                .await;
+        }
         match msg {
+            ClientMsg::OpenChild {
+                tab,
+                child_session_id,
+            } => self.open_child(tab, child_session_id, sender).await?,
+            ClientMsg::LoadChildren { tab, cursor } => self.load_children(tab, cursor).await?,
+            ClientMsg::ReturnParent { tab } => self.return_parent(tab, sender).await?,
+            ClientMsg::RetryChild { tab } => {
+                if self
+                    .workspace
+                    .tab(tab)
+                    .is_some_and(|t| t.parent_session_id.is_some())
+                {
+                    self.observe_child(tab).await?;
+                }
+            }
             ClientMsg::Workflow {
                 tab,
                 request,
@@ -1102,12 +1525,12 @@ impl GuiSession {
                             Ok(result) => (Some(result), None),
                             Err(error) => (None, Some(error.to_string())),
                         };
-                        let _ = out.send(ServerMsg::Plugin {
+                        let _ = out.send(Deferred::Browser(ServerMsg::Plugin {
                             request,
                             result,
                             error,
                             session_id,
-                        });
+                        }));
                     });
                     return Ok(());
                 }
@@ -1635,6 +2058,163 @@ impl GuiSession {
                 self.send_active_full(sender).await?;
                 self.activate_active(sender).await?;
             }
+            ClientMsg::Task {
+                tab,
+                request,
+                action,
+            } => {
+                let view = self.workspace.tab(tab).context("unknown child view")?;
+                let owner = view
+                    .parent_session_id
+                    .clone()
+                    .context("task controls require a child view")?;
+                let id = view.model.session_id.as_deref().context("unknown child")?;
+                let permitted = view.child_available()
+                    && match &action {
+                        gewu_protocol::TaskAction::Submit { request, .. } => {
+                            request.task_id.as_deref() == Some(id)
+                                && request.subagent_type == view.agent
+                        }
+                        gewu_protocol::TaskAction::Cancel { task_id } => task_id == id,
+                        _ => false,
+                    };
+                if !permitted {
+                    return send_msg(
+                        sender,
+                        &ServerMsg::TaskReply {
+                            tab,
+                            request,
+                            accepted: false,
+                            error: Some("task control unavailable in this view".into()),
+                        },
+                    )
+                    .await;
+                }
+                let endpoint = self.endpoint.clone();
+                let token = self.server_token.clone();
+                let out = self
+                    .out_tx
+                    .clone()
+                    .context("GUI reply channel unavailable")?;
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = endpoint.connect_with_token(token.as_deref()).await?;
+                        let result = client.task(&owner, action).await;
+                        client.close().await;
+                        result
+                    }
+                    .await;
+                    let error = result.as_ref().err().map(ToString::to_string);
+                    let _ = out.send(Deferred::Browser(ServerMsg::TaskReply {
+                        tab,
+                        request,
+                        accepted: result.is_ok(),
+                        error,
+                    }));
+                });
+            }
+            ClientMsg::BashDetach { tab, invocation_id } => {
+                self.ensure_client(tab).await?;
+                let owner = self
+                    .workspace
+                    .tab(tab)
+                    .and_then(|tab| tab.model.session_id.clone())
+                    .ok_or_else(|| anyhow::anyhow!("unknown session"))?;
+                let result = self
+                    .client(tab)
+                    .expect("ensured")
+                    .detach_bash(&owner, &invocation_id)
+                    .await;
+                send_msg(
+                    sender,
+                    &ServerMsg::BashDetached {
+                        tab,
+                        invocation_id: invocation_id.clone(),
+                    },
+                )
+                .await?;
+                match result {
+                    Ok(result) => {
+                        if let Some(tab) = self.workspace.tab_mut(tab) {
+                            let event = match result.job_id {
+                                Some(id) => AgentEvent::ToolLinked {
+                                    invocation_id,
+                                    link: gewu_protocol::ExecutionLink::BashJob(id),
+                                },
+                                None => AgentEvent::BashForegroundEnded { invocation_id },
+                            };
+                            tab.model.apply_event(&event);
+                        }
+                        self.send_after_tab_change(tab, sender).await?;
+                    }
+                    Err(error) => self.send_error(sender, error.to_string()).await?,
+                }
+            }
+            ClientMsg::Observe {
+                tab,
+                session_id,
+                request,
+                query,
+            } => {
+                let tab = if let Some(owner) = session_id {
+                    let tab = self
+                        .workspace
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.model.session_id.as_deref() == Some(&owner))
+                        .map(|tab| tab.id)
+                        .ok_or_else(|| anyhow::anyhow!("session is no longer open"))?;
+                    self.workspace.switch_to_id(tab);
+                    self.refresh_tree_cache().await?;
+                    self.send_active_full(sender).await?;
+                    tab
+                } else {
+                    tab.ok_or_else(|| anyhow::anyhow!("tab is required"))?
+                };
+                let owner = self
+                    .workspace
+                    .tab(tab)
+                    .and_then(|tab| tab.model.session_id.clone())
+                    .ok_or_else(|| anyhow::anyhow!("unknown session"))?;
+                if !matches!(query, gewu_protocol::Observation::Bash { .. }) {
+                    return self
+                        .send_error(sender, "use child navigation for subagent views")
+                        .await;
+                }
+                if self
+                    .workspace
+                    .tab(tab)
+                    .is_some_and(|t| t.parent_session_id.is_some())
+                {
+                    return self
+                        .send_error(
+                            sender,
+                            "individual Bash controls are unavailable in child views",
+                        )
+                        .await;
+                }
+                // Reads use their own connection, never replacing the parent's stream.
+                let reader = self
+                    .endpoint
+                    .connect_with_token(self.server_token.as_deref())
+                    .await?;
+                let result = reader.observe(&owner, query.clone()).await;
+                reader.close().await;
+                let value = result.unwrap_or_else(
+                    |error| serde_json::json!({"status":"unavailable","error":error.to_string()}),
+                );
+                let follow = crate::observation::follows(&value);
+                send_msg(
+                    sender,
+                    &ServerMsg::Observation {
+                        tab,
+                        request,
+                        html: crate::observation::render(&query, &value),
+                        follow,
+                    },
+                )
+                .await?;
+            }
             ClientMsg::CloseWorkspace { workspace } => {
                 let active = self.workspace.active_id();
                 let ids: Vec<_> = self
@@ -1755,6 +2335,16 @@ impl GuiSession {
                     None
                 };
                 let Some((start, end)) = page else {
+                    if self.workspace.active_id() == tab
+                        && let Some(view) = self
+                            .workspace
+                            .tab_mut(tab)
+                            .filter(|t| t.parent_session_id.is_some())
+                    {
+                        view.follow = false;
+                        self.load_child_history(tab, false).await?;
+                        return Ok(());
+                    }
                     // Already at the beginning (or the tab switched under the
                     // click): a full render re-syncs the browser.
                     return self.send_transcript(sender).await;
@@ -1773,6 +2363,10 @@ impl GuiSession {
                 }
             }
             ClientMsg::Refresh => {
+                let tab = self.workspace.active_id();
+                if self.workspace.active_tab().parent_session_id.is_some() {
+                    self.observe_child(tab).await?;
+                }
                 self.send_active_full(sender).await?;
             }
             ClientMsg::ToggleDir { path } => {
@@ -2139,7 +2733,48 @@ impl GuiSession {
 
     /// Close the view, not the saved conversation.
     async fn close_tab(&mut self, tab_id: u64) -> Result<()> {
+        if let Some(owner) = self
+            .workspace
+            .tab(tab_id)
+            .and_then(|t| t.parent_session_id.clone())
+        {
+            let active = self.workspace.active_id() == tab_id;
+            self.detach_child(tab_id).await;
+            self.workspace.close(tab_id);
+            if active
+                && let Some(parent) = self
+                    .workspace
+                    .tabs
+                    .iter()
+                    .find(|t| t.model.session_id.as_deref() == Some(&owner))
+                    .map(|t| t.id)
+            {
+                self.workspace.switch_to_id(parent);
+            }
+            self.ensure_blank_tab();
+            return Ok(());
+        }
         self.stop_tab(tab_id).await?;
+
+        // Closing a parent releases its open child views; the stored
+        // conversations stay untouched.
+        let session_id = self
+            .workspace
+            .tab(tab_id)
+            .and_then(|tab| tab.model.session_id.clone());
+        if let Some(session_id) = session_id {
+            let children: Vec<_> = self
+                .workspace
+                .tabs
+                .iter()
+                .filter(|t| t.parent_session_id.as_deref() == Some(&session_id))
+                .map(|t| t.id)
+                .collect();
+            for child in children {
+                self.detach_child(child).await;
+                self.workspace.close(child);
+            }
+        }
 
         self.workspace.close(tab_id);
         self.ensure_blank_tab();
@@ -2162,7 +2797,7 @@ impl GuiSession {
         {
             self.admin_client()
                 .await?
-                .interrupt_session(&session_id)
+                .close_session(&session_id)
                 .await?;
         }
         if let Some(mut conn) = self.conns.remove(&tab_id) {
@@ -2193,6 +2828,15 @@ impl GuiSession {
     }
 
     async fn handle_tab_event(&mut self, event: TabEvent, sender: &mut Sender) -> Result<()> {
+        if let TabSource::Child(generation) = event.source
+            && self
+                .workspace
+                .tab(event.tab_id)
+                .and_then(|t| t.child.as_ref())
+                .is_none_or(|h| h.generation != generation)
+        {
+            return Ok(());
+        }
         let active_id = self.workspace.active_id();
         let mut update = TabUpdate::None;
         let mut terminal = false;
@@ -2218,6 +2862,7 @@ impl GuiSession {
         // Run id to refresh in the zoom panel after this event.
         let mut zoom_run = None;
         let mut workflow_completions: Vec<ServerMsg> = Vec::new();
+        let mut bash_updates: Vec<(String, bool, Vec<gewu_protocol::BashJobSummary>)> = Vec::new();
         // Decide the throttle before borrowing the tab below.
         let stream_due = self.stream_update_due(event.tab_id);
 
@@ -2226,10 +2871,67 @@ impl GuiSession {
                 return Ok(()); // tab closed mid-ask; drop late frames
             };
             let before = tab.model.blocks.len();
+            let replay_index = if let Some(history) = &mut tab.child
+                && let Some(Ok(
+                    frame @ (ServerMessage::Event { .. }
+                    | ServerMessage::Result { .. }
+                    | ServerMessage::Error { .. }),
+                )) = &event.frame
+            {
+                let index = history.frames.len();
+                history.frames.push(frame.clone());
+                Some(index)
+            } else {
+                None
+            };
 
             match event.frame {
                 Some(Ok(ServerMessage::SessionSnapshot {
                     session_id,
+                    child: Some(snapshot),
+                    messages,
+                    frames,
+                    busy,
+                    model,
+                    ..
+                })) => {
+                    anyhow::ensure!(
+                        tab.parent_session_id.as_deref() == Some(&snapshot.owner_session_id)
+                            && tab.model.session_id.as_deref() == Some(&session_id),
+                        "child snapshot scope mismatch"
+                    );
+                    tab.agent = snapshot.profile.clone();
+                    tab.model_selector = model.clone();
+                    tab.model_label = model;
+                    tab.child_snapshot(snapshot, messages, frames, busy)?;
+                    sidebar_updated = true;
+                    status_updated = true;
+                    update = TabUpdate::Full;
+                }
+                Some(Ok(ServerMessage::TaskState {
+                    owner_session_id,
+                    status,
+                })) => {
+                    if tab.parent_session_id.as_deref() == Some(&owner_session_id)
+                        && tab.model.session_id.as_deref() == Some(&status.task_id)
+                        && let Some(snapshot) = tab.child.as_mut().and_then(|h| h.snapshot.as_mut())
+                    {
+                        if status.status == "unavailable" {
+                            snapshot.available = false;
+                        }
+                        tab.model.phase = if status.status == "running" {
+                            Phase::Busy
+                        } else {
+                            Phase::Idle
+                        };
+                        snapshot.status = Some(status);
+                        status_updated = true;
+                        sidebar_updated = true;
+                    }
+                }
+                Some(Ok(ServerMessage::SessionSnapshot {
+                    session_id,
+                    bash_jobs,
                     messages,
                     frames,
                     busy,
@@ -2237,6 +2939,7 @@ impl GuiSession {
                     reasoning_effort: snapshot_effort,
                     ..
                 })) => {
+                    bash_updates.push((session_id.clone(), true, bash_jobs));
                     let mut model = gewu_client::SessionModel::new();
                     model.set_session(Some(session_id));
                     for message in &messages {
@@ -2276,8 +2979,18 @@ impl GuiSession {
                         }
                     }
                     model.phase = if busy { Phase::Busy } else { Phase::Idle };
-                    let changed =
-                        tab.model.blocks != model.blocks || tab.model.phase != model.phase;
+                    // Keep local connection notes so handoff does not shift rendered control indices.
+                    model.blocks.splice(
+                        0..0,
+                        tab.model
+                            .blocks
+                            .iter()
+                            .take_while(|block| matches!(block, Block::Info(_)))
+                            .cloned(),
+                    );
+                    let changed = tab.model.blocks != model.blocks
+                        || tab.model.phase != model.phase
+                        || tab.model.foreground_bash != model.foreground_bash;
                     tab.model = model;
                     if changed {
                         tab.reset_transcript_window();
@@ -2298,6 +3011,16 @@ impl GuiSession {
                     } else {
                         TabUpdate::None
                     };
+                }
+                None if matches!(event.source, TabSource::Child(_)) => {
+                    let history = tab.child.as_mut().unwrap();
+                    history.connecting = false;
+                    history.error = Some("connection closed; Refresh child to reconnect".into());
+                    if let Some(conn) = self.conns.get_mut(&event.tab_id) {
+                        conn.observing = false;
+                    }
+                    status_updated = true;
+                    sidebar_updated = true;
                 }
                 None => {
                     terminal = true;
@@ -2323,6 +3046,12 @@ impl GuiSession {
                         sidebar_updated = true;
                     }
                 }
+                Some(Ok(ServerMessage::BashCompleted { job })) => {
+                    bash_updates.push((job.session_id.clone(), false, vec![job]))
+                }
+                Some(Ok(ServerMessage::BashJobs {
+                    session_id, jobs, ..
+                })) => bash_updates.push((session_id, true, jobs)),
                 Some(Ok(ServerMessage::Event { event, .. })) => {
                     match serde_json::from_value::<AgentEvent>(event) {
                         Ok(AgentEvent::ContentDelta { delta: text }) => {
@@ -2420,6 +3149,23 @@ impl GuiSession {
                             ));
                         }
                         Ok(agent_event) => {
+                            if tab.parent_session_id.is_none()
+                                && let AgentEvent::ToolLinked {
+                                    link:
+                                        gewu_protocol::ExecutionLink::Task { task_id, .. }
+                                        | gewu_protocol::ExecutionLink::Subagent(task_id),
+                                    ..
+                                } = &agent_event
+                                && !tab.children.iter().any(|c| c.session_id == *task_id)
+                            {
+                                tab.children.push(gewu_protocol::SubagentSummary {
+                                    session_id: task_id.clone(),
+                                    profile: "child".into(),
+                                    model: None,
+                                    title: String::new(),
+                                });
+                                sidebar_updated = true;
+                            }
                             // A pending `question` form flips the status line
                             // to its waiting phase and the sidebar pulse to
                             // amber, so form events need those pushes in
@@ -2497,6 +3243,16 @@ impl GuiSession {
                     terminal = true;
                     update = TabUpdate::Full;
                 }
+                Some(Err(error)) if matches!(event.source, TabSource::Child(_)) => {
+                    let history = tab.child.as_mut().unwrap();
+                    history.connecting = false;
+                    history.error = Some(error.to_string());
+                    if let Some(conn) = self.conns.get_mut(&event.tab_id) {
+                        conn.observing = false;
+                    }
+                    status_updated = true;
+                    sidebar_updated = true;
+                }
                 Some(Err(_e)) if event.source == TabSource::Observer => {
                     // The background watch died — e.g. the upstream restarted
                     // while the tab was idle. Nothing visible was lost: the
@@ -2519,6 +3275,16 @@ impl GuiSession {
                     update = TabUpdate::Full;
                 }
             }
+            if let Some(index) = replay_index {
+                let period = tab
+                    .child
+                    .as_ref()
+                    .and_then(|h| h.snapshot.as_ref())
+                    .map(|s| s.period_id.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                tab.record_child_keys(before, &format!("live:{period}:{index}"));
+            }
 
             if terminal {
                 tab.model.finish_ask();
@@ -2530,7 +3296,51 @@ impl GuiSession {
                 update = TabUpdate::Full;
             }
         }
+        let child_profile = self
+            .workspace
+            .tab(event.tab_id)
+            .filter(|t| t.parent_session_id.is_some())
+            .map(|t| {
+                (
+                    t.parent_session_id.clone().unwrap(),
+                    t.model.session_id.clone().unwrap(),
+                    t.agent.clone(),
+                    t.model_selector.clone(),
+                )
+            });
+        if let Some((owner, id, profile, model)) = child_profile
+            && let Some(parent) = self
+                .workspace
+                .tabs
+                .iter_mut()
+                .find(|t| t.model.session_id.as_deref() == Some(&owner))
+            && let Some(child) = parent.children.iter_mut().find(|c| c.session_id == id)
+        {
+            child.profile = profile;
+            child.model = model;
+        }
+        if self
+            .workspace
+            .tab(event.tab_id)
+            .and_then(|t| t.child.as_ref())
+            .is_some_and(|h| h.join_until.is_some() && !h.loading && h.join_budget > 0)
+        {
+            self.load_child_history(event.tab_id, true).await?;
+        }
 
+        for (session_id, full, jobs) in bash_updates {
+            send_msg(
+                sender,
+                &ServerMsg::BashJobs {
+                    tab: event.tab_id,
+                    endpoint: self.endpoint.display(),
+                    session_id,
+                    full,
+                    jobs,
+                },
+            )
+            .await?;
+        }
         for message in workflow_completions {
             let _ = send_msg(sender, &message).await;
         }
@@ -2566,7 +3376,12 @@ impl GuiSession {
 
         // Correct any drift with the authoritative server-side usage before
         // the terminal status is rendered.
-        if terminal {
+        if terminal
+            && self
+                .workspace
+                .tab(event.tab_id)
+                .is_some_and(|t| t.child.is_none())
+        {
             self.refresh_usage(event.tab_id).await;
             let session_id = self
                 .workspace
@@ -2578,7 +3393,7 @@ impl GuiSession {
                 .is_some_and(|conn| conn.observing)
                 && let Some(session_id) = session_id
             {
-                self.observe(event.tab_id, session_id, false).await?;
+                self.observe(event.tab_id, session_id).await?;
             }
             if active_id == event.tab_id && !self.file_cache.contains_key("") {
                 self.send_refreshed_tree(sender).await?;
@@ -2679,13 +3494,7 @@ impl GuiSession {
             self.send_status(sender).await?;
         }
         if sidebar_updated {
-            send_msg(
-                sender,
-                &ServerMsg::SessionSidebar {
-                    html: self.session_sidebar(),
-                },
-            )
-            .await?;
+            self.send_tabs(sender).await?;
         }
         Ok(())
     }
@@ -2878,6 +3687,7 @@ mod tests {
 
     fn tool(tool: &str, output: Option<&str>) -> Block {
         Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: tool.into(),

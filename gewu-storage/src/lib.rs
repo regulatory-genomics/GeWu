@@ -145,6 +145,158 @@ async fn ensure_subagents(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+/// Page direct children without activating an agent or changing its history.
+pub async fn list_subagents(
+    pool: &SqlitePool,
+    parent: &str,
+    cursor: Option<i64>,
+    limit: u32,
+) -> Result<(Vec<gewu_protocol::SubagentSummary>, Option<i64>)> {
+    ensure_subagents(pool).await?;
+    ensure_models(pool).await?;
+    ensure_agents(pool).await?;
+    let limit = limit.clamp(1, 100) as usize;
+    let mut rows=sqlx::query("SELECT s.rowid,s.session_id,s.description,a.agent,m.model FROM subagent_sessions s LEFT JOIN session_agents a ON a.session_id=s.session_id LEFT JOIN session_models m ON m.session_id=s.session_id WHERE s.parent_session_id=? AND s.rowid<? ORDER BY s.rowid DESC LIMIT ?")
+        .bind(parent).bind(cursor.unwrap_or(i64::MAX)).bind((limit+1) as i64).fetch_all(pool).await?;
+    let next = if rows.len() > limit {
+        rows.pop();
+        Some(rows[limit - 1].try_get(0)?)
+    } else {
+        None
+    };
+    let agents = rows
+        .iter()
+        .map(|row| {
+            let description: String = row.try_get(2)?;
+            let agent: Option<String> = row.try_get(3)?;
+            Ok(gewu_protocol::SubagentSummary {
+                session_id: row.try_get(1)?,
+                profile: agent.clone().unwrap_or_else(|| description.clone()),
+                model: row.try_get(4)?,
+                // Before the agent join existed, this column held the profile.
+                title: agent.map(|_| description).unwrap_or_default(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((agents, next))
+}
+
+pub async fn is_subagent_of(pool: &SqlitePool, owner: &str, child: &str) -> Result<bool> {
+    if owner == child {
+        return Ok(false);
+    }
+    ensure_subagents(pool).await?;
+    Ok(sqlx::query_scalar("WITH RECURSIVE ancestors(id) AS (SELECT parent_session_id FROM subagent_sessions WHERE session_id=? UNION SELECT s.parent_session_id FROM subagent_sessions s JOIN ancestors a ON s.session_id=a.id) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id=?)")
+        .bind(child).bind(owner).fetch_one(pool).await?)
+}
+
+pub async fn get_subagent(
+    pool: &SqlitePool,
+    owner: &str,
+    child: &str,
+    cursor: Option<i64>,
+    limit: u32,
+) -> Result<Option<(gewu_protocol::SubagentSummary, Vec<Message>, Option<i64>)>> {
+    Ok(get_subagent_page(pool, owner, child, cursor, None, limit)
+        .await?
+        .map(|(summary, rows, next)| {
+            (
+                summary,
+                rows.into_iter().map(|row| row.message).collect(),
+                next,
+            )
+        }))
+}
+
+/// Bounded storage page with stable row identity and an optional snapshot boundary.
+pub async fn get_subagent_page(
+    pool: &SqlitePool,
+    owner: &str,
+    child: &str,
+    cursor: Option<i64>,
+    upper_bound: Option<i64>,
+    limit: u32,
+) -> Result<
+    Option<(
+        gewu_protocol::SubagentSummary,
+        Vec<StoredMessage>,
+        Option<i64>,
+    )>,
+> {
+    if !is_subagent_of(pool, owner, child).await? {
+        return Ok(None);
+    }
+    ensure_models(pool).await?;
+    ensure_agents(pool).await?;
+    let row=sqlx::query("SELECT s.description,a.agent,m.model FROM subagent_sessions s LEFT JOIN session_agents a ON a.session_id=s.session_id LEFT JOIN session_models m ON m.session_id=s.session_id WHERE s.session_id=?").bind(child).fetch_one(pool).await?;
+    let description: String = row.try_get(0)?;
+    let agent: Option<String> = row.try_get(1)?;
+    let agent = gewu_protocol::SubagentSummary {
+        session_id: child.into(),
+        profile: agent.clone().unwrap_or_else(|| description.clone()),
+        model: row.try_get(2)?,
+        title: agent.map(|_| description).unwrap_or_default(),
+    };
+    if !memory_table_exists(pool).await? {
+        return Ok(Some((agent, Vec::new(), None)));
+    }
+    const BUDGET: usize = 4 * 1024 * 1024;
+    let limit = limit.clamp(1, 100) as usize;
+    // Inspect lengths first so fetch_all below cannot materialize an unbounded page.
+    let rows=sqlx::query("SELECT id,length(CAST(content AS BLOB)) FROM memory_messages WHERE session_id=? AND id<? AND id<=? ORDER BY id DESC LIMIT ?")
+        .bind(child).bind(cursor.unwrap_or(i64::MAX)).bind(upper_bound.unwrap_or(i64::MAX)).bind((limit+1) as i64).fetch_all(pool).await?;
+    let mut bytes = 0usize;
+    let mut lower = None;
+    let mut next = None;
+    for (index, row) in rows.iter().enumerate() {
+        let size = row.try_get::<i64, _>(1)? as usize;
+        let size = if size > BUDGET { 128 } else { size };
+        if index == limit || (lower.is_some() && bytes + size > BUDGET) {
+            next = lower;
+            break;
+        }
+        bytes += size;
+        lower = Some(row.try_get::<i64, _>(0)?);
+    }
+    let mut messages = Vec::new();
+    if let Some(lower) = lower {
+        let rows=sqlx::query("SELECT id,datetime(created_at, 'unixepoch', 'localtime'),CASE WHEN length(CAST(content AS BLOB))<=4194304 THEN content END FROM memory_messages WHERE session_id=? AND id<? AND id<=? AND id>=? ORDER BY id ASC")
+            .bind(child).bind(cursor.unwrap_or(i64::MAX)).bind(upper_bound.unwrap_or(i64::MAX)).bind(lower).fetch_all(pool).await?;
+        for row in rows {
+            let message = match row.try_get::<Option<String>, _>(2)? {
+                Some(content) => serde_json::from_str(&content)?,
+                None => Message::Assistant {
+                    content: Some("[Message omitted: larger than 4 MiB]".into()),
+                    reasoning: None,
+                    replay: None,
+                    tool_calls: None,
+                },
+            };
+            messages.push(StoredMessage {
+                id: row.try_get(0)?,
+                created_at: row
+                    .try_get::<Option<String>, _>(1)?
+                    .unwrap_or_else(|| "unknown".into()),
+                message,
+            });
+        }
+    }
+    Ok(Some((agent, messages, next)))
+}
+
+/// Last committed conversation row, called under the agent lock for live boundaries.
+pub async fn session_high_water(pool: &SqlitePool, session: &str) -> Result<i64> {
+    if !memory_table_exists(pool).await? {
+        return Ok(0);
+    }
+    Ok(
+        sqlx::query_scalar("SELECT COALESCE(MAX(id),0) FROM memory_messages WHERE session_id=?")
+            .bind(session)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
 /// Record `session_id` as a subagent spawned by `parent_session_id`.
 ///
 /// Idempotent: resuming a task id keeps its original parent row.
@@ -189,7 +341,7 @@ pub async fn subagent_depth(pool: &SqlitePool, session_id: &str) -> Result<usize
 }
 
 /// Every transitive subagent session of `session_id`, order not guaranteed.
-async fn subagent_descendants(pool: &SqlitePool, session_id: &str) -> Result<Vec<String>> {
+pub async fn subagent_descendants(pool: &SqlitePool, session_id: &str) -> Result<Vec<String>> {
     ensure_subagents(pool).await?;
     let mut all = Vec::new();
     let mut frontier = vec![session_id.to_string()];
@@ -920,7 +1072,10 @@ impl SqliteMemory {
 #[async_trait]
 impl Memory for SqliteMemory {
     async fn add_checkpoint(&mut self, summary: String, recent: String) -> anyhow::Result<()> {
-        let message = Message::Compaction { summary, recent };
+        self.try_add_message(Message::Compaction { summary, recent })
+            .await
+    }
+    async fn try_add_message(&mut self, message: Message) -> anyhow::Result<()> {
         let content = serde_json::to_string(&message)?;
         sqlx::query("INSERT INTO memory_messages (session_id, content) VALUES (?, ?)")
             .bind(&self.session_id)
@@ -941,29 +1096,9 @@ impl Memory for SqliteMemory {
     /// failure is logged. This keeps the cache a faithful copy of durable
     /// history.
     async fn add_message(&mut self, message: Message) {
-        let session_id = self.session_id.clone();
-        let pool = self.pool.clone();
-
-        let content = match serde_json::to_string(&message) {
-            Ok(s) => s,
-            Err(e) => {
-                error!("Failed to serialize message for persistence: {}", e);
-                return;
-            }
-        };
-
-        if let Err(e) =
-            sqlx::query("INSERT INTO memory_messages (session_id, content) VALUES (?, ?)")
-                .bind(session_id)
-                .bind(content)
-                .execute(&pool)
-                .await
-        {
+        if let Err(e) = self.try_add_message(message).await {
             error!("Failed to persist message to DB: {}", e);
-            return;
         }
-
-        self.messages.push(message);
     }
 
     /// Clears all messages for this session from memory and database.
@@ -1294,6 +1429,7 @@ mod tests {
         let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
         let mut memory = SqliteMemory::new(pool.clone(), "compact".into()).await?;
         let original = Message::Tool {
+            execution_link: None,
             invocation_id: None,
             tool_call_id: "call".into(),
             tool_name: None,
@@ -1576,6 +1712,48 @@ mod tests {
         assert!(list_sessions(&pool).await?.is_empty());
         assert!(load_session(&pool, "anything").await?.is_empty());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_child_summaries_work_before_agent_metadata_is_initialized() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        record_subagent_session(&pool, "child", "parent", "explore").await?;
+        let (children, next) = list_subagents(&pool, "parent", None, 50).await?;
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].profile, "explore");
+        assert_eq!(children[0].title, "");
+        assert!(next.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn child_summaries_prefer_a_human_title_but_keep_their_profile() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        SqliteMemory::new(pool.clone(), "main".into())
+            .await
+            .unwrap();
+        record_subagent_session(&pool, "titled", "main", "Review the storage patch").await?;
+        set_session_agent(&pool, "titled", "explore").await?;
+        record_subagent_session(&pool, "legacy", "main", "general").await?;
+
+        let (titled, _) = list_subagents(&pool, "main", None, 50).await?;
+        let titled = titled.iter().find(|c| c.session_id == "titled").unwrap();
+        assert_eq!(titled.profile, "explore");
+        assert_eq!(titled.title, "Review the storage patch");
+        let legacy = listed_child(&pool, "legacy").await?;
+        assert_eq!(legacy.profile, "general");
+        assert_eq!(legacy.title, "", "legacy rows keep the profile label");
+        Ok(())
+    }
+
+    async fn listed_child(
+        pool: &SqlitePool,
+        child: &str,
+    ) -> Result<gewu_protocol::SubagentSummary> {
+        let (summary, _, _) = get_subagent_page(pool, "main", child, None, None, 10)
+            .await?
+            .expect("child page");
+        Ok(summary)
     }
 
     #[tokio::test]

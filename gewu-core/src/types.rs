@@ -217,15 +217,31 @@ pub enum ProviderEvent {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     /// A delta of reasoning content from the model.
-    ReasoningDelta { delta: String },
+    ReasoningDelta {
+        delta: String,
+    },
     /// A delta of text content from the model.
-    ContentDelta { delta: String },
+    ContentDelta {
+        delta: String,
+    },
     /// The agent has started executing a tool.
     ToolStart {
         tool: String,
         input: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         invocation_id: Option<String>,
+    },
+    /// Host-owned execution linked to an already announced invocation.
+    ToolLinked {
+        invocation_id: String,
+        link: ExecutionLink,
+    },
+    /// A live managed Bash can be promoted until its owner revokes this.
+    BashForeground {
+        invocation_id: String,
+    },
+    BashForegroundEnded {
+        invocation_id: String,
     },
     /// A tool has finished executing.
     ToolFinish {
@@ -239,7 +255,9 @@ pub enum AgentEvent {
         metadata: std::collections::HashMap<String, serde_json::Value>,
     },
     /// The agent has finished with a final response.
-    Finish { response: String },
+    Finish {
+        response: String,
+    },
     /// A context-usage snapshot, emitted at each turn boundary so frontends
     /// can update the usage gauge mid-ask.
     Usage {
@@ -258,7 +276,9 @@ pub enum AgentEvent {
     ///
     /// Not part of the transcript: frontends render it in their busy
     /// indicator and replace or clear it with the next event.
-    Status { message: String },
+    Status {
+        message: String,
+    },
     /// A provider-side retry wait: the attempt failed and the request
     /// restarts after `delay_secs`.
     ///
@@ -301,27 +321,37 @@ pub enum AgentEvent {
         request_id: String,
         answers: Option<Vec<Vec<String>>>,
     },
-    /// A steering message was appended to the running conversation.
+    /// An inbox message (user steering or background notice) was appended.
     ///
     /// Emitted when a message sent through the agent's
     /// [`Steering`](crate::agent::Steering) handle is injected into history
     /// (while the agent was idle, between tool rounds, or during the final
     /// response). Part of the transcript: frontends render it as a user
     /// message at this point of the stream.
-    Steered { text: String },
+    Steered {
+        text: String,
+    },
+    /// A tracked inbox item is now in conversation memory.
+    DeliveryConsumed {
+        id: String,
+    },
     /// A compaction checkpoint was durably stored; recent context stays internal.
     Compacted {
         #[serde(default)]
         summary: String,
     },
     /// An error occurred during agent execution.
-    Error { error: String },
+    Error {
+        error: String,
+    },
     /// The run was stopped by its owner instead of finishing or failing.
     ///
     /// The agent loop itself never emits this: cancelling means dropping the
     /// stream. A host that owns the cancellation token emits it so the
     /// frontend can distinguish "stopped by the user" from a real error.
-    Cancelled { reason: String },
+    Cancelled {
+        reason: String,
+    },
 }
 
 impl AgentEvent {
@@ -460,12 +490,90 @@ pub enum Message {
         /// The name of the tool that was executed, if known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_link: Option<ExecutionLink>,
         /// The result content from the tool execution.
         content: String,
         /// Any additional media returned by the tool (e.g., images from reading a file).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         media: Vec<ContentPart>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum ExecutionLink {
+    Subagent(String),
+    BashJob(String),
+    Task { task_id: String, input_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRequest {
+    pub description: String,
+    pub prompt: String,
+    pub subagent_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskReceipt {
+    pub task_id: String,
+    pub input_id: String,
+    pub status: String,
+}
+
+/// One settled execution period, not an assertion that the delegated goal passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskReport {
+    pub owner_session_id: String,
+    pub task_id: String,
+    pub report_id: String,
+    pub input_ids: Vec<String>,
+    pub outcome: String,
+    pub output: String,
+    pub truncated: bool,
+    pub outstanding: Vec<ExecutionLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStatus {
+    pub task_id: String,
+    pub input_id: Option<String>,
+    pub status: String,
+    pub error: Option<String>,
+    pub report: Option<TaskReport>,
+    pub outstanding: Vec<ExecutionLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskReportPage {
+    pub report: TaskReport,
+    pub next_cursor: usize,
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BashJobStatus {
+    Running,
+    Succeeded,
+    Failed,
+    TimedOut,
+    Canceled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BashJobSummary {
+    pub session_id: String,
+    pub job_id: String,
+    pub invocation_id: Option<String>,
+    pub status: BashJobStatus,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub elapsed_ms: u64,
+    pub cleanup_pending: bool,
 }
 
 /// Replay state belongs to exactly one endpoint and model. Anthropic stores
@@ -681,6 +789,8 @@ pub struct ToolContext {
     /// Live-status sink for this tool call; `None` when the host does not
     /// consume progress events.
     pub progress: Option<ProgressSink>,
+    /// Shared with the host so interruption cannot lose an unread link event.
+    pub execution_link: Arc<std::sync::Mutex<Option<ExecutionLink>>>,
     /// The session's selected workspace root. `None` keeps compatibility with
     /// direct tool callers, which use the tool's constructor fallback root.
     pub working_directory: Option<PathBuf>,
@@ -697,6 +807,7 @@ impl ToolContext {
             session_state: SessionState::in_memory(),
             inbox: None,
             progress: None,
+            execution_link: Default::default(),
             working_directory: None,
         }
     }
@@ -706,6 +817,16 @@ impl ToolContext {
     pub fn report_progress(&self, message: impl Into<String>) {
         if let Some(sink) = &self.progress {
             sink.send(message);
+        }
+    }
+
+    pub fn link_execution(&self, link: ExecutionLink) {
+        *self.execution_link.lock().unwrap() = Some(link.clone());
+        if let Some(sink) = &self.progress {
+            sink.send_event(AgentEvent::ToolLinked {
+                invocation_id: self.message_id.clone(),
+                link,
+            });
         }
     }
 

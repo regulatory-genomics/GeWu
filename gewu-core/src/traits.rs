@@ -465,6 +465,18 @@ pub trait Memory: Send + Sync {
     /// Adds a message to the conversation history.
     async fn add_message(&mut self, message: Message);
 
+    /// Checked append for deliveries that must not be acknowledged on failure.
+    /// Persistent backends must override this to report durable write errors.
+    async fn try_add_message(&mut self, message: Message) -> anyhow::Result<()> {
+        let len = self.messages().len();
+        self.add_message(message.clone()).await;
+        anyhow::ensure!(
+            self.messages().len() == len + 1 && self.messages().last() == Some(&message),
+            "memory did not append the message"
+        );
+        Ok(())
+    }
+
     /// Persist a completed checkpoint before activating its context boundary.
     /// Backends that can fail writes must override this and propagate errors.
     async fn add_checkpoint(&mut self, summary: String, recent: String) -> anyhow::Result<()> {

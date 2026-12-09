@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 /// One open conversation, as shown in the browser's sessions sidebar.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabInfo {
     pub id: u64,
     pub label: String,
@@ -19,6 +19,18 @@ pub struct TabInfo {
     pub workspace: String,
     #[serde(default)]
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub children: Vec<gewu_protocol::SubagentSummary>,
+    #[serde(default)]
+    pub next_child_cursor: Option<i64>,
+    #[serde(default)]
+    pub task_status: Option<String>,
+    #[serde(default)]
+    pub child_available: bool,
+    #[serde(default)]
+    pub task_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -40,6 +52,35 @@ pub enum ClientMsg {
     /// Startup frame, after authentication and before the first snapshot.
     Initialize {
         views: Option<OpenViews>,
+    },
+    OpenChild {
+        tab: u64,
+        child_session_id: String,
+    },
+    LoadChildren {
+        tab: u64,
+        cursor: Option<i64>,
+    },
+    ReturnParent {
+        tab: u64,
+    },
+    RetryChild {
+        tab: u64,
+    },
+    Task {
+        tab: u64,
+        request: u64,
+        action: gewu_protocol::TaskAction,
+    },
+    BashDetach {
+        tab: u64,
+        invocation_id: String,
+    },
+    Observe {
+        tab: Option<u64>,
+        session_id: Option<String>,
+        request: u64,
+        query: gewu_protocol::Observation,
     },
     Workflow {
         tab: u64,
@@ -226,6 +267,33 @@ pub struct UploadedFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    TaskReply {
+        tab: u64,
+        request: u64,
+        accepted: bool,
+        error: Option<String>,
+    },
+    /// A DB-page merge can change block indices; preserve stable row/tool anchors.
+    TranscriptMerge {
+        html: String,
+    },
+    BashDetached {
+        tab: u64,
+        invocation_id: String,
+    },
+    BashJobs {
+        tab: u64,
+        endpoint: String,
+        session_id: String,
+        full: bool,
+        jobs: Vec<gewu_protocol::BashJobSummary>,
+    },
+    Observation {
+        tab: u64,
+        request: u64,
+        html: String,
+        follow: bool,
+    },
     /// A durable workflow completion, independent of the current turn.
     WorkflowCompleted {
         tab: Option<u64>,
@@ -539,7 +607,7 @@ mod tests {
                 waiting: false,
                 session_id: None,
                 workspace: "cwd".into(),
-                updated_at_ms: 0,
+                ..Default::default()
             }],
             active: 1,
         };

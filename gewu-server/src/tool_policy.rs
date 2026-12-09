@@ -21,6 +21,7 @@ pub struct ModeToolPolicy {
     pub task_allowlist: Option<&'static [&'static str]>,
     /// Whether externally supplied (MCP/additional) tools are refused.
     pub deny_external: bool,
+    pub background_bash: bool,
     /// Model-facing refusal message.
     pub reason: &'static str,
 }
@@ -31,6 +32,7 @@ pub const UNRESTRICTED: ModeToolPolicy = ModeToolPolicy {
     denied: &[],
     task_allowlist: None,
     deny_external: false,
+    background_bash: true,
     reason: "",
 };
 
@@ -42,12 +44,14 @@ pub const PLAN: ModeToolPolicy = ModeToolPolicy {
         "apply_patch",
         "write_file",
         "edit_file",
+        "bash_kill",
         "workflow_start",
         "workflow_status",
         "workflow_cancel",
     ],
     task_allowlist: Some(&["explore"]),
     deny_external: true,
+    background_bash: false,
     reason: "Plan mode is read-only; switch to build to make changes.",
 };
 
@@ -128,6 +132,7 @@ mod tests {
             denied: &["write_file"],
             task_allowlist: Some(&["explore"]),
             deny_external: false,
+            background_bash: false,
             reason: "Review mode is read-only.",
         };
         let external: Vec<Arc<dyn Tool>> = vec![Arc::new(NamedTool("mcp_write"))];

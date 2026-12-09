@@ -275,6 +275,19 @@ body {
   --panel-width: 0px;
 }
 
+.app.child-view { --sidebar-width: 0px !important; }
+.child-view .sidebar,
+.child-view .sidebar-resizer,
+.child-view #files-expand,
+.child-view #attach { display: none !important; }
+.child-row { margin-left: 14px; border-left: 1px solid var(--border); }
+.child-row .session-select { min-width: 0; }
+.child-badge { max-width: 90px; overflow: hidden; text-overflow: ellipsis; font-size: 10px; color: var(--muted); }
+.child-status { flex-wrap: wrap; gap: 6px; max-width: 100%; }
+.child-status > span:first-of-type { max-width: 230px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.child-status button { border: 0; border-radius: 4px; background: var(--surface); color: inherit; cursor: pointer; padding: 3px 6px; }
+.child-error { flex-basis: 100%; overflow-wrap: anywhere; }
+
 /* A dragged frame must track the pointer, not animate behind it. */
 .app.resizing,
 .app.resizing .workspace {
@@ -608,6 +621,34 @@ body {
   padding-left: 14px;
   border-left: 1px solid var(--line-strong);
 }
+
+/* Background events are activity, not messages from the user. */
+.block.activity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 4px 0;
+  color: var(--text-dim);
+  font: 12px/1.5 var(--mono);
+}
+
+.activity-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  color: var(--accent);
+}
+
+.activity.failed .activity-mark { color: var(--warn); }
+.activity.canceled .activity-mark { color: var(--text-faint); }
+.block.activity .tool-more { font-size: 11px; color: var(--text-faint); }
+.block.activity .tool-more:hover { color: var(--accent); }
 
 /* Compaction divider: a distinct card marking where earlier context was
  * summarized away — amber, echoing the status bar's context-usage warn. */
@@ -1095,6 +1136,8 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.tool-disclosure { color: var(--text-faint); }
 
 .tool.depth-1 {
   margin-left: 10px;
@@ -2305,6 +2348,15 @@ body {
 
 .toast.completion { border-color: var(--accent); cursor: pointer; text-align: left; }
 .toast.completion.failed { border-color: var(--warn); }
+
+.toast.bash-completion {
+  border-color: var(--line-strong);
+  border-left-color: var(--accent-dim);
+  color: var(--text-dim);
+  font-size: 11px;
+}
+.toast.bash-completion.failed { border-left-color: var(--warn); }
+.toast.bash-completion:hover { color: var(--text); border-color: var(--accent-dim); }
 
 .toast.leaving {
   opacity: 0;
@@ -3653,3 +3705,5 @@ body {
 .app.canvas-focus[data-chat-dock="hidden"] .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
 .app.canvas-focus[data-chat-dock="hidden"] .transcript,
 .app.canvas-focus[data-chat-dock="hidden"] .footer { display: none; }
+.observation-card { width: min(900px, 90vw); max-height: 85vh; overflow: auto; }
+.observation-card pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 55vh; overflow: auto; }

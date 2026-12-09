@@ -36,15 +36,15 @@ use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::path::PathBuf;
 
-/// Maximum bytes captured per output stream (stdout, stderr each).
-const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+const BACKGROUND_GUIDANCE: &str = "This unfinished command is running in the background, not a success result. Continue useful independent work; do not wait, sleep, or poll merely for completion. If nothing useful remains, finish your response. Natural completion will notify you and resume the session unless the user has paused it. When notified, read the finished job output and continue the user's task. User cancellation does not trigger automatic continuation.";
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct BashArgs {
     pub command: String,
-    #[serde(default = "default_timeout")]
-    pub timeout: u64,
+    pub timeout: Option<u64>,
     pub workdir: Option<String>,
+    #[serde(default)]
+    pub run_in_background: bool,
 }
 
 fn default_timeout() -> u64 {
@@ -99,6 +99,7 @@ fn safe_mode_error(command: &str) -> Option<String> {
 pub struct BashTool {
     pub working_directory: PathBuf,
     pub safe_mode: bool,
+    pub jobs: Option<std::sync::Arc<crate::bash_jobs::BashJobs>>,
 }
 
 #[async_trait]
@@ -147,202 +148,90 @@ impl Tool for BashTool {
         };
 
         let mut child = tokio::process::Command::new("bash");
-        child
-            .arg("-c")
-            .arg(&input.command)
-            .current_dir(&work_dir)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        // Own process group so the timeout path can kill detached
-        // grandchildren (`bash -c "sleep 100 & wait"`), not just the direct
-        // `bash -c` child.
-        #[cfg(unix)]
-        child.process_group(0);
-
-        let mut child_process = child
-            .spawn()
-            .context("Failed to spawn bash command")
-            .map_err(|e| anyhow::anyhow!(e))?;
-
-        // Read both pipes concurrently with a cap, so a command streaming
-        // gigabytes (`yes`, `cat /dev/urandom`) cannot exhaust memory before
-        // the timeout fires.
-        let stdout_pipe = child_process.stdout.take();
-        let stderr_pipe = child_process.stderr.take();
-        let mut stdout_reader =
-            tokio::spawn(async move { read_capped(stdout_pipe, MAX_CAPTURE_BYTES).await });
-        let mut stderr_reader =
-            tokio::spawn(async move { read_capped(stderr_pipe, MAX_CAPTURE_BYTES).await });
-
-        let wait_result = tokio::select! {
-            biased;
-            result = tokio::time::timeout(
-                std::time::Duration::from_millis(input.timeout),
-                child_process.wait(),
-            ) => match result {
-                Ok(result) => WaitOutcome::Done(result),
-                Err(_) => WaitOutcome::TimedOut,
-            },
-            _ = wait_for_abort(ctx) => WaitOutcome::Aborted,
+        child.arg("-c").arg(&input.command).current_dir(&work_dir);
+        if input.run_in_background {
+            let jobs = self
+                .jobs
+                .as_ref()
+                .filter(|_| !self.safe_mode)
+                .context("background Bash is unavailable in this profile")?;
+            let id = jobs.start_with_context(
+                ctx,
+                child,
+                input.timeout.map(std::time::Duration::from_millis),
+            )?;
+            return Ok(ToolResult::new(
+                "bash",
+                serde_json::json!({"job_id":id,"status":"running","next_action":"bash_output",
+                    "message":BACKGROUND_GUIDANCE})
+                .to_string(),
+            ));
+        }
+        let timeout = input.timeout.unwrap_or_else(default_timeout);
+        let local_jobs = crate::bash_jobs::BashJobs::default();
+        let jobs = self.jobs.as_deref().unwrap_or(&local_jobs);
+        let foreground = jobs
+            .foreground(
+                ctx,
+                child,
+                std::time::Duration::from_millis(timeout),
+                input.timeout.is_none(),
+                self.jobs.is_some() && !self.safe_mode,
+            )
+            .context("Failed to spawn bash command")?;
+        let execution = match foreground.wait(ctx).await {
+            crate::bash_jobs::WaitResult::Completed(execution) => execution,
+            crate::bash_jobs::WaitResult::Backgrounded { job_id, status } => {
+                return Ok(ToolResult::new(
+                    "bash",
+                    serde_json::json!({
+                        "job_id":job_id,"status":status,"next_action":"bash_output",
+                        "message":BACKGROUND_GUIDANCE
+                    })
+                    .to_string(),
+                ));
+            }
         };
-
-        if !matches!(wait_result, WaitOutcome::Done(Ok(_))) {
-            kill_process_tree(&mut child_process);
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(1), child_process.wait()).await;
+        use crate::bash_jobs::JobStatus;
+        let mut output = String::from_utf8_lossy(&execution.stdout.bytes).into_owned();
+        if !execution.stderr.bytes.is_empty() {
+            if !output.is_empty() {
+                output.push_str("\n--- stderr ---\n");
+            }
+            output.push_str(&String::from_utf8_lossy(&execution.stderr.bytes));
         }
-
-        let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-        let (captured_stdout, stdout_truncated) =
-            match tokio::time::timeout_at(drain_deadline, &mut stdout_reader).await {
-                Ok(result) => result.unwrap_or((Vec::new(), false)),
-                Err(_) => {
-                    stdout_reader.abort();
-                    (Vec::new(), true)
-                }
-            };
-        let (captured_stderr, stderr_truncated) =
-            match tokio::time::timeout_at(drain_deadline, &mut stderr_reader).await {
-                Ok(result) => result.unwrap_or((Vec::new(), false)),
-                Err(_) => {
-                    stderr_reader.abort();
-                    (Vec::new(), true)
-                }
-            };
-
-        let format_captured = |stdout: &str, stderr: &str| -> String {
-            let mut result = String::new();
-            if !stdout.is_empty() {
-                result.push_str(stdout);
-            }
-            if !stderr.is_empty() {
-                if !result.is_empty() {
-                    result.push_str("\n--- stderr ---\n");
-                }
-                result.push_str(stderr);
-            }
-            result
-        };
-
-        match wait_result {
-            WaitOutcome::Done(Ok(status)) => {
-                let stdout = String::from_utf8_lossy(&captured_stdout);
-                let stderr = String::from_utf8_lossy(&captured_stderr);
-
-                if !status.success() {
-                    let mut result = format_captured(&stdout, &stderr);
-                    result.push_str(&format!("\n--- exit status: {} ---\n", status));
-                    if stdout_truncated || stderr_truncated {
-                        result.push_str("\n--- output truncated (exceeded capture cap) ---\n");
-                    }
-                    return Err(anyhow::anyhow!("Command failed: {}", result).into());
-                }
-
-                let mut result = format_captured(&stdout, &stderr);
-                if stdout_truncated || stderr_truncated {
-                    result.push_str("\n--- output truncated (exceeded capture cap) ---\n");
-                }
-                Ok(ToolResult::new("bash", result))
-            }
-            WaitOutcome::Done(Err(e)) => {
-                Err(anyhow::anyhow!("Failed to wait for child process: {}", e).into())
-            }
-            WaitOutcome::TimedOut => {
-                let stdout = String::from_utf8_lossy(&captured_stdout);
-                let stderr = String::from_utf8_lossy(&captured_stderr);
-                let captured = format_captured(&stdout, &stderr);
-                let mut result = format!("Command timed out after {} ms.", input.timeout);
-                if !captured.is_empty() {
-                    result.push_str("\n--- partial output before timeout ---\n");
-                    result.push_str(&captured);
-                }
-                if stdout_truncated || stderr_truncated {
-                    result.push_str("\n--- output truncated (exceeded capture cap) ---\n");
-                }
-                Ok(ToolResult::new("bash", result))
-            }
-            WaitOutcome::Aborted => {
-                let stdout = String::from_utf8_lossy(&captured_stdout);
-                let stderr = String::from_utf8_lossy(&captured_stderr);
-                let captured = format_captured(&stdout, &stderr);
-                let mut result =
-                    String::from("Command aborted because the surrounding run was canceled.");
-                if !captured.is_empty() {
-                    result.push_str("\n--- partial output before cancellation ---\n");
-                    result.push_str(&captured);
-                }
-                Ok(ToolResult::new("bash", result))
-            }
+        if execution.stdout.dropped != 0 || execution.stderr.dropped != 0 {
+            output.push_str("\n--- output truncated (exceeded capture cap) ---\n");
         }
+        if let Some(error) = &execution.error {
+            output.push_str(&format!("\n--- {error} ---\n"));
+        }
+        match execution.status {
+            JobStatus::Failed => {
+                if let Some(exit) = execution.exit {
+                    output.push_str(&format!("\n--- exit status: {exit} ---\n"));
+                }
+                return Err(anyhow::anyhow!("Command failed: {output}").into());
+            }
+            JobStatus::TimedOut => {
+                output = format!(
+                    "Command timed out after {timeout} ms.\n--- partial output before timeout ---\n{output}"
+                )
+            }
+            JobStatus::Canceled => {
+                output = format!(
+                    "Command aborted because the surrounding run was canceled.\n--- partial output before cancellation ---\n{output}"
+                )
+            }
+            JobStatus::Succeeded => {}
+            JobStatus::Running => unreachable!("foreground wait returned before settlement"),
+        }
+        let mut result = ToolResult::new("bash", output);
+        result.metadata.insert("bash_execution".into(), serde_json::json!({"status":execution.status,"exit_code":execution.exit.and_then(|s|s.code()),"elapsed_ms":execution.elapsed_ms,
+            "stdout":{"status":execution.stdout.status(),"dropped_bytes":execution.stdout.dropped},
+            "stderr":{"status":execution.stderr.status(),"dropped_bytes":execution.stderr.dropped}}));
+        Ok(result)
     }
-}
-
-/// How the child wait ended: naturally, on timeout, or on cancellation of
-/// the surrounding run.
-enum WaitOutcome {
-    Done(std::io::Result<std::process::ExitStatus>),
-    TimedOut,
-    Aborted,
-}
-
-/// Resolves once the surrounding turn is canceled. Polling keeps the bash
-/// tool from waiting on a child that would otherwise run to completion
-/// long after the user pressed Ctrl-C.
-async fn wait_for_abort(ctx: &ToolContext) {
-    loop {
-        if ctx.is_aborted() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-}
-
-/// Reads a pipe to EOF, keeping at most `cap` bytes and flagging truncation.
-async fn read_capped(
-    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
-    cap: usize,
-) -> (Vec<u8>, bool) {
-    use tokio::io::AsyncReadExt;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut truncated = false;
-    let Some(mut pipe) = pipe else {
-        return (buf, truncated);
-    };
-    let mut chunk = [0u8; 8192];
-    loop {
-        match pipe.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() < cap {
-                    let take = n.min(cap - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    (buf, truncated)
-}
-
-/// Kills the child and, on Unix, its whole process group.
-fn kill_process_tree(child: &mut tokio::process::Child) {
-    #[cfg(unix)]
-    {
-        if let Some(pid) = child.id() {
-            // The child was spawned with process_group(0), so it leads its
-            // own group; a negative pid signals every member.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
-    }
-    let _ = child.start_kill();
 }
 
 #[cfg(test)]
@@ -449,6 +338,7 @@ mod tests {
         let tool = BashTool {
             working_directory: working_dir,
             safe_mode: false,
+            jobs: None,
         };
         let args = serde_json::json!({
             "command": "echo Hello world"
@@ -470,6 +360,7 @@ mod tests {
         let tool = BashTool {
             working_directory: working_dir,
             safe_mode: false,
+            jobs: None,
         };
         let args = serde_json::json!({
             "command": "sleep 2; echo done",
@@ -499,6 +390,7 @@ mod tests {
         let tool = BashTool {
             working_directory: working_dir.clone(),
             safe_mode: false,
+            jobs: None,
         };
 
         let args = serde_json::json!({
@@ -522,6 +414,7 @@ mod tests {
         let tool = BashTool {
             working_directory: working_dir,
             safe_mode: true,
+            jobs: None,
         };
 
         let args = serde_json::json!({
@@ -673,6 +566,7 @@ mod tests {
         let tool = BashTool {
             working_directory: working_dir,
             safe_mode: false,
+            jobs: None,
         };
 
         let args = serde_json::json!({
@@ -698,6 +592,7 @@ mod tests {
         let tool = BashTool {
             working_directory: dir.path().to_path_buf(),
             safe_mode: false,
+            jobs: None,
         };
         let ctx = ToolContext::new("test-session", "test-msg");
         let result = tokio::time::timeout(
@@ -724,6 +619,7 @@ mod tests {
         let tool = BashTool {
             working_directory: dir.path().to_path_buf(),
             safe_mode: false,
+            jobs: None,
         };
         let ctx = ToolContext::new("test-session", "test-msg");
         let result = tokio::time::timeout(
@@ -735,7 +631,8 @@ mod tests {
         )
         .await?
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        assert!(result.output.contains("output truncated"));
+        assert!(result.output.contains("output drain timed out"));
+        assert!(!result.output.contains("output truncated"));
         assert!(!result.output.contains("Command timed out"));
         Ok(())
     }
@@ -746,6 +643,7 @@ mod tests {
         let tool = BashTool {
             working_directory: dir.path().to_path_buf(),
             safe_mode: false,
+            jobs: None,
         };
         let sentinel = dir.path().join("finished.txt");
         let ctx = ToolContext::new("test-session", "test-msg");
@@ -792,6 +690,7 @@ mod tests {
         let tool = BashTool {
             working_directory: dir.path().to_path_buf(),
             safe_mode: false,
+            jobs: None,
         };
         let sentinel = dir.path().join("grandchild.txt");
         let ctx = ToolContext::new("test-session", "test-msg");
@@ -830,6 +729,7 @@ mod tests {
         let tool = BashTool {
             working_directory: dir.path().to_path_buf(),
             safe_mode: false,
+            jobs: None,
         };
         let sentinel = dir.path().join("started.txt");
         let ctx = ToolContext::new("test-session", "test-msg");
@@ -853,6 +753,7 @@ mod tests {
         let tool = BashTool {
             working_directory: working_dir,
             safe_mode: false,
+            jobs: None,
         };
 
         // 3 MB of output against a 1 MB capture cap must not be buffered

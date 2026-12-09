@@ -73,6 +73,34 @@ pub fn redact_stream_prefix(bytes: &[u8], complete: bool) -> String {
     String::from_utf8_lossy(&result[..len]).into_owned()
 }
 
+/// Append-only public output: withhold JSON-like objects until safely parsed.
+pub fn redact_output_prefix(bytes: &[u8], complete: bool) -> String {
+    let text = redact_stream_prefix(bytes, complete);
+    let mut rest = text.as_str();
+    let mut output = String::new();
+    while let Some(index) = rest.find('{') {
+        output.push_str(&rest[..index]);
+        rest = &rest[index..];
+        let next = rest[1..].trim_start().chars().next();
+        let structured = next.is_none_or(|c| matches!(c, '"' | '}'));
+        if !structured {
+            output.push(rest.as_bytes()[0] as char);
+            rest = &rest[1..];
+            continue;
+        }
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        let Some(Ok(_)) = values.next() else {
+            // Malformed/truncated objects cannot fall back to unsafe plaintext.
+            return output;
+        };
+        let end = values.byte_offset();
+        output.push_str(&redact_output(&rest[..end]));
+        rest = &rest[end..];
+    }
+    output.push_str(rest);
+    output
+}
+
 pub fn redact_value(value: Value) -> Value {
     match value {
         Value::String(text) => Value::String(redact_text(&text)),
@@ -182,5 +210,40 @@ mod tests {
         assert_eq!(redacted["data"], bytes);
         assert_eq!(redacted["message"], REDACTED);
         assert_eq!(redacted["password"], REDACTED);
+    }
+
+    #[test]
+    fn output_prefix_withholds_split_and_malformed_json_and_preserves_byte_cursors() {
+        let input = "log [INFO] € {\"password\":\"prefix-only-canary\",\"x\":1}\n[ {\"token\":\"second-canary\"} ]\ntail";
+        let expected = "log [INFO] € {\"password\":\"[redacted]\",\"x\":1}\n[ {\"token\":\"[redacted]\"} ]\ntail";
+        let mut previous = String::new();
+        for end in 0..=input.len() {
+            let safe = redact_output_prefix(&input.as_bytes()[..end], false);
+            assert!(safe.starts_with(&previous), "prefix changed at byte {end}");
+            assert!(
+                expected.starts_with(&safe),
+                "unsafe prefix at byte {end}: {safe}"
+            );
+            previous = safe;
+        }
+        assert_eq!(redact_output_prefix(input.as_bytes(), true), expected);
+        for (malformed, safe) in [
+            (r#"{"password":"unfinished"#, ""),
+            (r#"{"password":"malformed","x":!}"#, ""),
+            (r#"[{"token":"unfinished"}"#, r#"[{"token":"[redacted]"}"#),
+        ] {
+            assert_eq!(redact_output_prefix(malformed.as_bytes(), false), safe);
+            assert_eq!(redact_output_prefix(malformed.as_bytes(), true), safe);
+        }
+        assert_eq!(
+            redact_output_prefix(br#"{"\u0070assword":"escaped-key"}"#, true),
+            r#"{"password":"[redacted]"}"#
+        );
+    }
+
+    #[test]
+    fn bracketed_progress_and_process_labels_are_not_withheld_as_json() {
+        let input = "[node] [1/2] [failed] ready\n";
+        assert_eq!(redact_output_prefix(input.as_bytes(), false), input);
     }
 }

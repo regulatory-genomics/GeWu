@@ -541,11 +541,18 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
+            let history = Arc::new(std::sync::Mutex::new(None));
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
-                tokio::spawn(handle_fake_connection(stream, tx.clone(), None, false));
+                tokio::spawn(handle_fake_connection(
+                    stream,
+                    tx.clone(),
+                    None,
+                    false,
+                    history.clone(),
+                ));
             }
         });
         (addr, rx)
@@ -588,12 +595,19 @@ mod tests {
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let tracked = Arc::clone(&connections);
         tokio::spawn(async move {
+            let history = Arc::new(std::sync::Mutex::new(None));
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
                 let tx = tx.clone();
-                let handle = tokio::spawn(handle_fake_connection(stream, tx, None, false));
+                let handle = tokio::spawn(handle_fake_connection(
+                    stream,
+                    tx,
+                    None,
+                    false,
+                    history.clone(),
+                ));
                 tracked
                     .lock()
                     .expect("connection list poisoned")
@@ -608,6 +622,7 @@ mod tests {
         ops: tokio::sync::mpsc::UnboundedSender<String>,
         records: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
         saved: bool,
+        history: Arc<std::sync::Mutex<Option<Value>>>,
     ) {
         let (reader, mut writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
@@ -655,12 +670,12 @@ mod tests {
             let replies: Vec<Value> = match op {
                 "subscribe_session" => vec![
                     json!({"type":"ready", "id":id, "request_id":"", "session_id":"sess-1", "agent":"build"}),
-                    json!({"type":"session_snapshot", "session_id":"sess-1", "messages":[{"role":"user", "content":[{"type":"text", "text":"run a tool"}]}], "frames":[
+                    history.lock().unwrap().clone().unwrap_or_else(|| json!({"type":"session_snapshot", "session_id":"sess-1", "messages":[{"role":"user", "content":[{"type":"text", "text":"run a tool"}]}], "frames":[
                         {"type":"event", "id":null, "request_id":"req-1", "event":{"type":"content_delta", "delta":"Working"}},
                         {"type":"event", "id":null, "request_id":"req-1", "event":{"type":"tool_start", "tool":"bash", "input":"seq 10"}},
                         {"type":"event", "id":null, "request_id":"req-1", "event":{"type":"tool_finish", "tool":"bash", "title":"seq 10", "output":"line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10"}},
                         {"type":"event", "id":null, "request_id":"req-1", "event":{"type":"content_delta", "delta":"hello world"}}
-                    ], "busy":false, "seq":4}),
+                    ], "busy":false, "seq":4})),
                 ],
                 "info" => vec![json!({
                     "type": "info", "id": id, "model": "fake-model", "provider": "fake",
@@ -721,7 +736,7 @@ mod tests {
                         .map(|payload| payload.len() * 3 / 4)
                         .unwrap_or(0),
                 })],
-                "interrupt" => {
+                "interrupt" | "close_session" => {
                     vec![json!({"type": "interrupted", "id": id, "request_id": "req-1"})]
                 }
                 "delete_session" => vec![
@@ -851,6 +866,24 @@ mod tests {
                         "type": "result", "id": null, "request_id": request_id,
                         "session_id": "sess-1", "response": "hello world",
                     }));
+                    // Replay the actual conversation, not a static unrelated tool card.
+                    let mut history = history.lock().unwrap();
+                    let snapshot = history.get_or_insert_with(|| json!({
+                        "type":"session_snapshot", "session_id":"sess-1",
+                        "messages":[], "frames":[], "busy":false, "seq":0,
+                    }));
+                    if snapshot["messages"].as_array().unwrap().is_empty() {
+                        snapshot["messages"] = json!([{"role":"user", "content":[{"type":"text", "text":prompt}]}]);
+                    } else {
+                        snapshot["frames"].as_array_mut().unwrap().push(json!({
+                            "type":"event", "id":null, "request_id":request_id,
+                            "event":{"type":"steered", "text":prompt},
+                        }));
+                    }
+                    snapshot["frames"].as_array_mut().unwrap().extend(
+                        replies.iter().filter(|reply| reply["type"] == "event").cloned(),
+                    );
+                    snapshot["seq"] = json!(snapshot["frames"].as_array().unwrap().len());
                     replies
                 }
                 _ => Vec::new(),
@@ -911,8 +944,9 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let upstream = listener.local_addr().unwrap();
             tokio::spawn(async move {
+                let history = Arc::new(std::sync::Mutex::new(None));
                 while let Ok((stream, _)) = listener.accept().await {
-                    tokio::spawn(handle_fake_connection(stream, ops.clone(), Some(records.clone()), saved));
+                    tokio::spawn(handle_fake_connection(stream, ops.clone(), Some(records.clone()), saved, history.clone()));
                 }
             });
             let addr = spawn_gui(AppState {
@@ -1431,7 +1465,7 @@ mod tests {
             loop {
                 let value = next_json(&mut ws).await;
                 assert_ne!(value["type"], "error");
-                if value["type"] == "tabs" {
+                if value["type"] == "tabs" && value["active"].as_u64() != Some(initial) {
                     assert_eq!(value["tabs"].as_array().unwrap().len(), 1);
                     assert_ne!(value["active"].as_u64().unwrap(), initial);
                     assert_eq!(value["tabs"][0]["workspace"], "cwd");
@@ -1475,7 +1509,7 @@ mod tests {
             while let Ok(op) = ops.try_recv() {
                 observed.push(op);
             }
-            assert!(observed.iter().any(|op| op == "interrupt"));
+            assert!(observed.iter().any(|op| op == "close_session"));
             assert!(!observed.iter().any(|op| op == "delete_session"));
         })
         .await
@@ -1489,6 +1523,7 @@ mod tests {
             let (ops, _rx) = tokio::sync::mpsc::unbounded_channel();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let upstream = listener.local_addr().unwrap();
+            let history = Arc::new(std::sync::Mutex::new(None));
             tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
                     tokio::spawn(handle_fake_connection(
@@ -1496,6 +1531,7 @@ mod tests {
                         ops.clone(),
                         Some(records.clone()),
                         true,
+                        history.clone(),
                     ));
                 }
             });
@@ -2136,10 +2172,13 @@ mod tests {
 
         // Let the ask's remaining terminal messages (status/tabs) drain so the
         // only thing after the toggle is its own reply.
-        while tokio::time::timeout(std::time::Duration::from_millis(150), next_json(&mut ws))
-            .await
-            .is_ok()
-        {}
+        while let Ok(value) =
+            tokio::time::timeout(Duration::from_millis(150), next_json(&mut ws)).await
+        {
+            if value["type"] == "transcript" {
+                transcript = value["html"].as_str().unwrap().to_string();
+            }
+        }
 
         // Take the block index straight from the rendered card.
         let marker = "data-action=\"toggle_tool\"";
@@ -2212,10 +2251,13 @@ mod tests {
         assert!(!transcript.contains("<img"), "{transcript}");
         assert!(!transcript.contains("ZmFrZQ=="), "{transcript}");
 
-        while tokio::time::timeout(std::time::Duration::from_millis(150), next_json(&mut ws))
-            .await
-            .is_ok()
-        {}
+        while let Ok(value) =
+            tokio::time::timeout(Duration::from_millis(150), next_json(&mut ws)).await
+        {
+            if value["type"] == "transcript" {
+                transcript = value["html"].as_str().unwrap().to_string();
+            }
+        }
 
         // Take the block index straight from the rendered card.
         let marker = "data-action=\"toggle_tool\"";
@@ -2375,10 +2417,13 @@ mod tests {
 
         // Let the ask's remaining terminal messages drain so the only thing
         // after the toggle is its own reply.
-        while tokio::time::timeout(std::time::Duration::from_millis(150), next_json(&mut ws))
-            .await
-            .is_ok()
-        {}
+        while let Ok(value) =
+            tokio::time::timeout(Duration::from_millis(150), next_json(&mut ws)).await
+        {
+            if value["type"] == "transcript" {
+                transcript = value["html"].as_str().unwrap().to_string();
+            }
+        }
 
         // Take the block index straight from the rendered toggle.
         let marker = "data-action=\"toggle_thought\"";

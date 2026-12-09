@@ -12,6 +12,7 @@
 
 pub mod cli;
 mod download;
+mod observation;
 mod plugin_apps;
 mod plugins;
 mod protocol;

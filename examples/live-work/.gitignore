@@ -1,0 +1,7 @@
+__pycache__/
+*.html
+*.acceptance.json
+*.log
+*.pid
+*.starts
+release

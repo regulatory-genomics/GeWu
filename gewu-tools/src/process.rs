@@ -58,6 +58,7 @@ pub struct ProcessScope {
     #[cfg(target_os = "linux")]
     session: u32,
     cleaned: bool,
+    retry_fenced: bool,
 }
 
 /// Persist before releasing work to the child; never recover by PID alone.
@@ -154,6 +155,7 @@ impl ProcessScope {
             session: child.id().expect("unreaped child"),
             child,
             cleaned: false,
+            retry_fenced: false,
         })
     }
 
@@ -205,6 +207,33 @@ impl ProcessScope {
         self.cleanup(timeout, true).await
     }
 
+    pub(crate) fn quarantine(&mut self) {
+        self.retry_fenced = true;
+    }
+
+    pub(crate) async fn retry_stop(
+        &mut self,
+        receipt: &ProcessReceipt,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        self.quarantine();
+        #[cfg(target_os = "linux")]
+        if receipt.session != self.session {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "process receipt does not own this scope",
+            ));
+        }
+        Self::recover(receipt, timeout).await?;
+        tokio::time::timeout(timeout, self.child.wait())
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "verified child did not settle")
+            })??;
+        self.cleaned = true;
+        Ok(())
+    }
+
     async fn cleanup(&mut self, timeout: Duration, force: bool) -> io::Result<()> {
         if self.cleaned {
             return Ok(());
@@ -237,6 +266,11 @@ impl ProcessScope {
 impl Drop for ProcessScope {
     fn drop(&mut self) {
         if !self.cleaned {
+            if self.retry_fenced {
+                // A retired numeric session/group may now belong to unrelated work.
+                let _ = self.child.start_kill();
+                return;
+            }
             #[cfg(target_os = "linux")]
             let _ = self.remaining(true);
             kill_group(&mut self.child);
@@ -336,5 +370,41 @@ mod linux {
             }
         }
         Ok(live)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn quarantined_retry_and_drop_never_signal_a_recycled_session_identity() {
+        let mut command = Command::new("bash");
+        command.args(["-c", "true"]);
+        let mut retired = ProcessScope::spawn(command).unwrap();
+        let mut receipt = retired.receipt().unwrap();
+        retired.child_mut().wait().await.unwrap();
+        let mut command = Command::new("bash");
+        command.args(["-c", "sleep 60"]);
+        let mut unrelated = ProcessScope::spawn(command).unwrap();
+        let replacement = unrelated.receipt().unwrap();
+        // Simulate numeric SID reuse without forcing the host PID namespace to wrap.
+        retired.session = replacement.session;
+        receipt.session = replacement.session;
+        receipt.start = replacement.start.saturating_sub(1);
+        retired.quarantine();
+        assert!(
+            retired
+                .retry_stop(&receipt, Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        drop(retired);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), unrelated.child_mut().wait())
+                .await
+                .is_err()
+        );
+        unrelated.stop(Duration::from_secs(2)).await.unwrap();
     }
 }

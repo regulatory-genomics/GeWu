@@ -241,6 +241,7 @@ fn test_estimate_message_tokens_assistant_with_tool_calls() {
 #[test]
 fn test_estimate_message_tokens_tool() {
     let msg = Message::Tool {
+        execution_link: None,
         invocation_id: None,
         tool_call_id: "call_1".to_string(),
         tool_name: Some("read_file".to_string()),
@@ -255,6 +256,7 @@ fn test_estimate_message_tokens_tool() {
 
 fn tool_message(content: &str) -> Message {
     Message::Tool {
+        execution_link: None,
         invocation_id: None,
         tool_call_id: "call_1".to_string(),
         tool_name: Some("tool".to_string()),

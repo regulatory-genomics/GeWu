@@ -19,6 +19,7 @@ pub(crate) enum Step {
 /// A running fake server bound to an OS-assigned port.
 pub(crate) struct FakeServer {
     pub port: u16,
+    pub received: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     shutdown: mpsc::Sender<()>,
 }
 
@@ -38,6 +39,8 @@ pub(crate) async fn spawn(
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
 
     let script = std::sync::Arc::new(script);
+    let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests = received.clone();
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -45,8 +48,9 @@ pub(crate) async fn spawn(
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { break };
                     let script = script.clone();
+                    let requests = requests.clone();
                     tokio::spawn(async move {
-                        handle_connection(stream, script()).await;
+                        handle_connection(stream, script(), requests).await;
                     });
                 }
             }
@@ -55,19 +59,28 @@ pub(crate) async fn spawn(
 
     FakeServer {
         port,
+        received,
         shutdown: shutdown_tx,
     }
 }
 
 /// Handle one connection: for each line received, pop a step and act on it.
-async fn handle_connection(stream: TcpStream, mut steps: VecDeque<Step>) {
+async fn handle_connection(
+    stream: TcpStream,
+    mut steps: VecDeque<Step>,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
     let (reader_half, mut writer_half) = stream.into_split();
     let mut lines = BufReader::new(reader_half).lines();
 
     loop {
-        if lines.next_line().await.is_err() {
+        let Ok(Some(line)) = lines.next_line().await else {
             break;
-        }
+        };
+        requests
+            .lock()
+            .unwrap()
+            .push(serde_json::from_str(&line).unwrap());
         match steps.pop_front() {
             Some(Step::Reply(outs)) => {
                 for out in outs {

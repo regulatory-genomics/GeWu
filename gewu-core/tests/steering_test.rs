@@ -225,10 +225,17 @@ async fn background_delivery_at_finish_boundary_resumes_without_user_input() {
     inbox.unpause();
     assert!(inbox.should_resume());
     let mut stream = Box::pin(agent.resume_with_inbox(inbox.clone()));
+    let mut delivered = Vec::new();
     while let Some(event) = stream.next().await {
-        event.unwrap();
+        if let AgentEvent::Steered { text } = event.unwrap() {
+            delivered.push(text);
+        }
     }
     drop(stream);
+    assert_eq!(
+        delivered,
+        vec!["Background workflow run: completed\nresult"]
+    );
     assert_eq!(llm.requests().len(), 2);
     assert_eq!(
         user_texts(&llm.requests()[1]),

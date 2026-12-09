@@ -258,6 +258,7 @@ mod tests {
         let history = [
             restored.clone(),
             Message::Tool {
+                execution_link: None,
                 invocation_id: None,
                 tool_call_id: "call_1".into(),
                 tool_name: Some("read".into()),

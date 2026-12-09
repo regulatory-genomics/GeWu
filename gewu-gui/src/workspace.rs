@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use gewu_client::session::{Block, Phase, SessionModel};
-use gewu_protocol::TokenUsage;
+use gewu_protocol::{ChildSnapshot, Message, ServerMessage, SubagentSummary, TokenUsage};
 
 use crate::protocol::TabInfo;
 use crate::workflow::WfSnapshot;
@@ -28,6 +28,11 @@ pub const TRANSCRIPT_MAX_BLOCKS: usize = 150;
 /// One tab: a conversation plus its view state.
 #[derive(Debug)]
 pub struct Tab {
+    pub parent_session_id: Option<String>,
+    pub children: Vec<SubagentSummary>,
+    pub next_child_cursor: Option<i64>,
+    pub child: Option<ChildHistory>,
+    pub block_keys: Vec<String>,
     pub agent: String,
     pub workspace: String,
     /// Stable id, unaffected by closing other tabs.
@@ -70,9 +75,29 @@ pub struct Tab {
     pub pending_history: bool,
 }
 
+/// Storage cursors and public replay for one view, not a second conversation model.
+#[derive(Debug, Default)]
+pub struct ChildHistory {
+    pub snapshot: Option<ChildSnapshot>,
+    pub rows: BTreeMap<i64, Message>,
+    pub frames: Vec<ServerMessage>,
+    pub generation: u64,
+    pub loading: bool,
+    pub join_until: Option<i64>,
+    pub join_budget: usize,
+    pub join_next: Option<i64>,
+    pub connecting: bool,
+    pub error: Option<String>,
+}
+
 impl Tab {
     fn new(id: u64) -> Self {
         Self {
+            parent_session_id: None,
+            children: vec![],
+            next_child_cursor: None,
+            child: None,
+            block_keys: vec![],
             agent: "build".into(),
             workspace: "cwd".into(),
             id,
@@ -99,6 +124,221 @@ impl Tab {
 
     pub fn busy(&self) -> bool {
         self.model.phase == Phase::Busy
+    }
+
+    pub fn child_available(&self) -> bool {
+        self.child.as_ref().is_some_and(|h| {
+            !h.connecting && h.error.is_none() && h.snapshot.as_ref().is_some_and(|s| s.available)
+        })
+    }
+
+    pub fn block_key(&self, index: usize) -> String {
+        if let Some(Block::Tool {
+            invocation_id: Some(id),
+            ..
+        }) = self.model.blocks.get(index)
+        {
+            return format!("tool:{id}");
+        }
+        self.block_keys
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| format!("block:{index}"))
+    }
+
+    pub fn record_child_keys(&mut self, before: usize, source: &str) {
+        for index in before..self.model.blocks.len() {
+            self.block_keys.push(format!("{source}:{}", index - before));
+        }
+    }
+
+    pub fn child_snapshot(
+        &mut self,
+        mut snapshot: ChildSnapshot,
+        messages: Vec<Message>,
+        frames: Vec<ServerMessage>,
+        busy: bool,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            snapshot.message_ids.len() == messages.len(),
+            "child snapshot row identity mismatch"
+        );
+        let history = self
+            .child
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("not a child view"))?;
+        let first = snapshot.message_ids.first().copied();
+        if let Some(old) = &history.snapshot {
+            let upper = history.join_until.unwrap_or(old.history_upper);
+            if !history.rows.is_empty() && snapshot.next_cursor.is_some_and(|c| c > upper) {
+                if history.join_until.is_none() {
+                    history.join_next = old.next_cursor;
+                }
+                history.join_until = Some(upper);
+                // shortcut: auto-join at most four bounded pages; Load earlier continues larger gaps.
+                history.join_budget = 4;
+            } else if history
+                .rows
+                .keys()
+                .next()
+                .zip(first)
+                .is_some_and(|(&old, new)| old < new)
+            {
+                snapshot.next_cursor = old.next_cursor;
+            }
+        }
+        history.rows.retain(|&id, _| id <= snapshot.history_upper);
+        history
+            .rows
+            .extend(snapshot.message_ids.iter().copied().zip(messages));
+        history.frames = frames;
+        history.snapshot = Some(snapshot);
+        history.connecting = false;
+        history.error = None;
+        history.loading = false;
+        self.model.phase = if busy { Phase::Busy } else { Phase::Idle };
+        let joined = history.join_until.is_none();
+        if joined {
+            self.rebuild_child();
+        }
+        Ok(joined)
+    }
+
+    pub fn child_page(
+        &mut self,
+        generation: u64,
+        period: &str,
+        upper: i64,
+        cursor: i64,
+        result: gewu_client::Result<serde_json::Value>,
+    ) -> anyhow::Result<bool> {
+        let Some(history) = self.child.as_mut() else {
+            return Ok(false);
+        };
+        let Some(snapshot) = history.snapshot.as_mut() else {
+            return Ok(false);
+        };
+        if history.generation != generation
+            || snapshot.period_id != period
+            || snapshot.history_upper != upper
+            || snapshot.next_cursor != Some(cursor)
+        {
+            return Ok(false);
+        }
+        history.loading = false;
+        let value = result?;
+        let joining = history.join_until.is_some();
+        let ids: Vec<i64> = serde_json::from_value(value["message_ids"].clone())?;
+        let messages: Vec<Message> = serde_json::from_value(value["messages"].clone())?;
+        let next = value["next_cursor"].as_i64();
+        anyhow::ensure!(
+            ids.len() == messages.len()
+                && ids.iter().all(|&id| id > 0 && id < cursor && id <= upper)
+                && next.is_none_or(|next| next > 0 && next < cursor),
+            "invalid child history page"
+        );
+        history.rows.extend(ids.into_iter().zip(messages));
+        snapshot.next_cursor = next;
+        if history
+            .join_until
+            .is_some_and(|boundary| next.is_none_or(|c| c <= boundary))
+        {
+            history.join_until = None;
+            snapshot.next_cursor = next.zip(history.join_next.take()).map(|(a, b)| a.min(b));
+        }
+        if history.join_until.is_none() {
+            self.rebuild_child();
+            if !joining && !self.follow {
+                self.transcript_start = 0;
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn rebuild_child(&mut self) {
+        let first = self.block_key(self.transcript_start);
+        let expanded: Vec<_> = self
+            .expanded_outputs
+            .iter()
+            .map(|&i| self.block_key(i))
+            .collect();
+        let groups: Vec<_> = self
+            .expanded_groups
+            .iter()
+            .map(|&i| self.block_key(i))
+            .collect();
+        let Some(history) = &self.child else { return };
+        let mut model = SessionModel::new();
+        model.set_session(self.model.session_id.clone());
+        let mut keys = Vec::new();
+        for (&id, message) in &history.rows {
+            let before = model.blocks.len();
+            let pending_tool = if let Message::Tool { tool_name, .. } = message {
+                let open: Vec<_> = model
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| matches!(b, Block::Tool { output: None, .. }))
+                    .collect();
+                open.iter().find(|(_,b)| matches!(b,Block::Tool {tool,..} if tool_name.as_ref().is_none_or(|name| name==tool)))
+                    .or(open.first()).map(|(i,_)| *i)
+            } else {
+                None
+            };
+            model.apply_message(message);
+            for index in before..model.blocks.len() {
+                keys.push(format!("row:{id}:{}", index - before));
+            }
+            if let Some(index) = pending_tool {
+                keys[index] = format!("row:{id}:0");
+            }
+        }
+        let period = history
+            .snapshot
+            .as_ref()
+            .map(|s| s.period_id.as_str())
+            .unwrap_or("");
+        for (frame_index, frame) in history.frames.iter().enumerate() {
+            let before = model.blocks.len();
+            match frame {
+                ServerMessage::Event { event, .. } => {
+                    if let Ok(event) =
+                        serde_json::from_value::<gewu_protocol::AgentEvent>(event.clone())
+                    {
+                        model.apply_event(&event);
+                    }
+                }
+                ServerMessage::Result { .. } => model.finish_ask(),
+                ServerMessage::Error { error, .. } => model.fail(error.clone()),
+                _ => {}
+            }
+            for index in before..model.blocks.len() {
+                keys.push(format!("live:{period}:{frame_index}:{}", index - before));
+            }
+        }
+        model.phase = self.model.phase;
+        self.model = model;
+        self.block_keys = keys;
+        self.expanded_outputs = (0..self.model.blocks.len())
+            .filter(|&i| expanded.contains(&self.block_key(i)))
+            .collect();
+        self.expanded_groups = (0..self.model.blocks.len())
+            .filter(|&i| groups.contains(&self.block_key(i)))
+            .map(|mut i| {
+                while i > 0
+                    && crate::view::same_tool_run(&self.model.blocks[i - 1], &self.model.blocks[i])
+                {
+                    i -= 1;
+                }
+                i
+            })
+            .collect();
+        self.transcript_start = (0..self.model.blocks.len())
+            .find(|&i| self.block_key(i) == first)
+            .unwrap_or(0);
+        if self.follow {
+            self.reset_transcript_window();
+        }
     }
 
     /// Re-anchor the rendered window on the newest blocks.
@@ -154,6 +394,17 @@ impl Tab {
             session_id: self.model.session_id.clone(),
             workspace: self.workspace.clone(),
             updated_at_ms: self.updated_at_ms,
+            parent_session_id: self.parent_session_id.clone(),
+            children: self.children.clone(),
+            next_child_cursor: self.next_child_cursor,
+            task_status: self
+                .child
+                .as_ref()
+                .and_then(|h| h.snapshot.as_ref())
+                .and_then(|s| s.status.as_ref())
+                .map(|s| s.status.clone()),
+            child_available: self.child_available(),
+            task_profile: self.parent_session_id.as_ref().map(|_| self.agent.clone()),
         }
     }
 }
@@ -286,6 +537,13 @@ impl Workspace {
 
 /// Saved title, first user prompt, short session ID, then `new` for an unused tab.
 pub fn tab_title(tab: &Tab) -> String {
+    if tab.parent_session_id.is_some() {
+        return format!(
+            "{} · {}",
+            tab.agent,
+            short_id(tab.model.session_id.as_deref().unwrap_or(""))
+        );
+    }
     if let Some(title) = tab
         .title
         .as_deref()
@@ -333,6 +591,240 @@ pub fn short_id(session_id: &str) -> String {
 mod tests {
     use super::*;
     use gewu_protocol::{AgentEvent, ContentPart, Message, SessionSummary};
+
+    fn child_snapshot(
+        ids: Vec<i64>,
+        upper: i64,
+        period: &str,
+        cursor: Option<i64>,
+    ) -> ChildSnapshot {
+        ChildSnapshot {
+            owner_session_id: "parent".into(),
+            profile: "explore".into(),
+            available: true,
+            status: None,
+            period_id: period.into(),
+            history_upper: upper,
+            message_ids: ids,
+            next_cursor: cursor,
+        }
+    }
+    fn user(text: &str) -> Message {
+        Message::User {
+            content: vec![gewu_protocol::ContentPart::Text { text: text.into() }],
+        }
+    }
+
+    #[test]
+    fn child_page_races_preserve_the_new_snapshot_cursor_and_loaded_rows() {
+        let mut tab = Tab::new(1);
+        tab.parent_session_id = Some("parent".into());
+        tab.child = Some(ChildHistory {
+            generation: 1,
+            ..Default::default()
+        });
+        tab.child_snapshot(
+            child_snapshot(vec![3], 3, "old", Some(3)),
+            vec![user("old row")],
+            vec![],
+            false,
+        )
+        .unwrap();
+        tab.child_snapshot(
+            child_snapshot(vec![4, 5], 5, "new", Some(4)),
+            vec![user("new 4"), user("new 5")],
+            vec![],
+            true,
+        )
+        .unwrap();
+        tab.child.as_mut().unwrap().loading = true;
+        assert!(
+            !tab.child_page(
+                1,
+                "old",
+                3,
+                3,
+                Err(gewu_client::Error::Connection("late failure".into()))
+            )
+            .unwrap()
+        );
+        assert!(tab.child.as_ref().unwrap().loading);
+        assert_eq!(
+            tab.child
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .next_cursor,
+            Some(4)
+        );
+        assert!(tab.child_page(1,"new",5,4,Ok(serde_json::json!({"message_ids":[2,3],"messages":[user("older 2"),user("old row")],"next_cursor":2}))).unwrap());
+        assert_eq!(tab.child.as_ref().unwrap().rows.len(), 4);
+        assert!(tab.model.blocks.iter().any(|b| b.text() == "new 5"));
+        let count = tab.model.blocks.len();
+        assert!(
+            !tab.child_page(0, "new", 5, 2, Ok(serde_json::json!({})))
+                .unwrap()
+        );
+        assert_eq!(tab.model.blocks.len(), count);
+    }
+
+    #[test]
+    fn a_child_page_join_remaps_expansion_by_invocation_instead_of_old_block_index() {
+        let mut tab = Tab::new(1);
+        tab.child = Some(Default::default());
+        let tool:Message=serde_json::from_value(serde_json::json!({"role":"tool","tool_call_id":"call","invocation_id":"inv","tool_name":"read_file","content":"result"})).unwrap();
+        tab.child_snapshot(
+            child_snapshot(vec![2], 2, "period", Some(2)),
+            vec![tool],
+            vec![],
+            false,
+        )
+        .unwrap();
+        tab.expanded_outputs.insert(0);
+        let call:Message=serde_json::from_value(serde_json::json!({"role":"assistant","content":null,"reasoning":null,"replay":null,"tool_calls":[{"id":"call","type":"function","function":{"name":"read_file","arguments":"{}"}}]})).unwrap();
+        tab.child_page(
+            0,
+            "period",
+            2,
+            2,
+            Ok(serde_json::json!({"message_ids":[1],"messages":[call],"next_cursor":null})),
+        )
+        .unwrap();
+        assert_eq!(tab.model.blocks.len(), 1);
+        assert!(tab.expanded_outputs.contains(&0));
+        assert_eq!(tab.block_key(0), "tool:inv");
+    }
+
+    #[test]
+    fn prepending_tools_moves_an_expanded_group_to_its_new_run_start() {
+        let mut tab = Tab::new(1);
+        tab.child = Some(Default::default());
+        let tool = |id: &str, name: &str| -> Message {
+            serde_json::from_value(serde_json::json!({
+                "role":"tool","tool_call_id":id,"invocation_id":id,
+                "tool_name":name,"content":"result"
+            }))
+            .unwrap()
+        };
+        tab.child_snapshot(
+            child_snapshot(vec![3, 4], 4, "period", Some(3)),
+            vec![tool("second", "read_file"), tool("third", "read_file")],
+            vec![],
+            false,
+        )
+        .unwrap();
+        tab.expanded_groups.insert(0);
+        tab.expanded_outputs.insert(1);
+        tab.child_page(0,"period",4,3,Ok(serde_json::json!({
+            "message_ids":[1,2],"messages":[tool("standalone","skill"),tool("first","read_file")],
+            "next_cursor":null
+        }))).unwrap();
+        assert_eq!(tab.expanded_groups, HashSet::from([1]));
+        assert_eq!(tab.expanded_outputs, HashSet::from([3]));
+        assert_eq!(tab.block_key(1), "tool:first");
+        assert_eq!(tab.block_key(3), "tool:third");
+    }
+
+    #[test]
+    fn snapshot_gap_preserves_the_old_window_until_bounded_pages_bridge_it() {
+        let mut tab = Tab::new(1);
+        tab.child = Some(Default::default());
+        tab.child_snapshot(
+            child_snapshot(vec![10], 10, "old", Some(10)),
+            vec![user("old row")],
+            vec![],
+            false,
+        )
+        .unwrap();
+        assert!(
+            !tab.child_snapshot(
+                child_snapshot(vec![30], 30, "new", Some(30)),
+                vec![user("new row")],
+                vec![],
+                true
+            )
+            .unwrap()
+        );
+        assert_eq!(tab.model.blocks.len(), 1);
+        assert_eq!(tab.model.blocks[0].text(), "old row");
+        tab.child_page(
+            0,
+            "new",
+            30,
+            30,
+            Ok(serde_json::json!({
+                "message_ids":[20],"messages":[user("gap row")],"next_cursor":20
+            })),
+        )
+        .unwrap();
+        assert_eq!(tab.model.blocks.len(), 1);
+        tab.child_page(
+            0,
+            "new",
+            30,
+            20,
+            Ok(serde_json::json!({
+                "message_ids":[10],"messages":[user("old row")],"next_cursor":10
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            tab.model.blocks.iter().map(Block::text).collect::<Vec<_>>(),
+            vec!["old row", "gap row", "new row"]
+        );
+        assert_eq!(
+            tab.child
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .next_cursor,
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn following_children_reuse_the_transcript_window_and_reveal_cached_older_blocks() {
+        let mut tab = Tab::new(1);
+        tab.child = Some(ChildHistory {
+            rows: (1..=200)
+                .map(|id| (id, user(&format!("row {id}"))))
+                .collect(),
+            ..Default::default()
+        });
+        tab.rebuild_child();
+        assert_eq!(tab.model.blocks.len(), 200);
+        assert_eq!(tab.transcript_start, 100);
+        assert_eq!(tab.load_earlier(), Some((50, 100)));
+        assert_eq!(tab.model.blocks[50].text(), "row 51");
+        assert!(!tab.follow);
+    }
+
+    #[test]
+    fn a_child_rebuild_preserves_the_loaded_window_while_reading_older_rows() {
+        let mut tab = Tab::new(1);
+        tab.child = Some(ChildHistory {
+            rows: (101..=300)
+                .map(|id| (id, user(&format!("row {id}"))))
+                .collect(),
+            ..Default::default()
+        });
+        tab.rebuild_child();
+        tab.transcript_start = 50;
+        tab.follow = false;
+        let anchor = tab.block_key(tab.transcript_start);
+        tab.child
+            .as_mut()
+            .unwrap()
+            .rows
+            .extend((1..=100).map(|id| (id, user(&format!("row {id}")))));
+        tab.rebuild_child();
+        assert_eq!(tab.block_key(tab.transcript_start), anchor);
+        assert_eq!(tab.model.blocks[tab.transcript_start].text(), "row 151");
+    }
 
     fn user_message(text: &str) -> Message {
         Message::User {
@@ -434,6 +926,7 @@ mod tests {
     #[test]
     fn window_never_starts_inside_a_tool_run() {
         let tool = || Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),

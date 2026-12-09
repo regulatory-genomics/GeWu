@@ -135,6 +135,189 @@ pub struct AskBuilder<'a> {
 }
 
 impl Client {
+    /// Task control uses ordinary correlated requests, never the active ask slot.
+    pub async fn task(
+        &self,
+        owner: &str,
+        action: gewu_protocol::TaskAction,
+    ) -> Result<gewu_protocol::TaskReply> {
+        match self
+            .request(ClientRequest::task(
+                self.next_correlation_id(),
+                owner,
+                action,
+            ))
+            .await?
+        {
+            ServerMessage::Task { result, .. } => Ok(result),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "task")),
+        }
+    }
+
+    /// Admit one input. Reuse input_id with the identical payload after a lost reply.
+    pub async fn submit_task(
+        &self,
+        owner: &str,
+        input_id: &str,
+        request: gewu_protocol::TaskRequest,
+    ) -> Result<gewu_protocol::TaskReceipt> {
+        match self
+            .task(
+                owner,
+                gewu_protocol::TaskAction::Submit {
+                    input_id: input_id.into(),
+                    request,
+                },
+            )
+            .await?
+        {
+            gewu_protocol::TaskReply::Receipt(receipt) if receipt.input_id == input_id => {
+                Ok(receipt)
+            }
+            _ => Err(Error::Protocol("expected this task input's receipt".into())),
+        }
+    }
+
+    /// Wait only for the period covering this input. Timeout/drop does not cancel it.
+    pub async fn wait_task(
+        &self,
+        owner: &str,
+        receipt: &gewu_protocol::TaskReceipt,
+        timeout_ms: u64,
+    ) -> Result<gewu_protocol::TaskReport> {
+        match self
+            .task(
+                owner,
+                gewu_protocol::TaskAction::Wait {
+                    receipt: receipt.clone(),
+                    timeout_ms,
+                },
+            )
+            .await?
+        {
+            gewu_protocol::TaskReply::Report(report)
+                if report.owner_session_id == owner
+                    && report.task_id == receipt.task_id
+                    && report.input_ids.contains(&receipt.input_id) =>
+            {
+                Ok(report)
+            }
+            _ => Err(Error::Protocol(
+                "report does not cover this task input".into(),
+            )),
+        }
+    }
+
+    pub async fn task_status(
+        &self,
+        owner: &str,
+        task_id: &str,
+        input_id: Option<String>,
+    ) -> Result<gewu_protocol::TaskStatus> {
+        match self
+            .task(
+                owner,
+                gewu_protocol::TaskAction::Status {
+                    task_id: task_id.into(),
+                    input_id,
+                },
+            )
+            .await?
+        {
+            gewu_protocol::TaskReply::Status(status) if status.task_id == task_id => Ok(status),
+            _ => Err(Error::Protocol("expected this task's status".into())),
+        }
+    }
+
+    pub async fn cancel_task(
+        &self,
+        owner: &str,
+        task_id: &str,
+    ) -> Result<gewu_protocol::TaskStatus> {
+        match self
+            .task(
+                owner,
+                gewu_protocol::TaskAction::Cancel {
+                    task_id: task_id.into(),
+                },
+            )
+            .await?
+        {
+            gewu_protocol::TaskReply::Status(status) if status.task_id == task_id => Ok(status),
+            _ => Err(Error::Protocol(
+                "expected this task's cancellation status".into(),
+            )),
+        }
+    }
+
+    pub async fn read_task_report(
+        &self,
+        owner: &str,
+        task_id: &str,
+        report_id: &str,
+        cursor: usize,
+        limit: usize,
+    ) -> Result<gewu_protocol::TaskReportPage> {
+        match self
+            .task(
+                owner,
+                gewu_protocol::TaskAction::ReadReport {
+                    task_id: task_id.into(),
+                    report_id: report_id.into(),
+                    cursor,
+                    limit,
+                },
+            )
+            .await?
+        {
+            gewu_protocol::TaskReply::Page(page)
+                if page.report.task_id == task_id && page.report.report_id == report_id =>
+            {
+                Ok(page)
+            }
+            _ => Err(Error::Protocol("expected this task's report page".into())),
+        }
+    }
+
+    pub async fn detach_bash(
+        &self,
+        owner: &str,
+        invocation_id: &str,
+    ) -> Result<gewu_protocol::BashDetachResult> {
+        let request = ClientRequest::detach_bash(self.next_correlation_id(), owner, invocation_id);
+        match self.request(request).await? {
+            ServerMessage::BashDetached { result, .. } if result.invocation_id == invocation_id => {
+                Ok(result)
+            }
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "bash_detached")),
+        }
+    }
+
+    pub async fn observe(
+        &self,
+        owner: &str,
+        query: gewu_protocol::Observation,
+    ) -> Result<serde_json::Value> {
+        let request = ClientRequest::observe(self.next_correlation_id(), owner, query);
+        match self.request(request).await? {
+            ServerMessage::Observation { result, .. } => Ok(result),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "observation")),
+        }
+    }
+
+    pub async fn list_bash_jobs(&self, owner: &str) -> Result<Vec<gewu_protocol::BashJobSummary>> {
+        let request = ClientRequest::list_bash_jobs(self.next_correlation_id(), owner);
+        match self.request(request).await? {
+            ServerMessage::BashJobs {
+                session_id, jobs, ..
+            } if session_id == owner => Ok(jobs),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "bash_jobs")),
+        }
+    }
     pub async fn workflow(
         &self,
         workspace: impl Into<String>,
@@ -156,6 +339,22 @@ impl Client {
     /// Observe this session across turn boundaries until the connection closes.
     pub async fn watch_session(&self, session_id: impl Into<String>) -> Result<AskStream> {
         let request = ClientRequest::subscribe_session(self.next_correlation_id(), session_id);
+        self.watch(request).await
+    }
+
+    /// Observe one owned child on a dedicated connection; never replaces a parent watch.
+    pub async fn watch_task(&self, owner: &str, task_id: &str) -> Result<AskStream> {
+        self.watch(ClientRequest::task(
+            self.next_correlation_id(),
+            owner,
+            gewu_protocol::TaskAction::Subscribe {
+                task_id: task_id.into(),
+            },
+        ))
+        .await
+    }
+
+    async fn watch(&self, request: ClientRequest) -> Result<AskStream> {
         let (tx, rx) = oneshot::channel();
         self.commands
             .send(Command::Subscribe {
@@ -518,6 +717,22 @@ impl Client {
     }
 
     /// Delete a persisted session's messages from the store.
+    /// Release a session's running work (turn, owned child tasks and managed
+    /// commands) without deleting its stored history.
+    pub async fn close_session(&self, session_id: &str) -> Result<()> {
+        match self
+            .request(ClientRequest::close_session(
+                self.next_correlation_id(),
+                session_id,
+            ))
+            .await?
+        {
+            ServerMessage::Interrupted { .. } => Ok(()),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "interrupted")),
+        }
+    }
+
     pub async fn delete_session(&self, session_id: impl Into<String>) -> Result<()> {
         let request = ClientRequest::delete_session(self.next_correlation_id(), session_id);
         match self.request(request).await? {

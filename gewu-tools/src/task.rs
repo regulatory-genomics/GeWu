@@ -18,7 +18,9 @@
 
 use async_trait::async_trait;
 use gewu_core::Agent;
-use gewu_core::types::{AgentEvent, ToolContext, ToolResult, summarize_tool_input};
+use gewu_core::types::{
+    AgentEvent, TaskReceipt, TaskRequest, TaskStatus, ToolContext, ToolResult, summarize_tool_input,
+};
 use schemars::schema::RootSchema;
 use serde::Deserialize;
 use std::error::Error;
@@ -119,21 +121,36 @@ pub trait AgentFactory: Send + Sync {
     }
 }
 
+/// Optional interactive host. Factories and workflow workers remain synchronous.
+#[async_trait]
+pub trait TaskHost: Send + Sync {
+    async fn submit(
+        &self,
+        ctx: &ToolContext,
+        request: TaskRequest,
+    ) -> Result<TaskReceipt, Box<dyn Error + Send + Sync>>;
+    async fn status(
+        &self,
+        owner: &str,
+        task_id: &str,
+        input_id: Option<&str>,
+    ) -> Result<TaskStatus, Box<dyn Error + Send + Sync>>;
+    async fn cancel(
+        &self,
+        owner: &str,
+        task_id: &str,
+    ) -> Result<TaskStatus, Box<dyn Error + Send + Sync>>;
+}
+
+const LOCAL: &str = "This host runs tasks synchronously: this call returns the child result and task_id after execution finishes.";
+const HOSTED: &str = "This host admits tasks asynchronously and returns {task_id,input_id,status:\"queued\"}, not the result. Continue your own work; each settled child period reports to you automatically. Reuse task_id to add instructions, including while the child is busy. Use task_status to inspect (do not poll in a loop) and task_cancel to stop. A report may still list outstanding background Bash: idle or a succeeded period does not verify the goal.";
+
 pub struct TaskTool {
     factory: Arc<dyn AgentFactory>,
     description: String,
     /// Subagent types this tool may launch; enforced in `execute`.
     allowed: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct TaskArgs {
-    #[allow(dead_code)]
-    description: String,
-    prompt: String,
-    subagent_type: String,
-    #[serde(default)]
-    task_id: Option<String>,
+    host: Option<Arc<dyn TaskHost>>,
 }
 
 fn schema() -> RootSchema {
@@ -181,12 +198,23 @@ impl TaskTool {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let description = include_str!("prompts/task.txt").replace("{agents}", &agent_list);
+        let description = include_str!("prompts/task.txt")
+            .replace("{agents}", &agent_list)
+            .replace("{execution}", LOCAL);
         Self {
             factory,
             description,
             allowed,
+            host: None,
         }
+    }
+
+    pub fn with_host(mut self, host: Option<Arc<dyn TaskHost>>) -> Self {
+        if host.is_some() {
+            self.description = self.description.replace(LOCAL, HOSTED);
+        }
+        self.host = host;
+        self
     }
 }
 
@@ -209,7 +237,7 @@ impl Tool for TaskTool {
         args: serde_json::Value,
         ctx: &ToolContext,
     ) -> Result<ToolResult, Box<dyn Error + Send + Sync>> {
-        let input: TaskArgs = serde_json::from_value(args)?;
+        let input: TaskRequest = serde_json::from_value(args)?;
 
         if !self.allowed.iter().any(|name| name == &input.subagent_type) {
             return Ok(ToolResult::new(
@@ -222,6 +250,13 @@ impl Tool for TaskTool {
             ));
         }
 
+        if let Some(host) = &self.host {
+            let receipt = host.submit(ctx, input.clone()).await?;
+            return Ok(ToolResult::new(
+                input.description,
+                serde_json::to_string(&receipt)?,
+            ));
+        }
         let (mut agent, session_id) = self
             .factory
             .create_in(
@@ -232,6 +267,11 @@ impl Tool for TaskTool {
             )
             .await
             .map_err(|e| format!("Failed to create agent: {}", e))?;
+        ctx.link_execution(gewu_core::types::ExecutionLink::Subagent(
+            session_id.clone(),
+        ));
+        agent.set_tool_abort(ctx.abort.clone());
+        agent.repair_interrupted_tools().await;
 
         use futures_util::StreamExt;
         let mut stream = Box::pin(agent.ask(&input.prompt));
@@ -288,6 +328,52 @@ impl Tool for TaskTool {
                 "task_id: {}\n\n<task_result>\n{}\n</task_result>",
                 session_id, result
             ),
+        ))
+    }
+}
+
+pub struct TaskControlTool(pub Arc<dyn TaskHost>, pub bool);
+
+#[async_trait]
+impl Tool for TaskControlTool {
+    fn name(&self) -> &str {
+        if self.1 { "task_cancel" } else { "task_status" }
+    }
+    fn description(&self) -> &str {
+        if self.1 {
+            "Explicitly stop your delegated child and its owned background Bash. Idempotent; cleanup failure retains ownership. Does not cancel a workflow or wake you to retry."
+        } else {
+            "Read your child's current state or the report covering input_id, without executing or consuming it. Missing live state is unavailable, not success. Do not poll in a loop; reports arrive automatically."
+        }
+    }
+    fn schema(&self) -> RootSchema {
+        let mut schema = serde_json::json!({"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false});
+        if !self.1 {
+            schema["properties"]["input_id"] = serde_json::json!({"type":"string"});
+        }
+        serde_json::from_value(schema).unwrap()
+    }
+    async fn execute(
+        &self,
+        args: serde_json::Value,
+        ctx: &ToolContext,
+    ) -> Result<ToolResult, Box<dyn Error + Send + Sync>> {
+        #[derive(Deserialize)]
+        struct Args {
+            task_id: String,
+            input_id: Option<String>,
+        }
+        let args: Args = serde_json::from_value(args)?;
+        let status = if self.1 {
+            self.0.cancel(&ctx.session_id, &args.task_id).await?
+        } else {
+            self.0
+                .status(&ctx.session_id, &args.task_id, args.input_id.as_deref())
+                .await?
+        };
+        Ok(ToolResult::new(
+            self.name(),
+            serde_json::to_string(&status)?,
         ))
     }
 }
@@ -421,6 +507,26 @@ mod tests {
             value["task_id"] = serde_json::json!(id);
         }
         value
+    }
+
+    #[tokio::test]
+    async fn unhosted_task_keeps_legacy_prompt_and_synchronous_result_semantics() {
+        let factory = Arc::new(MockFactory::new(content_finish_events()));
+        let tool = make_tool(factory.clone());
+        for prompt in [String::new(), "x".repeat(65537)] {
+            let mut input = args("Local delegation", "build", None);
+            input["prompt"] = serde_json::json!(prompt);
+            let result = tool
+                .execute(input, &ToolContext::new("local", "input"))
+                .await
+                .unwrap();
+            assert!(
+                result
+                    .output
+                    .contains("<task_result>\nworking\n</task_result>")
+            );
+        }
+        assert_eq!(factory.requests.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

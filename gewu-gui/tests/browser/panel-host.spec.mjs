@@ -67,6 +67,10 @@ test('binds an opaque frame, streams native HTTP, restores state and revokes sta
     await expect(frame.getByRole('heading')).toHaveText('Last event arrived');
     await frame.getByRole('button',{name:'Save view state'}).click();
     await expect(frame.getByRole('heading')).toHaveText('View state saved');
+    // Plugin activation may bind a session before any chat turn exists.
+    await page.reload();
+    await openPreview(page);
+    await expect(frame.getByRole('heading')).toHaveText('Saved state restored');
     // Chat emits tabs/snapshots. Neither may recreate the live iframe document.
     await frame.locator('body').evaluate(body => { body.dataset.live = 'original'; });
     const prompt = page.getByRole('textbox', {name:'Message'});

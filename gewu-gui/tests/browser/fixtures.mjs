@@ -9,7 +9,7 @@ import {join} from 'node:path';
 const repo = fileURLToPath(new URL('../../../', import.meta.url));
 const binary = process.env.GEWU_BIN ?? join(repo,'target/debug/gewu');
 
-async function port() {
+export async function port() {
   const server=createTcp(); server.listen(0,'127.0.0.1'); await once(server,'listening');
   const {port}=server.address(); server.close(); await once(server,'close'); return port;
 }
@@ -90,7 +90,10 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
     // the browser, is the surface that names plugin tools.
     const command = Array.isArray(askedMessage?.content) ? askedMessage.content.find(p => p.type === 'text')?.text ?? asked : asked;
     const askedCall = /^call\s+(\S+)\s+(\{[^\n]*\})$/m.exec(command.trim());
-    if (askedCall && !afterTool) {
+    if (asked.startsWith('Background bash ')) {
+      send({role:'assistant',content:'Background result received.'});
+      send({},'stop');
+    } else if (askedCall && !afterTool) {
       const name = turn.tools?.find(t => t.function.name === askedCall[1]
         || t.function.name.endsWith(`.${askedCall[1]}`)
         || (t.function.name.startsWith('plg_') && t.function.name.includes(`_${askedCall[1]}_`)))?.function.name;
@@ -183,7 +186,7 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
     server=serve();
     await ready();
   };
-  return {url,close,restart,root,other,home:temp,start,packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
+  return {url,close,restart,root,other,home:temp,start,tcp,packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
 }
 
 export function reply(response, text) {

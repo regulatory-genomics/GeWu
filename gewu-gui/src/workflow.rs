@@ -1238,6 +1238,7 @@ mod tests {
         let blocks = vec![
             Block::Assistant("before".into()),
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_start".into(),
@@ -1247,6 +1248,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
@@ -1268,6 +1270,7 @@ mod tests {
     fn skill_cards_bound_workflow_run_groups() {
         let blocks = vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "skill".into(),
@@ -1277,6 +1280,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_start".into(),
@@ -1286,6 +1290,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
@@ -1381,6 +1386,7 @@ mod tests {
         let id = workspace.open_blank();
         let tab = workspace.tab_mut(id).unwrap();
         tab.model.blocks = vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "workflow_start".into(),
@@ -1413,6 +1419,7 @@ mod tests {
         let tab = workspace.tab_mut(id).unwrap();
         tab.model.blocks = vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_start".into(),
@@ -1422,6 +1429,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),

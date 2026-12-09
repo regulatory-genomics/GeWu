@@ -160,7 +160,10 @@ async fn run_agent(agent: &mut gewu_core::Agent, prompt: &str, inbox: &Steering)
                         // The CLI runs without a question broker, so this
                         // tool is not offered here; nothing to render.
                         AgentEvent::QuestionAsked { .. }
-                        | AgentEvent::QuestionResolved { .. } => {}
+                        | AgentEvent::QuestionResolved { .. }
+                        | AgentEvent::ToolLinked { .. }
+                        | AgentEvent::DeliveryConsumed { .. } => {}
+                        AgentEvent::BashForeground { .. } | AgentEvent::BashForegroundEnded { .. } => {}
                         AgentEvent::Error { error } => {
                             stop_spinner(&mut spinner_active, is_tty)?;
                             error!("Error from agent: {}", error);
@@ -318,6 +321,8 @@ async fn run(cli: RunArgs) -> Result<()> {
             agents: boot.agents.clone(),
             workflow_progress: None,
             question_broker: None,
+            bash_jobs: None,
+            task_host: None,
             session_id: &session_id,
         },
         boot.log_writer,

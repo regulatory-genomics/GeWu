@@ -125,6 +125,8 @@ impl WorkflowHost {
             agents: self.agents.clone(),
             workflow_progress: None,
             question_broker: None,
+            bash_jobs: None,
+            task_host: None,
             session_id: "",
         })?;
         let policy = registry::profile_tool_policy(base, &self.agents, &[]);

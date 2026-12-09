@@ -271,6 +271,7 @@ mod tests {
             }]),
         };
         let tool = Message::Tool {
+            execution_link: None,
             invocation_id: None,
             tool_call_id: "call-1".to_string(),
             tool_name: Some("websearch".to_string()),

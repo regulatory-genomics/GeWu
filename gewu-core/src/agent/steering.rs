@@ -23,6 +23,11 @@ impl BackgroundNotification {
 pub enum InboxMessage {
     User(String),
     Background(BackgroundNotification),
+    Tracked {
+        id: String,
+        text: String,
+        user: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -47,6 +52,17 @@ struct Queue {
     paused: bool,
     closed: bool,
     active_jobs: usize,
+    passive: VecDeque<BackgroundNotification>,
+    tracked: VecDeque<(InboxMessage, bool)>,
+    consumed: Vec<String>,
+}
+
+impl Queue {
+    fn pending(&self) -> bool {
+        !self.users.is_empty()
+            || !self.background.is_empty()
+            || self.tracked.iter().any(|(_, wake)| *wake)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +92,10 @@ impl Default for Steering {
 }
 
 impl Steering {
+    pub fn same_inbox(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -97,6 +117,77 @@ impl Steering {
         Ok(())
     }
 
+    pub fn send_tracked(
+        &self,
+        id: impl Into<String>,
+        text: impl Into<String>,
+    ) -> anyhow::Result<()> {
+        self.deliver(id.into(), text.into(), true, true)
+    }
+
+    pub fn notify_tracked(
+        &self,
+        id: impl Into<String>,
+        text: impl Into<String>,
+        wake: bool,
+    ) -> anyhow::Result<()> {
+        self.deliver(id.into(), text.into(), false, wake)
+    }
+
+    fn deliver(&self, id: String, text: String, user: bool, wake: bool) -> anyhow::Result<()> {
+        let mut queue = self.inner.queue.lock().unwrap();
+        anyhow::ensure!(!queue.closed, "inbox closed");
+        anyhow::ensure!(
+            queue.tracked.len() + queue.consumed.len() < 32,
+            "inbox capacity reached"
+        );
+        queue
+            .tracked
+            .push_back((InboxMessage::Tracked { id, text, user }, wake));
+        if user {
+            queue.paused = false;
+        }
+        if wake {
+            self.wake();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn acknowledge_delivery(&self, id: String) {
+        let mut queue = self.inner.queue.lock().unwrap();
+        queue.tracked.retain(|(message, _)| !matches!(message, InboxMessage::Tracked { id: pending, .. } if pending == &id));
+        queue.consumed.push(id);
+    }
+
+    pub fn delivery_consumed(&self, id: &str) -> bool {
+        self.inner
+            .queue
+            .lock()
+            .unwrap()
+            .consumed
+            .iter()
+            .any(|entry| entry == id)
+    }
+
+    pub fn forget_delivery(&self, id: &str) {
+        self.inner
+            .queue
+            .lock()
+            .unwrap()
+            .consumed
+            .retain(|entry| entry != id);
+    }
+
+    pub fn take_consumed_deliveries(&self) -> Vec<String> {
+        std::mem::take(&mut self.inner.queue.lock().unwrap().consumed)
+    }
+
+    pub fn discard_tracked(&self) {
+        let mut queue = self.inner.queue.lock().unwrap();
+        queue.tracked.clear();
+        queue.consumed.clear();
+    }
+
     pub fn begin_background_job(&self) -> Option<BackgroundJob> {
         let mut queue = self.inner.queue.lock().unwrap();
         if queue.closed {
@@ -108,7 +199,7 @@ impl Steering {
 
     pub fn idle_action(&self) -> IdleAction {
         let mut queue = self.inner.queue.lock().unwrap();
-        if !queue.users.is_empty() || !queue.background.is_empty() {
+        if queue.pending() {
             IdleAction::Resume
         } else if queue.active_jobs != 0 {
             IdleAction::Wait
@@ -123,6 +214,9 @@ impl Steering {
         queue.closed = true;
         queue.users.clear();
         queue.background.clear();
+        queue.passive.clear();
+        queue.tracked.clear();
+        queue.consumed.clear();
         self.wake();
     }
 
@@ -161,8 +255,22 @@ impl Steering {
     pub fn drain_messages(&self) -> Vec<InboxMessage> {
         let mut queue = self.inner.queue.lock().unwrap();
         let mut messages: Vec<_> = queue.users.drain(..).map(InboxMessage::User).collect();
+        // Tracked items stay leased until memory insertion acknowledges them.
+        messages.extend(queue.tracked.iter().map(|(message, _)| message.clone()));
         messages.extend(queue.background.drain(..).map(InboxMessage::Background));
+        messages.extend(queue.passive.drain(..).map(InboxMessage::Background));
         messages
+    }
+
+    /// Collected at the next normal model boundary, never an idle wakeup.
+    pub fn notify_passive(&self, notification: BackgroundNotification) {
+        let mut queue = self.inner.queue.lock().unwrap();
+        if !queue.closed {
+            if queue.passive.len() == 32 {
+                queue.passive.pop_front();
+            }
+            queue.passive.push_back(notification);
+        }
     }
 
     pub fn drain(&self) -> Vec<String> {
@@ -171,18 +279,19 @@ impl Steering {
             .map(|message| match message {
                 InboxMessage::User(text) => text,
                 InboxMessage::Background(notification) => notification.text(),
+                InboxMessage::Tracked { text, .. } => text,
             })
             .collect()
     }
 
     pub fn is_pending(&self) -> bool {
         let queue = self.inner.queue.lock().unwrap();
-        !queue.users.is_empty() || !queue.background.is_empty()
+        queue.pending()
     }
 
     pub fn should_resume(&self) -> bool {
         let queue = self.inner.queue.lock().unwrap();
-        !queue.paused && (!queue.users.is_empty() || !queue.background.is_empty())
+        !queue.paused && queue.pending()
     }
 
     pub fn pause(&self) {
@@ -206,6 +315,20 @@ impl Steering {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn passive_bash_cancellation_does_not_request_another_turn() {
+        let inbox = Steering::new();
+        inbox.notify_passive(BackgroundNotification {
+            source: "bash".into(),
+            id: "job".into(),
+            status: "canceled".into(),
+            output: "use bash_output".into(),
+        });
+        assert!(!inbox.is_pending());
+        assert!(!inbox.should_resume());
+        assert_eq!(inbox.drain_messages().len(), 1);
+    }
+
     use super::*;
 
     #[test]

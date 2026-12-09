@@ -269,6 +269,7 @@ pub(super) fn normalize_tool_result(
         error,
         finish,
         message: Message::Tool {
+            execution_link: None,
             tool_call_id: call.id.clone(),
             invocation_id: None,
             tool_name: Some(tool_name),

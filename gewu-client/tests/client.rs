@@ -15,6 +15,76 @@ async fn connect(server: &FakeServer) -> Client {
 }
 
 #[tokio::test]
+async fn subscription_ack_routes_pending_replies_and_preserves_early_job_state() {
+    let server = fake::spawn(|| {
+        VecDeque::from([
+            Step::Reply(vec![]),
+            Step::Reply(vec![
+                fake::pong_line("1"),
+                serde_json::json!({"type":"bash_jobs","id":null,"session_id":"s1","jobs":[]})
+                    .to_string(),
+                fake::ready_line("2", "", "s1"),
+            ]),
+        ])
+    })
+    .await;
+    let client = connect(&server).await;
+    let (ping, stream) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(client.ping(), client.watch_session("s1"))
+    })
+    .await
+    .unwrap();
+    ping.unwrap();
+    let mut stream = stream.unwrap();
+    assert!(
+        matches!(stream.next_frame().await.unwrap().unwrap(), ServerMessage::BashJobs { session_id, .. } if session_id == "s1")
+    );
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn subscription_rejects_a_ready_for_a_different_request() {
+    let server =
+        fake::spawn(|| VecDeque::from([Step::Reply(vec![fake::ready_line("wrong", "", "s1")])]))
+            .await;
+    let client = connect(&server).await;
+    assert!(matches!(
+        client.watch_session("s1").await,
+        Err(Error::Protocol(_))
+    ));
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn bash_controls_preserve_actionable_server_errors() {
+    let server = fake::spawn(|| {
+        VecDeque::from([
+            Step::Reply(vec![fake::error_line(
+                Some("1"),
+                "background_limit_reached",
+            )]),
+            Step::Reply(vec![fake::error_line(Some("2"), "job_not_found")]),
+            Step::Reply(vec![fake::error_line(Some("3"), "session_id is required")]),
+        ])
+    })
+    .await;
+    let client = connect(&server).await;
+    assert!(
+        matches!(client.detach_bash("s","i").await,Err(Error::Server(error)) if error == "background_limit_reached")
+    );
+    assert!(
+        matches!(client.observe("s",gewu_protocol::Observation::Bash { job_id:"missing".into(),stderr:false,cursor:0,stop:false }).await,Err(Error::Server(error)) if error == "job_not_found")
+    );
+    assert!(
+        matches!(client.list_bash_jobs("s").await,Err(Error::Server(error)) if error == "session_id is required")
+    );
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn ping_round_trip() {
     let server = fake::spawn(|| VecDeque::from([Step::Reply(vec![fake::pong_line("1")])])).await;
     let client = connect(&server).await;
@@ -23,6 +93,119 @@ async fn ping_round_trip() {
 
     client.close().await;
     server.stop().await;
+}
+
+#[tokio::test]
+async fn task_wait_preserves_the_existing_subscription_and_routes_concurrent_ping() {
+    let server = fake::spawn(|| VecDeque::from([
+        Step::Reply(vec![fake::ready_line("1", "", "owner"),
+            serde_json::json!({"type":"session_snapshot","session_id":"owner","messages":[],"frames":[],"busy":true,"seq":0}).to_string()]),
+        Step::Reply(vec![]),
+        Step::Reply(vec![fake::pong_line("3"), serde_json::json!({
+            "type":"task","id":2,"result":{"kind":"report","result":{
+                "owner_session_id":"owner","task_id":"child","report_id":"period","input_ids":["input"],
+                "outcome":"succeeded","output":"review","truncated":false,"outstanding":[]
+            }}
+        }).to_string(), fake::event_line("parent-period", serde_json::json!({"type":"content_delta","delta":"parent continues"}))]),
+    ])).await;
+    let client = connect(&server).await;
+    let mut stream = client.watch_session("owner").await.unwrap();
+    let receipt = gewu_protocol::TaskReceipt {
+        task_id: "child".into(),
+        input_id: "input".into(),
+        status: "queued".into(),
+    };
+    let (report, ping) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(client.wait_task("owner", &receipt, 1000), client.ping())
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.unwrap().input_ids, vec!["input"]);
+    ping.unwrap();
+    assert!(matches!(
+        stream.next_frame().await.unwrap().unwrap(),
+        ServerMessage::SessionSnapshot { .. }
+    ));
+    assert!(
+        matches!(stream.next_frame().await.unwrap().unwrap(), ServerMessage::Event { event, .. } if event["delta"] == "parent continues")
+    );
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn child_watch_uses_owner_scope_and_remains_open_after_terminal_and_state_frames() {
+    let server = fake::spawn(|| VecDeque::from([
+        Step::Reply(vec![fake::ready_line("1","","child"),
+            fake::result_line("period","child","public result"),
+            serde_json::json!({"type":"task_state","owner_session_id":"owner","status":{
+                "task_id":"child","input_id":null,"status":"idle","error":null,"report":null,"outstanding":[]
+            }}).to_string()]),
+        Step::Reply(vec![fake::pong_line("2"),fake::event_line("next",serde_json::json!({"type":"content_delta","delta":"next period"}))]),
+    ])).await;
+    let client = connect(&server).await;
+    let mut stream = client.watch_task("owner", "child").await.unwrap();
+    assert!(matches!(
+        stream.next_frame().await.unwrap().unwrap(),
+        ServerMessage::Result { .. }
+    ));
+    assert!(
+        matches!(stream.next_frame().await.unwrap().unwrap(),ServerMessage::TaskState { owner_session_id, status } if owner_session_id=="owner" && status.status=="idle")
+    );
+    client.ping().await.unwrap();
+    assert!(
+        matches!(stream.next_frame().await.unwrap().unwrap(),ServerMessage::Event {event,..} if event["delta"]=="next period")
+    );
+    assert_eq!(
+        server.received.lock().unwrap()[0],
+        serde_json::json!({"id":1,"op":"task","session_id":"owner","task":{"action":"subscribe","task_id":"child"}})
+    );
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn pending_child_ready_allows_ping_and_close_to_abandon_initialization() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (seen, ready) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let (read, mut write) = socket.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let request: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(request["task"]["action"], "subscribe");
+        seen.send(()).unwrap();
+        let Some(line) = lines.next_line().await.unwrap() else {
+            return;
+        };
+        let ping: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ping["op"], "ping");
+        write
+            .write_all(
+                format!("{}\n", serde_json::json!({"type":"pong","id":ping["id"]})).as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert!(lines.next_line().await.unwrap().is_none());
+    });
+    let client = Client::tcp("127.0.0.1", port).await.unwrap();
+    let watch = {
+        let client = client.clone();
+        tokio::spawn(async move { client.watch_task("owner", "child").await })
+    };
+    ready.await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), client.ping())
+        .await
+        .expect("Ping must not wait for child initialization")
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), client.close())
+        .await
+        .expect("Close must abandon a pending child watch");
+    assert!(watch.await.unwrap().is_err());
+    server.await.unwrap();
 }
 
 /// Waits until `client.is_closed()` flips — the actor exits one poll after

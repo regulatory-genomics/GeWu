@@ -120,6 +120,14 @@ pub struct Agent {
     /// Optional per-request context projection (application-owned).
     inference_context: Option<Arc<dyn crate::traits::InferenceContextSource>>,
     tool_abort: Option<Arc<std::sync::atomic::AtomicBool>>,
+    active_batch: Vec<PendingToolCall>,
+}
+
+struct PendingToolCall {
+    call: ToolCall,
+    invocation_id: Option<String>,
+    link: Arc<std::sync::Mutex<Option<crate::types::ExecutionLink>>>,
+    recorded: bool,
 }
 
 /// Builder for constructing `Agent` instances.
@@ -368,7 +376,7 @@ impl Agent {
 
             // Messages steered while the agent was idle join the transcript
             // ahead of this run's own prompt, preserving send order.
-            for event in self.ingest_steered(&inbox).await {
+            for event in self.ingest_steered(&inbox).await? {
                 yield event;
             }
 
@@ -408,7 +416,7 @@ impl Agent {
                 // the only safe spot: all tool results of the previous
                 // round are in history, so a user message never lands
                 // between an assistant turn and its tool results.
-                for event in self.ingest_steered(&inbox).await {
+                for event in self.ingest_steered(&inbox).await? {
                     yield event;
                 }
 
@@ -604,7 +612,9 @@ impl Agent {
                 // all concurrently. Doom-loop bookkeeping stays sequential so
                 // the detector state matches the old per-call behavior.
                 let mut pending: Vec<(usize, ToolCall)> = Vec::new();
-                let mut invocation_ids: Vec<Option<String>> = vec![None; tool_calls.len()];
+                self.active_batch = tool_calls.iter().map(|call| PendingToolCall {
+                    call: call.clone(), invocation_id: None, link: Default::default(), recorded: false,
+                }).collect();
                 // Calls of this turn already announced with `ToolStart`. If
                 // the doom-loop check aborts the turn, each of them must
                 // still receive a `ToolFinish`, or the UI shows a tool card
@@ -624,7 +634,7 @@ impl Agent {
                         for (index, announced_call) in pending.drain(..) {
                             yield AgentEvent::ToolFinish {
                                 tool: announced_call.function.name.clone(),
-                                invocation_id: invocation_ids[index].clone(),
+                                invocation_id: self.active_batch[index].invocation_id.clone(),
                                 title: announced_call.function.name.clone(),
                                 output: not_executed.clone(),
                                 metadata: Default::default(),
@@ -632,16 +642,20 @@ impl Agent {
                         }
                         // Close out every tool call of this turn so the
                         // persisted history has no dangling tool_calls.
-                        for (call, invocation_id) in tool_calls.iter().zip(invocation_ids) {
+                        for index in 0..self.active_batch.len() {
+                            let entry = &self.active_batch[index];
                             self.memory.add_message(Message::Tool {
-                                tool_call_id: call.id.clone(),
-                                invocation_id,
-                                tool_name: Some(call.function.name.clone()),
+                                tool_call_id: entry.call.id.clone(),
+                                invocation_id: entry.invocation_id.clone(),
+                                execution_link: None,
+                                tool_name: Some(entry.call.function.name.clone()),
                                 content: not_executed.clone(),
                                 media: Vec::new(),
                             })
                             .await;
+                            self.active_batch[index].recorded = true;
                         }
+                        self.active_batch.clear();
                         return;
                     }
                     if let ToolCallPlan::Reject(result) = plan {
@@ -651,7 +665,7 @@ impl Agent {
                     }
 
                     let id = Uuid::new_v4().to_string();
-                    invocation_ids[index] = Some(id.clone());
+                    self.active_batch[index].invocation_id = Some(id.clone());
                     yield AgentEvent::ToolStart { tool: tool_name.clone(), input: args.clone(), invocation_id: Some(id) };
                     pending.push((index, call.clone()));
                 }
@@ -668,7 +682,8 @@ impl Agent {
                     tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
                 let mut executing = 0usize;
                 for (index, call) in pending {
-                    let message_id = invocation_ids[index].clone().expect("announced invocation id");
+                    let message_id = self.active_batch[index].invocation_id.clone().expect("announced invocation id");
+                    let execution_link = self.active_batch[index].link.clone();
                     // Advertised tools can be refused per mode; check before
                     // dispatching so the tool never runs.
                     let denied = self.tool_policy.check(&call.function.name).err();
@@ -697,6 +712,7 @@ impl Agent {
                         if let Some(abort) = tool_abort { ctx.abort = abort; }
                         ctx.metadata.extend(inference_metadata.clone());
                         ctx.inbox = Some(inbox);
+                        ctx.execution_link = execution_link;
                         ctx.progress = Some(ProgressSink::new(&tool_name, progress_tx).with_invocation_id(&message_id));
                         if let Some(working_directory) = working_directory {
                             ctx = ctx.with_working_directory(working_directory);
@@ -747,18 +763,22 @@ impl Agent {
                 // Apply the results in the original call order so the
                 // conversation history stays deterministic regardless of
                 // completion order.
-                for ((call, result), invocation_id) in tool_calls.iter().zip(results).zip(invocation_ids) {
+                for (index, (call, result)) in tool_calls.iter().zip(results).enumerate() {
+                    let invocation_id = self.active_batch[index].invocation_id.clone();
                     let mut normalized = normalize_tool_result(call, result);
                     if let AgentEvent::ToolFinish { invocation_id: id, .. } = &mut normalized.finish {
                         *id = invocation_id.clone();
                     }
-                    if let Message::Tool { invocation_id: id, .. } = &mut normalized.message {
+                    if let Message::Tool { invocation_id: id, execution_link, .. } = &mut normalized.message {
+                        *execution_link = self.active_batch[index].link.lock().unwrap().clone();
                         *id = invocation_id;
                     }
                     if let Some(error) = normalized.error { yield error; }
-                    yield normalized.finish;
                     self.memory.add_message(normalized.message).await;
+                    self.active_batch[index].recorded = true;
+                    yield normalized.finish;
                 }
+                self.active_batch.clear();
 
                 // Report usage AFTER the tool results are in history: the
                 // next LLM request will carry them, and emitting before would
@@ -766,6 +786,84 @@ impl Agent {
                 yield self.usage_event();
             }
         }
+    }
+
+    /// Repairs original call slots after the ask future is dropped.
+    pub async fn repair_interrupted_tools(&mut self) -> bool {
+        if self.active_batch.is_empty() {
+            let messages = self.memory.messages();
+            let Some(index) = messages.iter().rposition(|message| matches!(message, Message::Assistant { tool_calls:Some(calls),.. } if !calls.is_empty())) else { return false; };
+            let Message::Assistant {
+                tool_calls: Some(calls),
+                ..
+            } = &messages[index]
+            else {
+                unreachable!()
+            };
+            let mut answered: Vec<_> = messages[index + 1..]
+                .iter()
+                .filter_map(|message| match message {
+                    Message::Tool {
+                        tool_call_id,
+                        tool_name,
+                        ..
+                    } => Some((tool_call_id, tool_name, false)),
+                    _ => None,
+                })
+                .collect();
+            let missing: Vec<_> = calls
+                .iter()
+                .filter(|call| {
+                    if let Some((_, _, used)) = answered.iter_mut().find(|(id, name, used)| {
+                        !*used
+                            && **id == call.id
+                            && name.as_ref().is_none_or(|name| name == &call.function.name)
+                    }) {
+                        *used = true;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .cloned()
+                .collect();
+            self.active_batch = missing
+                .into_iter()
+                .map(|call| PendingToolCall {
+                    call,
+                    invocation_id: None,
+                    link: Default::default(),
+                    recorded: false,
+                })
+                .collect();
+        }
+        let batch = std::mem::take(&mut self.active_batch);
+        let had_batch = !batch.is_empty();
+        for entry in batch.into_iter().filter(|entry| !entry.recorded) {
+            let link = entry.link.lock().unwrap().clone();
+            let content = if let Some(crate::types::ExecutionLink::BashJob(id)) = &link {
+                format!(
+                    "The user moved this call to managed background execution. Check it with bash_output(job_id={id}); this is not a success result or a claim that it is still running."
+                )
+            } else if let Some(crate::types::ExecutionLink::Task { task_id, input_id }) = &link {
+                format!(
+                    "Task input admitted: task_id={task_id}, input_id={input_id}. Check task_status; interruption of this tool result did not cancel the child or verify success."
+                )
+            } else {
+                "Interrupted by user before the tool result was recorded.".into()
+            };
+            self.memory
+                .add_message(Message::Tool {
+                    tool_call_id: entry.call.id,
+                    invocation_id: entry.invocation_id,
+                    execution_link: link,
+                    tool_name: Some(entry.call.function.name),
+                    content,
+                    media: Vec::new(),
+                })
+                .await;
+        }
+        had_batch
     }
 
     /// Builds the context-usage event from the current conversation estimate
@@ -794,14 +892,17 @@ impl Agent {
 
     /// Drains queued steering messages into conversation history as user
     /// messages, applying the same reminder treatment as an ordinary prompt.
-    async fn ingest_steered(&mut self, inbox: &Steering) -> Vec<AgentEvent> {
+    async fn ingest_steered(&mut self, inbox: &Steering) -> Result<Vec<AgentEvent>> {
         let messages = inbox.drain_messages();
         let mut events = Vec::new();
         // Steered user messages advance the cadence once per drain; a due
         // reminder attaches to the last of them before it is stored.
-        let last_user = messages
-            .iter()
-            .rposition(|message| matches!(message, InboxMessage::User(_)));
+        let last_user = messages.iter().rposition(|message| {
+            matches!(
+                message,
+                InboxMessage::User(_) | InboxMessage::Tracked { user: true, .. }
+            )
+        });
         if last_user.is_some() {
             self.reminder.on_user_turn();
         }
@@ -826,11 +927,32 @@ impl Agent {
                             }],
                         })
                         .await;
-                    events.push(AgentEvent::Status { message });
+                    events.push(AgentEvent::Steered { text: message });
+                }
+                InboxMessage::Tracked { id, text, user } => {
+                    let mut message = Message::User {
+                        content: vec![ContentPart::Text { text: text.clone() }],
+                    };
+                    if user && Some(index) == last_user {
+                        self.reminder.apply_to(&mut message);
+                    }
+                    self.memory
+                        .try_add_message(message)
+                        .await
+                        .map_err(|error| {
+                            inbox.pause();
+                            anyhow::anyhow!(
+                                "input_delivery_failed: {}",
+                                crate::redaction::redact_text(&error.to_string())
+                            )
+                        })?;
+                    inbox.acknowledge_delivery(id.clone());
+                    events.push(AgentEvent::DeliveryConsumed { id });
+                    events.push(AgentEvent::Steered { text });
                 }
             }
         }
-        events
+        Ok(events)
     }
 
     /// The tools this agent can call.
@@ -962,6 +1084,7 @@ impl AgentTemplate {
             working_directory: self.working_directory,
             inference_context: None,
             tool_abort: None,
+            active_batch: Vec::new(),
         }
     }
 }
@@ -1148,6 +1271,7 @@ impl AgentBuilder {
             working_directory: self.working_directory,
             inference_context: self.inference_context,
             tool_abort: None,
+            active_batch: Vec::new(),
         };
         Ok(agent)
     }
@@ -1920,6 +2044,7 @@ mod tests {
         agent
             .memory
             .add_message(Message::Tool {
+                execution_link: None,
                 invocation_id: None,
                 tool_call_id: "c1".into(),
                 tool_name: Some("read_file".into()),

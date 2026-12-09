@@ -333,13 +333,42 @@ impl Inner {
         // Send the wire request first (do not register as pending: the
         // `ready` reply carries the correlation id but is consumed by the
         // ask stream itself).
+        let ask_id = request.id.clone();
         let line = request.to_line();
         self.conn.send(&line).await?;
+        let mut early = Vec::new();
+        let mut early_bytes = 0;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
 
         // Read frames until `ready` (the ask's own ack) or an error frame
         // addressed to this request id.
         loop {
-            match self.conn.next_message().await {
+            let frame = tokio::select! {
+                command = self.commands.recv() => {
+                    match command {
+                        Some(Command::Request {request,reply}) => self.send_request(request,reply).await?,
+                        Some(Command::GetSession {reply}) => {let _=reply.send(self.session_id.clone());}
+                        Some(Command::Ask {stream,..} | Command::Subscribe {stream,..}) => {let _=stream.send(Err(Error::Busy));}
+                        Some(Command::Close {ack}) => {
+                            self.conn.close().await;
+                            self.shutdown(Error::Connection("connection closed".into()));
+                            let _=ack.send(());
+                            return Err(Error::Connection("connection closed".into()));
+                        }
+                        None => {
+                            self.conn.close().await;
+                            return Err(Error::Connection("connection closed".into()));
+                        }
+                    }
+                    continue;
+                }
+                frame = tokio::time::timeout_at(deadline, self.conn.next_message()) => frame.map_err(|_| {
+                    Error::Connection(
+                        "timed out awaiting ready; reconnect to reconcile session state".into(),
+                    )
+                })?,
+            };
+            match frame {
                 Some(Ok(frame_line)) => {
                     // Skip malformed frames (they are never the ask's reply).
                     let Ok(msg) = serde_json::from_str::<ServerMessage>(&frame_line) else {
@@ -350,10 +379,16 @@ impl Inner {
                     // awaiting `ready`) means the ask failed before starting.
                     match msg {
                         ServerMessage::Ready {
+                            id,
                             session_id,
                             request_id,
                             ..
                         } => {
+                            if id != ask_id {
+                                return Err(Error::Protocol(
+                                    "ready correlation id does not match the request".into(),
+                                ));
+                            }
                             self.session_id = Some(session_id);
                             let (tx, _) = tokio::sync::broadcast::channel(1024);
                             let handle = AskHandle::new(tx.clone(), persistent);
@@ -362,10 +397,35 @@ impl Inner {
                                 persistent,
                                 tx,
                             });
+                            for frame in early {
+                                self.route(frame);
+                            }
                             return Ok(handle);
                         }
-                        ServerMessage::Error { error, .. } => {
+                        ServerMessage::Error { id, error } => {
+                            if id.as_ref().is_some_and(|id| id != &ask_id) {
+                                self.route(ServerMessage::Error { id, error });
+                                continue;
+                            }
                             return Err(Error::Server(error));
+                        }
+                        other if other.correlation_id().is_some() => self.route(other),
+                        other
+                            if matches!(
+                                other,
+                                ServerMessage::BashCompleted { .. }
+                                    | ServerMessage::BashJobs { .. }
+                                    | ServerMessage::WorkflowCompleted { .. }
+                                    | ServerMessage::WorkflowProgress { .. }
+                                    | ServerMessage::SessionSnapshot { .. }
+                                    | ServerMessage::TaskState { .. }
+                            ) =>
+                        {
+                            early_bytes += frame_line.len();
+                            if early.len() >= 128 || early_bytes > 256 * 1024 {
+                                return Err(Error::Connection("too many frames before ready; reconnect to reconcile session state".into()));
+                            }
+                            early.push(other);
                         }
                         other => {
                             return Err(Error::Protocol(format!(

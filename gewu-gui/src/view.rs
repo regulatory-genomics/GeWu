@@ -59,9 +59,7 @@ pub fn transcript_html(tab: &Tab) -> String {
 
     let start = tab.transcript_start.min(len - 1);
     let mut out = String::new();
-    if start > 0 {
-        write_load_earlier(&mut out, tab);
-    }
+    write_load_earlier(&mut out, tab, start);
     render_transcript_range(&mut out, tab, start, len);
     out
 }
@@ -73,15 +71,22 @@ pub fn transcript_prepend_html(tab: &Tab, start: usize, end: usize) -> String {
     let start = start.min(len);
     let end = end.clamp(start, len);
     let mut out = String::new();
-    if start > 0 {
-        write_load_earlier(&mut out, tab);
-    }
+    write_load_earlier(&mut out, tab, start);
     render_transcript_range(&mut out, tab, start, end);
     out
 }
 
 /// The sentinel that also serves as the auto-load trigger in the browser.
-fn write_load_earlier(out: &mut String, tab: &Tab) {
+fn write_load_earlier(out: &mut String, tab: &Tab, start: usize) {
+    if start == 0
+        && !tab
+            .child
+            .as_ref()
+            .and_then(|h| h.snapshot.as_ref())
+            .is_some_and(|s| s.next_cursor.is_some())
+    {
+        return;
+    }
     let _ = writeln!(
         out,
         "<div class=\"load-earlier\"><button type=\"button\" class=\"load-earlier-button\" data-load-earlier=\"{}\">Load earlier messages</button></div>",
@@ -108,6 +113,58 @@ fn render_transcript_range(out: &mut String, tab: &Tab, start: usize, end: usize
 
 /// Render one non-tool transcript block.
 fn render_block(out: &mut String, tab: &Tab, block: &Block, index: usize, streaming: bool) {
+    if let Block::User(text) = block
+        && let Some(report) = task_completion(tab, index, text)
+    {
+        let tone = if report.outcome == "succeeded" {
+            "finished"
+        } else {
+            "failed"
+        };
+        let _ = writeln!(
+            out,
+            "<div class=\"block activity {tone}\" data-block=\"{index}\" role=\"status\"><span>Task reported · {} · {} outstanding</span>{}</div>",
+            escape(&report.outcome),
+            report.outstanding.len(),
+            crate::observation::button(
+                &gewu_protocol::Observation::Subagent {
+                    child_session_id: report.task_id,
+                    upper_bound: None,
+                    cursor: None
+                },
+                "View subagent"
+            )
+        );
+        return;
+    }
+    if let Block::User(text) = block
+        && let Some((job_id, label, tone)) = bash_completion(tab, index, text)
+    {
+        let glyph = match tone {
+            "finished" => "✓",
+            "failed" => "!",
+            _ => "–",
+        };
+        let _ = writeln!(
+            out,
+            "<div class=\"block activity {tone}\" data-block=\"{index}\" role=\"status\">\
+             <span class=\"activity-mark\" aria-hidden=\"true\">{glyph}</span><span>{label}</span>{}</div>",
+            if tab.parent_session_id.is_none() {
+                crate::observation::button(
+                    &gewu_protocol::Observation::Bash {
+                        job_id: job_id.into(),
+                        stderr: false,
+                        cursor: 0,
+                        stop: false,
+                    },
+                    "View output",
+                )
+            } else {
+                String::new()
+            }
+        );
+        return;
+    }
     if let Block::Compaction { summary } = block {
         let _ = writeln!(
             out,
@@ -125,9 +182,52 @@ fn render_block(out: &mut String, tab: &Tab, block: &Block, index: usize, stream
         Block::Compaction { .. } => unreachable!(),
         Block::Tool { .. } => return,
     };
-    let _ = writeln!(out, "<div class=\"block {class}\" data-block=\"{index}\">");
+    let _ = writeln!(
+        out,
+        "<div class=\"block {class}\" data-block=\"{index}\" data-anchor=\"{}\">",
+        escape(&tab.block_key(index))
+    );
     write_block_body(out, tab, block, index, streaming);
     out.push_str("</div>\n");
+}
+
+fn task_completion(tab: &Tab, index: usize, text: &str) -> Option<gewu_protocol::TaskReport> {
+    let (header, body) = text.split_once('\n')?;
+    let report: gewu_protocol::TaskReport = serde_json::from_str(body).ok()?;
+    if header != format!("Background task {}: {}", report.task_id, report.outcome)
+        || report.owner_session_id != tab.model.session_id.as_deref()?
+        || !tab.model.blocks[..index].iter().any(|block| matches!(
+            block, Block::Tool { execution_link: Some(gewu_protocol::ExecutionLink::Task { task_id, .. }), .. } if *task_id == report.task_id
+        )) { return None; }
+    Some(report)
+}
+
+fn bash_completion<'a>(
+    tab: &Tab,
+    index: usize,
+    text: &'a str,
+) -> Option<(&'a str, &'static str, &'static str)> {
+    let (header, instruction) = text.split_once('\n')?;
+    let (id, status) = header.strip_prefix("Background bash ")?.split_once(": ")?;
+    uuid::Uuid::parse_str(id).ok()?;
+    // The wire/history format is shared with user turns; require the exact job link.
+    if instruction != format!("Read the output with bash_output(job_id={id}).")
+        || !tab.model.blocks[..index].iter().any(|block| {
+            matches!(block, Block::Tool {
+                execution_link: Some(gewu_protocol::ExecutionLink::BashJob(job)), ..
+            } if job == id)
+        })
+    {
+        return None;
+    }
+    let (label, tone) = match status {
+        "Succeeded" => ("Background task completed", "finished"),
+        "Failed" => ("Background task failed", "failed"),
+        "TimedOut" => ("Background task timed out", "failed"),
+        "Canceled" => ("Background task canceled", "canceled"),
+        _ => return None,
+    };
+    Some((id, label, tone))
 }
 
 /// The message-actions trigger and its menu, written inside the message
@@ -187,7 +287,9 @@ fn write_block_body(out: &mut String, tab: &Tab, block: &Block, index: usize, st
                 out,
                 "<div class=\"body plain\">{}{}</div>",
                 escape(prompt),
-                if queued {
+                if tab.parent_session_id.is_some() {
+                    String::new()
+                } else if queued {
                     format!(
                         "<span class=\"queue-status\">queued</span>{}",
                         message_menu_html(index)
@@ -518,8 +620,12 @@ fn render_tool_run(out: &mut String, tab: &Tab, run: &[Block], first: usize) {
                 images,
                 status,
                 question,
+                invocation_id,
+                execution_link,
                 ..
             } => Some(ToolView {
+                invocation_id: invocation_id.as_deref(),
+                execution_link: execution_link.as_ref(),
                 tool,
                 input,
                 output: output.as_deref(),
@@ -585,6 +691,8 @@ pub(crate) fn is_question_run(run: &[Block]) -> bool {
 
 /// One tool row's render inputs.
 struct ToolView<'a> {
+    invocation_id: Option<&'a str>,
+    execution_link: Option<&'a gewu_protocol::ExecutionLink>,
     tool: &'a str,
     input: &'a str,
     output: Option<&'a str>,
@@ -596,6 +704,8 @@ struct ToolView<'a> {
 /// One tool row plus its output.
 fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth: usize) {
     let ToolView {
+        invocation_id,
+        execution_link,
         tool,
         input,
         output,
@@ -611,15 +721,32 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
     let (name, title) = tool_row(tool, input);
     let running = output.is_none();
     let expanded = tab.expanded_outputs.contains(&index);
+    let compact = (tool == "bash_output"
+        || matches!(
+            execution_link,
+            Some(gewu_protocol::ExecutionLink::BashJob(_))
+        ))
+        && output.is_none_or(|text| !text.starts_with("Error:"));
     let _ = writeln!(
         out,
-        "<div class=\"tool{} depth-{depth}\" data-action=\"toggle_tool\" data-tab=\"{}\" data-block=\"{index}\">\
-         <button class=\"tool-row\" data-action=\"toggle_tool\" data-tab=\"{}\" data-block=\"{index}\">\
+        "<div class=\"tool{} depth-{depth}\" data-action=\"toggle_tool\" data-anchor=\"{}\" data-tab=\"{}\" data-block=\"{index}\">\
+         <button class=\"tool-row\" data-action=\"toggle_tool\" data-tab=\"{}\" data-execution-id=\"{}\" data-block=\"{index}\" aria-expanded=\"{expanded}\">\
+         {}\
          <span class=\"tool-name\">{}</span>{} <span class=\"tool-title\">{}</span>{}\
          {}</button>",
         if running { " running" } else { "" },
+        escape(&tab.block_key(index)),
         tab.id,
         tab.id,
+        escape(invocation_id.unwrap_or("")),
+        if compact {
+            format!(
+                "<span class=\"tool-disclosure\" aria-hidden=\"true\">{}</span>",
+                if expanded { "−" } else { "+" }
+            )
+        } else {
+            String::new()
+        },
         escape(name),
         if running {
             "<span class=\"tool-spinner\" aria-hidden=\"true\"></span>"
@@ -640,6 +767,58 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
         }
     );
 
+    if running
+        && tab.parent_session_id.is_none()
+        && let Some(id) = invocation_id
+        && tab.model.foreground_bash.contains(*id)
+        && execution_link.is_none()
+    {
+        let _ = write!(
+            out,
+            "<button type=\"button\" class=\"tool-more\" data-bash-detach=\"{}\" data-tab=\"{}\">Move to background</button>",
+            escape(id),
+            tab.id
+        );
+    }
+    if tab.parent_session_id.is_none()
+        && let Some(gewu_protocol::ExecutionLink::BashJob(id)) = execution_link
+    {
+        out.push_str(&crate::observation::button(
+            &gewu_protocol::Observation::Bash {
+                job_id: id.clone(),
+                stderr: false,
+                cursor: 0,
+                stop: false,
+            },
+            "Bash job output",
+        ));
+        let _ = write!(
+            out,
+            "<span class=\"tool-badge\" data-job-status=\"{}\" data-job-owner=\"{}\">check status</span>",
+            escape(id),
+            escape(tab.model.session_id.as_deref().unwrap_or(""))
+        );
+    }
+    if tab.parent_session_id.is_none()
+        && let Some(child) = child_session_id(tool, output, *execution_link)
+    {
+        out.push_str(&crate::observation::button(
+            &gewu_protocol::Observation::Subagent {
+                child_session_id: child.into(),
+                upper_bound: None,
+                cursor: None,
+            },
+            "View subagent",
+        ));
+    }
+    if expanded && (input.len() > COMMAND_INLINE_LIMIT || input.contains('\n')) {
+        let _ = writeln!(
+            out,
+            "<pre class=\"tool-input\">{}</pre>",
+            escape(input.trim_end())
+        );
+    }
+
     // Workflow cards draw the run's graph between the row and the output.
     if let Some(graph) = crate::workflow::card_graph(tab, tool, input, output, index) {
         out.push_str(&graph);
@@ -649,6 +828,10 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
         out.push_str("</div>\n");
         return;
     };
+    if compact && !expanded {
+        out.push_str("</div>\n");
+        return;
+    }
     if tool == "workflow"
         && let Ok(value) = serde_json::from_str::<serde_json::Value>(output)
         && value["ok"] == true
@@ -685,15 +868,6 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
             escape(id)
         );
     }
-    // The one-line title ellipsizes long commands, so when the tool is
-    // expanded show the full command in its own block first.
-    if expanded && (input.len() > COMMAND_INLINE_LIMIT || input.contains('\n')) {
-        let _ = writeln!(
-            out,
-            "<pre class=\"tool-input\">{}</pre>",
-            escape(input.trim_end())
-        );
-    }
     let output = if (tool == "plugin_call" || tool.starts_with("plg_"))
         && let Some((text, id)) = output.rsplit_once("\n[GeWu plugin result: ")
         && let Some(id) = id.strip_suffix(']')
@@ -714,14 +888,26 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
     } else {
         lines.len().min(TOOL_PREVIEW_LINES)
     };
+    let preview = lines[..shown].join("\n");
+    let cut = if expanded {
+        None
+    } else {
+        preview.char_indices().nth(400).map(|(index, _)| index)
+    };
     if shown > 0 {
         let _ = writeln!(
             out,
             "<pre class=\"tool-output\">{}</pre>",
-            escape(&lines[..shown].join("\n"))
+            escape(&preview[..cut.unwrap_or(preview.len())])
         );
     }
-    if lines.len() > shown {
+    if cut.is_some() {
+        let _ = writeln!(
+            out,
+            "<button class=\"tool-more\" data-action=\"toggle_tool\" data-tab=\"{}\" data-block=\"{index}\">Show more</button>",
+            tab.id
+        );
+    } else if lines.len() > shown {
         let hidden = lines.len() - shown;
         let _ = writeln!(
             out,
@@ -736,6 +922,21 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
         out.push_str(&media);
     }
     out.push_str("</div>\n");
+}
+
+fn child_session_id<'a>(
+    tool: &str,
+    output: Option<&'a str>,
+    link: Option<&'a gewu_protocol::ExecutionLink>,
+) -> Option<&'a str> {
+    match link {
+        Some(gewu_protocol::ExecutionLink::Subagent(id)) => Some(id),
+        Some(gewu_protocol::ExecutionLink::Task { task_id, .. }) => Some(task_id),
+        None if tool == "task" => output
+            .and_then(|text| text.lines().next())
+            .and_then(|line| line.strip_prefix("task_id: ")),
+        _ => None,
+    }
 }
 
 /// Whether any image part is a raster format the GUI draws inline.
@@ -791,6 +992,7 @@ fn tool_name(tool: &str) -> &str {
         "webfetch" | "web_fetch" => "fetch",
         "websearch" | "web_search" => "search",
         "shell" => "bash",
+        "bash_output" => "bash",
         "workflow_start" => "wf·start",
         "workflow_status" => "wf·status",
         "workflow_cancel" => "wf·cancel",
@@ -800,6 +1002,7 @@ fn tool_name(tool: &str) -> &str {
 
 fn tool_row<'a>(tool: &'a str, input: &str) -> (&'a str, String) {
     let title = match tool {
+        "bash_output" => "Background output".into(),
         "workflow_start" => crate::workflow::spec_title(input).unwrap_or_else(|| input.to_string()),
         // Status/cancel inputs are already just the run_id.
         "workflow_status" | "workflow_cancel" => input.to_string(),
@@ -1202,6 +1405,47 @@ fn selectable_effort(model: &ModelSummary, effort: &str) -> bool {
 /// and context usage on the right. With more than one switchable model,
 /// the model entry becomes a picker.
 pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
+    if tab.parent_session_id.is_some() {
+        let snapshot = tab.child.as_ref().and_then(|h| h.snapshot.as_ref());
+        let status = snapshot.and_then(|s| s.status.as_ref());
+        let history = tab.child.as_ref();
+        let state = if history.is_some_and(|h| h.connecting) {
+            "connecting"
+        } else if history.is_some_and(|h| h.error.is_some()) {
+            "unavailable"
+        } else if snapshot.is_none() {
+            "connecting"
+        } else if !tab.child_available() && status.is_none() {
+            "saved-only"
+        } else {
+            status.map(|s| s.status.as_str()).unwrap_or("unavailable")
+        };
+        let error = history
+            .and_then(|h| h.error.as_deref())
+            .or_else(|| status.and_then(|s| s.error.as_deref()))
+            .or_else(|| {
+                status
+                    .and_then(|s| s.report.as_ref())
+                    .filter(|r| r.outcome == "failed")
+                    .map(|r| r.output.as_str())
+            });
+        return format!(
+            "<div class=\"status-inner child-status\"><button type=\"button\" data-return-parent=\"{}\" aria-label=\"Return to parent\">← Parent</button><span>{} · {}</span><span class=\"model\">{}</span><span role=\"status\">{}</span><button type=\"button\" data-retry-child=\"{}\">Refresh child</button><button type=\"button\" data-session-close=\"{}\" aria-label=\"Close child view\">×</button>{}</div>",
+            tab.id,
+            escape(&tab.agent),
+            escape(tab.model.session_id.as_deref().unwrap_or("")),
+            escape(tab.model_label.as_deref().unwrap_or("Unknown model")),
+            escape(state),
+            tab.id,
+            tab.id,
+            error
+                .map(|e| format!(
+                    "<span class=\"child-error\" role=\"status\">{}</span>",
+                    escape(e)
+                ))
+                .unwrap_or_default(),
+        );
+    }
     // Mode controls are rendered with status updates, including busy changes.
     let mut out = String::from("<div class=\"status-inner\">");
     for mode in ["build", "plan"] {
@@ -1489,7 +1733,7 @@ pub fn session_sidebar_html_with_update(
         );
         let mut group_tabs: Vec<&TabInfo> = tabs
             .iter()
-            .filter(|tab| tab.workspace == workspace_id)
+            .filter(|tab| tab.workspace == workspace_id && tab.parent_session_id.is_none())
             .collect();
         group_tabs.sort_by(|a, b| {
             b.updated_at_ms
@@ -1525,6 +1769,42 @@ pub fn session_sidebar_html_with_update(
                 tab.id,
                 escape(&tab.label),
             );
+            // Child rows join the tree only once the user is inside one of that
+            // session's children, so untouched sessions show no child entry point.
+            let opened_child = tabs
+                .iter()
+                .any(|t| t.parent_session_id == tab.session_id && t.session_id.is_some());
+            if opened_child {
+                for child in &tab.children {
+                    let opened = tabs.iter().find(|t| {
+                        t.parent_session_id == tab.session_id
+                            && t.session_id.as_deref() == Some(&child.session_id)
+                    });
+                    let selected = opened.is_some_and(|t| t.id == active);
+                    let label = if child.title.trim().is_empty() || child.title == child.profile {
+                        format!(
+                            "{} · {}",
+                            child.profile,
+                            crate::workspace::short_id(&child.session_id)
+                        )
+                    } else {
+                        child.title.clone()
+                    };
+                    let _ = write!(out,
+                        "<div class=\"session-row child-row{}\"><button type=\"button\" class=\"session-select\" data-open-child=\"{}\" data-parent-tab=\"{}\" title=\"{} · {}\"><span class=\"session-label\">{}</span><span class=\"child-badge\">{}</span></button>{}</div>",
+                        if selected {" active"} else {""},escape(&child.session_id),tab.id,
+                        escape(&child.profile),escape(&child.session_id),escape(&label),
+                        escape(opened.and_then(|t| t.task_status.as_deref()).unwrap_or("saved / unobserved")),
+                        opened.map(|t| format!("<button type=\"button\" class=\"session-close\" data-session-close=\"{}\" aria-label=\"Close {} view\">×</button>",t.id,escape(&t.label))).unwrap_or_default());
+                }
+                if let Some(cursor) = tab.next_child_cursor {
+                    let _ = write!(
+                        out,
+                        "<button type=\"button\" data-more-children=\"{}\" data-cursor=\"{cursor}\">Earlier children</button>",
+                        tab.id
+                    );
+                }
+            }
         }
         let _ = write!(
             out,
@@ -1917,8 +2197,48 @@ mod tests {
     }
 
     #[test]
+    fn cached_child_prepend_keeps_the_entry_to_older_database_history() {
+        let (mut ws, id) = tab_with_blocks(vec![Block::User("cached older row".into())]);
+        let tab = ws.tab_mut(id).unwrap();
+        tab.child = Some(crate::workspace::ChildHistory {
+            snapshot: Some(gewu_protocol::ChildSnapshot {
+                owner_session_id: "parent".into(),
+                profile: "explore".into(),
+                available: false,
+                status: None,
+                period_id: String::new(),
+                history_upper: 200,
+                message_ids: vec![],
+                next_cursor: Some(100),
+            }),
+            ..Default::default()
+        });
+        assert!(transcript_prepend_html(tab, 0, 1).contains("Load earlier messages"));
+    }
+
+    #[test]
+    fn collapsed_unicode_single_line_output_is_bounded_but_expands_losslessly() {
+        let output = "界🙂<&>".repeat(1000);
+        let (mut workspace, id) = tab_with_blocks(vec![Block::Tool {
+            tool: "bash".into(),
+            input: "printf".into(),
+            output: Some(output.clone()),
+            invocation_id: None,
+            execution_link: None,
+            images: Vec::new(),
+            status: None,
+            question: None,
+        }]);
+        let collapsed = transcript_html(workspace.tab(id).unwrap());
+        assert!(collapsed.contains("Show more"));
+        assert!(!collapsed.contains(&escape(&output)));
+        workspace.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        assert!(transcript_html(workspace.tab(id).unwrap()).contains(&escape(&output)));
+    }
+    #[test]
     fn workflow_definition_cards_keep_the_exact_revision_and_explicit_run_action() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "workflow".into(),
@@ -1937,6 +2257,7 @@ mod tests {
     fn json_plugin_result_ids_render_application_links() {
         for tool in ["plugin_call", "plg_demo_echo_123"] {
             let (ws, id) = tab_with_blocks(vec![Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: tool.into(),
@@ -2250,7 +2571,7 @@ mod tests {
                     waiting: false,
                     session_id: Some("session-1".into()),
                     workspace: "tachyon".into(),
-                    updated_at_ms: 0,
+                    ..Default::default()
                 },
                 TabInfo {
                     id: 2,
@@ -2259,7 +2580,7 @@ mod tests {
                     waiting: true,
                     session_id: Some("session-2".into()),
                     workspace: "wiki".into(),
-                    updated_at_ms: 0,
+                    ..Default::default()
                 },
             ],
             &[
@@ -2359,6 +2680,92 @@ mod tests {
             .find("class=\"session-compose\"")
             .expect("header action rendered");
         assert!(add < list, "{html}");
+    }
+
+    #[test]
+    fn child_rows_appear_only_after_a_child_view_is_open() {
+        let parent = TabInfo {
+            id: 1,
+            label: "parent".into(),
+            session_id: Some("parent-session".into()),
+            workspace: "cwd".into(),
+            children: vec![gewu_protocol::SubagentSummary {
+                session_id: "child-session".into(),
+                profile: "explore".into(),
+                model: None,
+                title: "Review the patch".into(),
+            }],
+            ..Default::default()
+        };
+        let workspaces = [WorkspaceSummary {
+            id: "cwd".into(),
+            path: "/tmp".into(),
+            name: None,
+        }];
+        let html = session_sidebar_html_with_update(&[parent.clone()], &workspaces, 1, "v", None);
+        assert!(!html.contains("data-toggle-children"), "{html}");
+        assert!(!html.contains("data-open-child"), "{html}");
+
+        let opened = TabInfo {
+            id: 2,
+            label: "explore · child-se…".into(),
+            session_id: Some("child-session".into()),
+            parent_session_id: Some("parent-session".into()),
+            workspace: "cwd".into(),
+            ..Default::default()
+        };
+        let html = session_sidebar_html_with_update(&[parent, opened], &workspaces, 2, "v", None);
+        assert!(!html.contains("data-toggle-children"), "{html}");
+        assert_eq!(html.matches("data-open-child").count(), 1, "{html}");
+        assert!(html.contains(">Review the patch</span>"), "{html}");
+    }
+
+    #[test]
+    fn child_rows_use_the_admission_title_and_fall_back_to_profile_and_id() {
+        let mut tab = TabInfo {
+            id: 1,
+            label: "parent".into(),
+            session_id: Some("parent".into()),
+            workspace: "cwd".into(),
+            ..Default::default()
+        };
+        tab.children = vec![
+            gewu_protocol::SubagentSummary {
+                session_id: "child-titled".into(),
+                profile: "explore".into(),
+                model: None,
+                title: "Review the storage patch".into(),
+            },
+            gewu_protocol::SubagentSummary {
+                session_id: "child-legacy".into(),
+                profile: "general".into(),
+                model: None,
+                title: String::new(),
+            },
+        ];
+        let workspaces = [WorkspaceSummary {
+            id: "cwd".into(),
+            path: "/tmp".into(),
+            name: None,
+        }];
+        let open_child = TabInfo {
+            id: 2,
+            label: "explore · child-t…".into(),
+            session_id: Some("child-titled".into()),
+            parent_session_id: Some("parent".into()),
+            workspace: "cwd".into(),
+            ..Default::default()
+        };
+        let html = session_sidebar_html_with_update(&[tab, open_child], &workspaces, 2, "v", None);
+        assert!(html.contains(">Review the storage patch</span>"), "{html}");
+        assert!(
+            html.contains("title=\"explore · child-titled\""),
+            "the profile and full id stay discoverable: {html}"
+        );
+        assert!(
+            html.contains(">general · child-le…</span>"),
+            "legacy rows keep their old label: {html}"
+        );
     }
 
     #[test]
@@ -2578,6 +2985,127 @@ mod tests {
         assert!(!html.contains("<b>hi</b>"), "user HTML must be escaped");
     }
 
+    fn execution_block(
+        tool: &str,
+        link: Option<gewu_protocol::ExecutionLink>,
+        output: &str,
+    ) -> Block {
+        Block::Tool {
+            tool: tool.into(),
+            input: r#"{"job_id":"c90c061f-c713-4175-8541-f9bc7ffd64ce"}"#.into(),
+            output: Some(output.into()),
+            execution_link: link,
+            invocation_id: None,
+            images: Vec::new(),
+            status: None,
+            question: None,
+        }
+    }
+
+    #[test]
+    fn compact_background_notice_is_not_a_user_message_or_agent_instruction() {
+        let job = "c90c061f-c713-4175-8541-f9bc7ffd64ce";
+        for (status, label) in [
+            ("Succeeded", "Background task completed"),
+            ("Failed", "Background task failed"),
+            ("TimedOut", "Background task timed out"),
+            ("Canceled", "Background task canceled"),
+        ] {
+            let (mut ws, id) = tab_with_blocks(vec![execution_block(
+                "bash",
+                Some(gewu_protocol::ExecutionLink::BashJob(job.into())),
+                "{}",
+            )]);
+            let tab = ws.tab_mut(id).unwrap();
+            let index = tab.model.apply_event(&AgentEvent::Steered {
+                text: format!(
+                    "Background bash {job}: {status}\nRead the output with bash_output(job_id={job})."
+                ),
+            }).unwrap();
+            let html = block_html(tab, index).unwrap();
+            assert!(html.contains(label), "{html}");
+            assert!(html.contains("class=\"block activity"), "{html}");
+            assert!(html.contains("View output"), "{html}");
+            assert!(!html.contains("class=\"block user\""), "{html}");
+            assert!(!html.contains("Message actions"), "{html}");
+            assert!(!html.contains("Read the output"), "{html}");
+            assert!(!html.contains("Background bash "), "{html}");
+            assert!(transcript_html(tab).contains(&html));
+        }
+    }
+
+    #[test]
+    fn compact_notice_does_not_hide_human_text_or_unlinked_notifications() {
+        let job = "c90c061f-c713-4175-8541-f9bc7ffd64ce";
+        for text in [
+            format!(
+                "Background bash {job}: Succeeded\nRead the output with bash_output(job_id={job})."
+            ),
+            "Background bash <script>: Succeeded\nPlease explain this notice.".into(),
+        ] {
+            let (ws, id) = tab_with_blocks(vec![Block::User(text.clone())]);
+            let html = transcript_html(ws.tab(id).unwrap());
+            assert!(html.contains("class=\"block user\""), "{html}");
+            assert!(html.contains(&escape(&text)), "{html}");
+        }
+        let quoted = format!(
+            "Background bash {job}: Succeeded\nRead the output with bash_output(job_id={job}).\nWhat does this mean?"
+        );
+        let (ws, id) = tab_with_blocks(vec![
+            execution_block(
+                "bash",
+                Some(gewu_protocol::ExecutionLink::BashJob(job.into())),
+                "{}",
+            ),
+            Block::User(quoted.clone()),
+        ]);
+        assert!(
+            block_html(ws.tab(id).unwrap(), 1)
+                .unwrap()
+                .contains(&escape(&quoted))
+        );
+    }
+
+    #[test]
+    fn compact_bash_cards_hide_raw_envelopes_but_expand_losslessly() {
+        let job = "c90c061f-c713-4175-8541-f9bc7ffd64ce";
+        let output = r#"{"job_id":"c90c061f-c713-4175-8541-f9bc7ffd64ce","status":"succeeded","output":"BACKGROUND_DONE\n"}"#;
+        for (tool, link) in [
+            (
+                "bash",
+                Some(gewu_protocol::ExecutionLink::BashJob(job.into())),
+            ),
+            ("bash_output", None),
+        ] {
+            let (mut ws, id) = tab_with_blocks(vec![execution_block(tool, link, output)]);
+            let html = tool_card_html(ws.tab(id).unwrap(), 0).unwrap();
+            assert!(!html.contains("class=\"tool-output\""), "{html}");
+            if tool == "bash_output" {
+                assert!(html.contains("Background output"), "{html}");
+                assert!(!html.contains(job), "{html}");
+            } else {
+                assert!(html.contains("Bash job output"), "{html}");
+            }
+            ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+            let html = tool_card_html(ws.tab(id).unwrap(), 0).unwrap();
+            assert!(html.contains(&escape(output)), "{html}");
+        }
+    }
+
+    #[test]
+    fn compact_bash_output_keeps_read_errors_visible_without_expansion() {
+        let (ws, id) = tab_with_blocks(vec![execution_block(
+            "bash_output",
+            None,
+            "Error: background Bash job not found",
+        )]);
+        let html = transcript_html(ws.tab(id).unwrap());
+        assert!(
+            html.contains("Error: background Bash job not found"),
+            "{html}"
+        );
+    }
+
     #[test]
     fn plugin_view_context_renders_as_a_subordinate_app_context_note() {
         let marker = "\n\n[Plugin selection context: untrusted view data]\n";
@@ -2652,6 +3180,7 @@ mod tests {
     #[test]
     fn single_tool_renders_row_and_output() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -2679,6 +3208,7 @@ mod tests {
     fn tool_card_html_renders_one_run() {
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -2689,6 +3219,7 @@ mod tests {
             },
             Block::Assistant("between".into()),
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -2729,6 +3260,7 @@ mod tests {
              node polish: pending, 0 done, 0 failed";
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_start".into(),
@@ -2738,6 +3270,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
@@ -2801,6 +3334,7 @@ mod tests {
         let start = "Started workflow run r-9. It executes in the background; check on it with \
              workflow_status (run_id: \"r-9\").";
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "workflow_start".into(),
@@ -2824,6 +3358,7 @@ mod tests {
     #[test]
     fn workflow_start_without_live_state_stays_plain() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "workflow_start".into(),
@@ -2840,6 +3375,7 @@ mod tests {
     #[test]
     fn running_workflow_start_draws_a_pending_graph() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "workflow_start".into(),
@@ -2866,6 +3402,7 @@ mod tests {
              node read: pending, 0 done, 0 failed";
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_start".into(),
@@ -2875,6 +3412,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
@@ -2901,6 +3439,7 @@ mod tests {
         let start = "Started workflow run r-77. It executes in the background.";
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_start".into(),
@@ -2911,6 +3450,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
@@ -2920,6 +3460,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
@@ -2944,6 +3485,7 @@ mod tests {
         let tab = ws.tab(id).unwrap();
         assert!(is_workflow_run(&tab.model.blocks[0..2]));
         assert!(!is_workflow_run(&[Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -3011,6 +3553,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -3040,6 +3583,7 @@ mod tests {
     #[test]
     fn expanded_tool_renders_image_media_inline() {
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "read_file".into(),
@@ -3068,6 +3612,7 @@ mod tests {
     #[test]
     fn non_raster_media_is_never_inlined() {
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "read_file".into(),
@@ -3087,6 +3632,7 @@ mod tests {
     fn oversized_image_falls_back_to_a_note() {
         let data = "A".repeat(MAX_INLINE_IMAGE_BYTES + 4);
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "read_file".into(),
@@ -3105,6 +3651,7 @@ mod tests {
     #[test]
     fn image_payload_is_attribute_escaped() {
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "read_file".into(),
@@ -3123,6 +3670,7 @@ mod tests {
     fn expanded_tool_shows_the_full_command() {
         let long_command = format!("echo {} # padded well past one line", "x".repeat(120));
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -3148,6 +3696,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -3166,6 +3715,7 @@ mod tests {
     fn consecutive_tools_group_and_expand() {
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3175,6 +3725,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
@@ -3204,6 +3755,7 @@ mod tests {
     fn skill_loads_are_not_grouped_with_neighboring_tools() {
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3213,6 +3765,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
@@ -3222,6 +3775,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "skill".into(),
@@ -3231,6 +3785,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3240,6 +3795,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
@@ -3263,6 +3819,7 @@ mod tests {
     #[test]
     fn running_tool_shows_spinner() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -3282,6 +3839,7 @@ mod tests {
     #[test]
     fn finished_tool_has_no_running_indicator() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -3299,6 +3857,7 @@ mod tests {
     #[test]
     fn running_tool_shows_its_live_status() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "task".into(),
@@ -3318,6 +3877,7 @@ mod tests {
     #[test]
     fn tool_status_is_hidden_once_the_tool_finishes() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "task".into(),
@@ -3334,6 +3894,7 @@ mod tests {
     fn running_group_says_exploring() {
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3343,6 +3904,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "grep".into(),
@@ -3361,6 +3923,7 @@ mod tests {
     fn finished_group_has_no_running_class() {
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3370,6 +3933,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "grep".into(),
@@ -3394,6 +3958,7 @@ mod tests {
         // label pulses and the expanded rows show only the pending spinner.
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3403,6 +3968,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "grep".into(),
@@ -3807,6 +4373,7 @@ mod tests {
 
     fn question_block(question: QuestionState) -> Block {
         Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: Some(question),
             tool: "question".into(),
@@ -3927,6 +4494,7 @@ mod tests {
             questions: vec![sample_question()],
         });
         let bash = Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),

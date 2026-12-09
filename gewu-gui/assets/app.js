@@ -79,6 +79,12 @@ import {panelHost} from './panels.mjs';
     // base64 `data` for inline media or a workspace-relative `path` for
     // uploaded references.
     attachments: [],
+    drafts: new Map(),
+    revisions: new Map(),
+    pendingInputs: new Map(),
+    pendingStops: new Map(),
+    taskRequest: 0,
+    parentCanvasFocus: false,
   };
 
   function loadToken() {
@@ -478,6 +484,13 @@ import {panelHost} from './panels.mjs';
       closeSessionMenu();
       el.renameDialog.close();
       document.getElementById("session-history")?.close();
+      closeObservation();
+      pendingDetach.clear();
+      for (const pending of state.pendingInputs.values()) {
+        clearTimeout(pending.timer);pending.inflight=false;
+      }
+      for (const pending of state.pendingStops.values()) clearTimeout(pending.timer);
+      state.pendingStops.clear();
       updateComposer();
       if (state.authRequired && !state.token) {
         setOffline(false);
@@ -700,14 +713,44 @@ import {panelHost} from './panels.mjs';
   function syncPanels(message) {
     rememberViews(message.tabs, message.active);
     pluginTabs = message.tabs;
-    panels.switchTab(pluginTabs.find(tab=>tab.id===message.active));
+    if (activeView()?.parent_session_id) {
+      clearTimeout(panelSyncTimer);
+      return;
+    }
+    panels.switchTab(activeView());
     mountPanels();
     schedulePanelSync();
   }
 
   function schedulePanelSync() {
     clearTimeout(panelSyncTimer);
-    panelSyncTimer = setTimeout(() => panels.sync(), 120);
+    if (!activeView()?.parent_session_id) panelSyncTimer = setTimeout(() => panels.sync(), 120);
+  }
+
+  function activeView() { return pluginTabs.find(tab=>tab.id===state.active); }
+
+  function selectView(message) {
+    if (state.active && state.active !== message.active) {
+      state.drafts.set(state.active, {
+        text:el.prompt.value,start:el.prompt.selectionStart,end:el.prompt.selectionEnd,
+        attachments:state.attachments,revision:state.revisions.get(state.active)||0,
+      });
+      if (state.transcriptTab != null) state.scrollTops.set(state.transcriptTab,el.transcript.scrollTop);
+      const draft=state.drafts.get(message.active);
+      el.prompt.value=draft?.text||'';
+      state.attachments=draft?.attachments||[];
+      el.prompt.setSelectionRange(draft?.start||0,draft?.end||0);
+      renderAttachments();autosize();
+    }
+    state.active=message.active;
+    pluginTabs=message.tabs;
+    const child=!!activeView()?.parent_session_id, wasChild=el.app.classList.contains('child-view');
+    if (child && !wasChild) {
+      state.parentCanvasFocus=el.app.classList.contains('canvas-focus');
+      if (state.parentCanvasFocus) setCanvasFocus(false);
+    } else if (!child && wasChild && state.parentCanvasFocus) setCanvasFocus(true);
+    el.app.classList.toggle('child-view',child);
+    el.prompt.placeholder=activeView()?.parent_session_id?'Follow-up instructions for this child':'Message GeWu…';
   }
 
   // -- server messages ----------------------------------------------------
@@ -715,7 +758,8 @@ import {panelHost} from './panels.mjs';
   function handle(message) {
     switch (message.type) {
       case "snapshot":
-        state.active = message.active;
+        if (observation?.tab && observation.tab !== message.active) closeObservation();
+        selectView(message);
         state.ready = true;
         state.transcriptTab = message.active;
         state.loadingEarlier = false;
@@ -728,11 +772,12 @@ import {panelHost} from './panels.mjs';
         syncPanels(message);
         break;
       case "tabs": {
+        if (observation?.tab && observation.tab !== message.active) closeObservation();
         if (state.active !== message.active) {
           const active = message.tabs.find((tab) => tab.id === message.active);
           if (active) expandWorkspace(active.workspace);
         }
-        state.active = message.active;
+        selectView(message);
         const alive = new Set(message.tabs.map((tab) => tab.id));
         for (const id of state.scrollTops.keys()) {
           if (!alive.has(id)) state.scrollTops.delete(id);
@@ -742,6 +787,41 @@ import {panelHost} from './panels.mjs';
         }
         setBusy(message.tabs.some((tab) => tab.id === message.active && tab.busy));
         syncPanels(message);
+        for (const id of state.drafts.keys()) if (!alive.has(id)) state.drafts.delete(id);
+        for (const [id,pending] of state.pendingInputs) if (!alive.has(id)) {
+          clearTimeout(pending.timer);state.pendingInputs.delete(id);
+        }
+        for (const [id,pending] of state.pendingStops) if (!alive.has(id)) {
+          clearTimeout(pending.timer);state.pendingStops.delete(id);
+        }
+        break;
+      }
+      case 'task_reply': {
+        if (!pluginTabs.some(tab=>tab.id===message.tab)) break;
+        const pending=state.pendingInputs.get(message.tab);
+        if (pending?.request===message.request) {
+          clearTimeout(pending.timer);
+          pending.inflight=false;
+          if (message.accepted) {
+            if (message.tab===state.active) {
+              if ((state.revisions.get(message.tab)||0)===pending.revision && el.prompt.value===pending.draft) {
+                el.prompt.value='';autosize();
+              }
+            } else {
+              const draft=state.drafts.get(message.tab);
+              if (draft?.revision===pending.revision && draft.text===pending.draft) {
+                draft.text='';draft.start=0;draft.end=0;
+              }
+            }
+            state.pendingInputs.delete(message.tab);
+          }
+        }
+        const stop=state.pendingStops.get(message.tab);
+        if (stop?.request===message.request) {
+          clearTimeout(stop.timer);state.pendingStops.delete(message.tab);
+        }
+        if (message.error) showAlert(message.error,'error');
+        updateComposer();
         break;
       }
       case 'plugin': {
@@ -761,6 +841,31 @@ import {panelHost} from './panels.mjs';
       case 'workflow':
         coreWorkflowReply(message);
         break;
+      case "bash_detached":
+        pendingDetach.delete(`${message.tab}:${message.invocation_id}`);
+        syncLiveWork();
+        break;
+      case "bash_jobs":
+        receiveBashJobs(message);
+        break;
+      case "observation": {
+        if (!observation || message.request !== observation.request) break;
+        if (message.tab !== state.active) { closeObservation(); break; }
+        observation.tab = message.tab;
+        observation.busy = false;
+        const old = document.getElementById('observation');
+        const scroll = old?.querySelector('pre')?.scrollTop || 0;
+        const focus = document.activeElement?.dataset.observe;
+        old?.remove();
+        el.app.insertAdjacentHTML('beforeend', message.html);
+        const panel = document.getElementById('observation');
+        if (panel?.querySelector('pre')) panel.querySelector('pre').scrollTop = scroll;
+        if (focus) [...panel.querySelectorAll('[data-observe]')].find(button => button.dataset.observe === focus)?.focus();
+        observation.query.stop = false;
+        observation.follow = message.follow;
+        if (message.follow) observationTimer = setTimeout(pollObservation, 450);
+        break;
+      }
       case "workflow_completed": {
         const seenKey = String(message.notification_id || message.run_id);
         if (workflowCompletionSeen.has(seenKey)) break;
@@ -803,6 +908,9 @@ import {panelHost} from './panels.mjs';
         break;
       case "transcript_prepend":
         prependTranscript(message.html);
+        break;
+      case "transcript_merge":
+        mergeTranscript(message.html);
         break;
       case "tool_card":
         replaceToolCard(message.first, message.html);
@@ -1050,6 +1158,7 @@ import {panelHost} from './panels.mjs';
   function setTranscript(html, forceScroll) {
     const switched = state.transcriptTab !== state.active;
     const previousTop = el.transcript.scrollTop;
+    const following = state.stuck;
     if (!switched && state.transcriptTab != null) {
       state.scrollTops.set(state.transcriptTab, el.transcript.scrollTop);
     }
@@ -1064,12 +1173,25 @@ import {panelHost} from './panels.mjs';
       if (!forceScroll && !switched) {
         // Same-tab refresh: keep the reader's approximate position.
         el.transcript.scrollTop = previousTop;
-        state.stuck = nearBottom();
+        state.stuck = following;
       }
       if (state.stuck) scrollToBottom();
     }
     syncFollow();
     maybeLoadEarlier();
+  }
+
+  function mergeTranscript(html) {
+    const top=el.transcript.getBoundingClientRect().top;
+    const anchor=[...el.transcript.querySelectorAll('[data-anchor]')].find(node=>node.getBoundingClientRect().bottom>top);
+    const key=anchor?.dataset.anchor, offset=anchor?.getBoundingClientRect().top-top;
+    const previous=el.transcript.scrollTop, following=state.stuck;
+    state.loadingEarlier=false;
+    el.transcript.innerHTML=html;
+    const next=key && [...el.transcript.querySelectorAll('[data-anchor]')].find(node=>node.dataset.anchor===key);
+    if (next) el.transcript.scrollTop+=next.getBoundingClientRect().top-top-offset;
+    else el.transcript.scrollTop=previous;
+    state.stuck=following;syncFollow();
   }
 
   // Auto-load the previous page when the top sentinel comes into view. The
@@ -1257,10 +1379,13 @@ import {panelHost} from './panels.mjs';
   // -- composer -----------------------------------------------------------
 
   function updateComposer() {
-    if (state.ready) el.prompt.disabled = false;
-    el.send.disabled = !state.connected || !state.ready;
-    el.interrupt.classList.toggle("hidden", !state.busy);
-    el.interrupt.disabled = !state.connected;
+    const view=activeView(), child=!!view?.parent_session_id;
+    el.send.disabled = !state.connected || !state.ready || (child && (!view.child_available || state.pendingInputs.get(state.active)?.inflight));
+    const stoppable=child && view.child_available && ['queued','running','waiting','cleanup_pending'].includes(view.task_status);
+    el.interrupt.classList.toggle("hidden", child ? !stoppable : !state.busy);
+    el.interrupt.disabled = !state.connected || state.pendingStops.has(state.active);
+    el.interrupt.setAttribute('aria-label',child?'Stop task':'Interrupt');
+    el.interrupt.title=child?'Stop task':'Interrupt (Esc)';
     el.prompt.classList.toggle("locked", false);
   }
 
@@ -1275,6 +1400,25 @@ import {panelHost} from './panels.mjs';
     if (!state.ready) {
       showAlert("Still loading the session; try again in a moment");
       return;
+    }
+    const view=activeView();
+    if (view?.parent_session_id) {
+      if (!view.child_available || state.pendingInputs.get(state.active)?.inflight || !text) return;
+      const revision=state.revisions.get(state.active)||0;
+      let pending=state.pendingInputs.get(state.active);
+      if (!pending || pending.prompt!==text || pending.revision!==revision || pending.task!==view.session_id || pending.owner!==view.parent_session_id)
+        pending={id:crypto.randomUUID(),prompt:text,revision,draft:el.prompt.value,task:view.session_id,owner:view.parent_session_id};
+      pending.request=++state.taskRequest;
+      pending.inflight=true;
+      state.pendingInputs.set(state.active,pending);
+      if (!send({op:'task',tab:state.active,request:pending.request,action:{action:'submit',input_id:pending.id,request:{
+        task_id:view.session_id,subagent_type:view.task_profile,description:'Follow-up instructions',prompt:text,
+      }}})) pending.inflight=false;
+      if (pending.inflight) pending.timer=setTimeout(()=>{
+        pending.inflight=false;updateComposer();
+        showAlert('Admission reply not received. Retry explicitly; the same input ID will be reused.','warning');
+      },10000);
+      updateComposer();return;
     }
     const message = { op: "ask", tab: state.active, prompt: text };
     if (state.attachments.length) {
@@ -1298,15 +1442,14 @@ import {panelHost} from './panels.mjs';
     submitPrompt();
   });
 
-  el.prompt.addEventListener("input", autosize);
+  el.prompt.addEventListener("input", () => {
+    state.revisions.set(state.active,(state.revisions.get(state.active)||0)+1);autosize();
+  });
 
   el.prompt.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       submitPrompt();
-    } else if (event.key === "Escape" && state.busy) {
-      event.preventDefault();
-      send({ op: "interrupt", tab: state.active });
     }
   });
 
@@ -1319,6 +1462,9 @@ import {panelHost} from './panels.mjs';
       send({ op: "close_workflow_zoom" });
     } else if (event.key === "Escape" && !el.filePreview.classList.contains("hidden")) {
       send({ op: "close_preview" });
+    } else if (event.key === "Escape" && activeView()?.parent_session_id) {
+      event.preventDefault();
+      send({op:'return_parent',tab:state.active});
     } else if (event.key === "Escape" && state.busy && el.login.classList.contains("hidden")) {
       send({ op: "interrupt", tab: state.active });
     } else if (
@@ -1353,6 +1499,123 @@ import {panelHost} from './panels.mjs';
     return true;
   }
   const workflowCompletionSeen=new Set();
+  const pendingDetach = new Set();
+  const bashJobs = new Map();
+  const knownJobOwners = new Set();
+  let jobEndpoint = '';
+  let bashCompletionSeen;
+  try { bashCompletionSeen = new Set(JSON.parse(sessionStorage.getItem('gewu-bash-completions') || '[]').slice(-256)); }
+  catch { bashCompletionSeen = new Set(); }
+  let observation = null;
+  let observationTimer;
+  let observationRequest = 0;
+  let observationFocus;
+
+  function syncLiveWork() {
+    for (const button of el.transcript.querySelectorAll('[data-bash-detach]')) button.disabled = pendingDetach.has(`${button.dataset.tab}:${button.dataset.bashDetach}`);
+    for (const badge of el.transcript.querySelectorAll('[data-job-status]')) {
+      const status = bashJobs.get(badge.dataset.jobStatus)?.status || (knownJobOwners.has(badge.dataset.jobOwner) ? 'unavailable' : 'check status');
+      if (badge.textContent !== status) badge.textContent = status;
+    }
+  }
+
+  function receiveBashJobs(message) {
+    if (jobEndpoint && jobEndpoint !== message.endpoint) { bashJobs.clear(); knownJobOwners.clear(); }
+    jobEndpoint = message.endpoint;
+    if (message.full) {
+      knownJobOwners.add(message.session_id);
+      while (knownJobOwners.size > 1024) knownJobOwners.delete(knownJobOwners.values().next().value);
+      const retained = new Set(message.jobs.map(job => job.job_id));
+      for (const [id, job] of bashJobs) if (job.session_id === message.session_id && !retained.has(id)) bashJobs.delete(id);
+    }
+    for (const job of message.jobs) {
+      const previous = bashJobs.get(job.job_id);
+      if (previous && previous.status !== 'running' && job.status === 'running') continue;
+      bashJobs.set(job.job_id, job);
+      while (bashJobs.size > 1024) bashJobs.delete(bashJobs.keys().next().value);
+      if (job.status === 'running') continue;
+      const key = JSON.stringify([message.endpoint, job.session_id, job.job_id]);
+      if (bashCompletionSeen.has(key)) continue;
+      const node = document.createElement('button');
+      node.type = 'button';
+      node.className = `toast completion bash-completion ${job.status === 'succeeded' ? 'finished' : job.status === 'canceled' ? '' : 'failed'}`;
+      node.dataset.bashCompletion = job.job_id;
+      const label = document.querySelector(`[data-session-tab="${message.tab}"] .session-label`)?.textContent || job.session_id.slice(0, 8);
+      node.textContent = `${label.slice(0,48)} · Background task ${job.status.replaceAll('_', ' ')}${job.cleanup_pending ? ' (cleanup pending)' : ''} · View output`;
+      node.addEventListener('click', () => {
+        node.remove();
+        requestObservation({kind:'bash',job_id:job.job_id,stderr:false,cursor:0,stop:false}, {session_id:job.session_id});
+      });
+      el.toasts.appendChild(node);
+      while (el.toasts.querySelectorAll('.bash-completion').length > 32) el.toasts.querySelector('.bash-completion').remove();
+      bashCompletionSeen.add(key);
+      while (bashCompletionSeen.size > 256) bashCompletionSeen.delete(bashCompletionSeen.values().next().value);
+      try { sessionStorage.setItem('gewu-bash-completions', JSON.stringify([...bashCompletionSeen])); } catch {}
+      setTimeout(() => node.remove(), 20000);
+    }
+    syncLiveWork();
+  }
+
+  function closeObservation() {
+    clearTimeout(observationTimer);
+    observation = null;
+    document.getElementById('observation')?.remove();
+    if (observationFocus?.isConnected) observationFocus.focus();
+    observationFocus = null;
+  }
+
+  function requestObservation(query, target = {tab:state.active}) {
+    if (query.kind==='subagent') {
+      send({op:'open_child',tab:target.tab||state.active,child_session_id:query.child_session_id});return;
+    }
+    clearTimeout(observationTimer);
+    observation = {...target, query, request:++observationRequest, busy:true};
+    document.querySelectorAll('#observation [data-observe]').forEach(button => { button.disabled = true; });
+    send({op:'observe', ...target, request:observation.request, query});
+  }
+
+  function pollObservation() {
+    if (!observation || observation.busy || !observation.follow || document.hidden || !state.connected) return;
+    requestObservation(observation.query, {tab:observation.tab});
+  }
+
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pollObservation(); });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && document.getElementById('observation')) {
+      closeObservation(); event.preventDefault(); event.stopPropagation();
+    }
+  }, true);
+  new MutationObserver(syncLiveWork).observe(el.transcript, {childList:true,subtree:true});
+  el.app.addEventListener('click', event => {
+    const child=event.target.closest('[data-open-child]'), back=event.target.closest('[data-return-parent]');
+    const more=event.target.closest('[data-more-children]');
+    const retry=event.target.closest('[data-retry-child]');
+    const closeChild=activeView()?.parent_session_id && event.target.closest('#status [data-session-close]');
+    if (child || back || more || retry || closeChild) {
+      event.preventDefault();event.stopPropagation();
+      if (child) send({op:'open_child',tab:Number(child.dataset.parentTab),child_session_id:child.dataset.openChild});
+      else if(back) send({op:'return_parent',tab:Number(back.dataset.returnParent)});
+      else if(more) send({op:'load_children',tab:Number(more.dataset.moreChildren),cursor:Number(more.dataset.cursor)});
+      else if(retry) send({op:'retry_child',tab:Number(retry.dataset.retryChild)});
+      else send({op:'close_tab',tab:Number(closeChild.dataset.sessionClose)});
+      return;
+    }
+    const detach = event.target.closest('[data-bash-detach]');
+    const inspect = event.target.closest('[data-observe]');
+    const close = event.target.closest('[data-observation-close]');
+    if (!detach && !inspect && !close) return;
+    event.preventDefault(); event.stopPropagation();
+    if (close) { closeObservation(); return; }
+    if (detach) {
+      const key = `${detach.dataset.tab}:${detach.dataset.bashDetach}`;
+      if (pendingDetach.has(key)) return;
+      pendingDetach.add(key); syncLiveWork();
+      send({op:'bash_detach',tab:Number(detach.dataset.tab),invocation_id:detach.dataset.bashDetach});
+    } else if (!inspect.disabled) {
+      if (!inspect.closest('#observation')) observationFocus = inspect;
+      requestObservation(JSON.parse(inspect.dataset.observe), {tab:observation?.tab || state.active});
+    }
+  }, true);
   const workflowCardCache=new Map();
   const workflowShows=new Set();
   function workflowShowKey(card){return JSON.stringify([card.dataset.tab,card.closest('[data-card]')?.dataset.card,card.dataset.workflowCard,card.dataset.workflowNode]);}
@@ -1410,7 +1673,20 @@ import {panelHost} from './panels.mjs';
   });
 
   el.interrupt.addEventListener("click", () => {
-    send({ op: "interrupt", tab: state.active });
+    const view=activeView();
+    if (view?.parent_session_id) {
+      if (state.pendingStops.has(state.active)) return;
+      const tab=state.active, request=++state.taskRequest;
+      const timer=setTimeout(()=>{
+        state.pendingStops.delete(tab);updateComposer();
+        showAlert('Stop reply not received. Retry explicitly to check or finish cancellation.','warning');
+      },10000);
+      state.pendingStops.set(tab,{request,timer});
+      if (!send({op:'task',tab,request,action:{action:'cancel',task_id:view.session_id}})) {
+        clearTimeout(timer);state.pendingStops.delete(tab);
+      }
+      updateComposer();
+    } else send({ op: "interrupt", tab: state.active });
   });
 
   el.retry.addEventListener("click", () => {
@@ -2076,6 +2352,7 @@ import {panelHost} from './panels.mjs';
   }
 
   async function addAttachmentFiles(fileList) {
+    if (activeView()?.parent_session_id) {showAlert('Attachments are unavailable in child views');return;}
     for (const file of [...fileList]) {
       const mime = file.type || "application/octet-stream";
       if (file.size > MAX_ATTACHMENT_BYTES) {

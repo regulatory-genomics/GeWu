@@ -255,6 +255,7 @@ fn test_message_assistant_with_tool_calls() {
 #[test]
 fn test_message_tool() {
     let msg = Message::Tool {
+        execution_link: None,
         invocation_id: None,
         tool_call_id: "call_123".to_string(),
         tool_name: Some("read_file".to_string()),
@@ -494,4 +495,22 @@ async fn progress_sink_redacts_direct_and_raw_events() {
             other => panic!("unexpected event: {other:?}"),
         }
     }
+}
+#[test]
+fn tool_execution_links_are_optional_in_saved_history() {
+    let mut legacy =
+        serde_json::json!({"role":"tool","tool_call_id":"provider-call","content":"done"});
+    let message: gewu_core::types::Message = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(
+        serde_json::to_value(message)
+            .unwrap()
+            .get("execution_link")
+            .is_none()
+    );
+    legacy["execution_link"] = serde_json::json!({"kind":"bash_job","id":"owned-job"});
+    let message: gewu_core::types::Message = serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        serde_json::to_value(message).unwrap()["execution_link"],
+        serde_json::json!({"kind":"bash_job","id":"owned-job"})
+    );
 }
