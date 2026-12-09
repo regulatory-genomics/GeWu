@@ -11,8 +11,11 @@ function saved(home) {
   finally { db.close(); }
 }
 
+const ready = page => expect(page.locator('#app')).toHaveAttribute('data-ready','true');
+
 async function ask(page, text) {
   const prompt = page.getByRole('textbox', {name:'Message', exact:true});
+  await ready(page);
   await expect(prompt).toBeEnabled();
   await prompt.fill(text);
   await prompt.press('Enter');
@@ -79,7 +82,7 @@ test('reload remembers the active view while a new browser tab starts with one r
     const other = await context.newPage();
     try {
       await other.goto(fixture.url);
-      await expect(other.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+      await ready(other);
       await expect(other.locator('[data-session-tab]')).toHaveCount(1);
       await other.getByRole('button', {name:'Session history', exact:true}).click();
       const dialog = other.getByRole('dialog', {name:'Session history', exact:true});
@@ -321,10 +324,15 @@ test('invalid restore data falls back to a usable view and replaces the poisoned
       }));
     }, endpoint);
     await page.reload();
-    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await ready(page);
     await expect(page.locator('#alerts')).toContainText('Could not restore open views');
+    // The recovery snapshot rewrites the saved views before the next reload.
+    await expect.poll(async () => page.evaluate(async () => {
+      const {server} = await (await fetch('/api/config')).json();
+      return (sessionStorage.getItem(`gewu-open-views.v1:${server}`) || '').length;
+    })).toBeLessThan(64 * 1024);
     await page.reload();
-    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await ready(page);
     await expect(page.locator('#alerts')).not.toContainText('Could not restore open views');
   } finally { await fixture.close(); }
 });
@@ -425,6 +433,7 @@ test('Escape from History leaves a running turn and a narrow-screen drawer alone
     seed(fixture.home, 'archive', 'Archived prompt', 100);
     seed(fixture.home, 'active', 'Current prompt', 200);
     await page.goto(fixture.url);
+    await ready(page);
     const prompt = page.getByRole('textbox', {name:'Message', exact:true});
     await expect(prompt).toBeEnabled();
     await prompt.fill('Slow turn');
