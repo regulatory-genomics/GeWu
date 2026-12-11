@@ -775,9 +775,20 @@ import {mountChat} from '/chat-ui/chat.js';
     schedulePanelSync();
   }
 
-  function schedulePanelSync() {
+  let panelSyncFresh = false;
+  /// `fresh` asks the sync to list again instead of reusing the render that
+  /// preceded it. Agent turns and tool results change instances without the
+  /// panel hearing about it, so their syncs must not be served from cache;
+  /// a pending request must not be downgraded by a later cached one.
+  function schedulePanelSync(fresh = false) {
     clearTimeout(panelSyncTimer);
-    if (!activeView()?.parent_session_id) panelSyncTimer = setTimeout(() => panels.sync(), 120);
+    panelSyncFresh ||= fresh;
+    if (activeView()?.parent_session_id) { panelSyncFresh = false; return; }
+    panelSyncTimer = setTimeout(() => {
+      const live = panelSyncFresh;
+      panelSyncFresh = false;
+      panels.sync(live);
+    }, 120);
   }
 
   function activeView() { return pluginTabs.find(tab=>tab.id===state.active); }
@@ -969,8 +980,9 @@ import {mountChat} from '/chat-ui/chat.js';
       case "tool_card":
         replaceToolCard(message.first, message.html);
         revealWorkflowShows();
-        // plugin_open can change view intent before the agent turn finishes.
-        schedulePanelSync();
+        // plugin_open can open an instance before the agent turn finishes, and
+        // nothing else would ask for the new list.
+        schedulePanelSync(true);
         break;
       case "tool_card_start":
         startToolCard(message.first, message.html, message.assistant);

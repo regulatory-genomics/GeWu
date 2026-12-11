@@ -293,11 +293,17 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
   const LIST_CACHE_MS = 1000;
   /// One list request serves both the immediate manager render and the
   /// delayed sync that reattaches open views after a tab switch.
+  ///
+  /// The entry is spent on the first reuse: from then on a sync or render must
+  /// ask again, because the agent opens and closes instances without the panel
+  /// hearing about it, and a stale list would hide a live view.
   function listPlugins({fresh = false} = {}) {
     if (!scope) return Promise.resolve({plugins: [], instances: []});
     const key = `${scope.id}:${tabEpoch}`;
     if (!fresh && listing && listing.key === key && Date.now() - listing.at < LIST_CACHE_MS) {
-      return listing.promise;
+      const entry = listing;
+      listing = null;
+      return entry.promise;
     }
     const entry = {key, at: Date.now(), promise: requestFor()({action: 'list'})};
     listing = entry;
@@ -1271,5 +1277,6 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
     if(panel) {active=`${instance.id}/${view.id}`;render();onShow?.();await panel.reload?.();}
     else await openView(instance,view,null);
   }
-  return {switchTab, sync, agentResult, openWorkflow, setVisible: (on) => { if (on) sync(); }};
+  // Revealing the dock can happen long after the seed a tab switch cached.
+  return {switchTab, sync, agentResult, openWorkflow, setVisible: (on) => { if (on) sync(true); }};
 }
