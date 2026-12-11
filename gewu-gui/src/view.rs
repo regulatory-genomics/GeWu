@@ -1110,9 +1110,8 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
     for mode in ["build", "plan"] {
         let _ = write!(
             out,
-            "<button type=\"button\" class=\"mode-button\" data-mode=\"{mode}\" aria-pressed=\"{}\" {}>{mode}</button>",
-            tab.agent == mode,
-            if tab.busy() { "disabled" } else { "" }
+            "<button type=\"button\" class=\"mode-button\" data-mode=\"{mode}\" aria-pressed=\"{}\">{mode}</button>",
+            tab.agent == mode
         );
     }
     if models.len() > 1 {
@@ -1121,9 +1120,8 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
         let selected = selected_model(tab, models).map(|model| model.selector.as_str());
         let _ = write!(
             out,
-            "<label class=\"kv\"><select class=\"model-picker\" data-model-picker data-tab=\"{}\" aria-label=\"switch model\" title=\"Switch model\"{}>",
-            tab.id,
-            if tab.busy() { " disabled" } else { "" }
+            "<label class=\"kv\"><select class=\"model-picker\" data-model-picker data-tab=\"{}\" aria-label=\"switch model\" title=\"Switch model\">",
+            tab.id
         );
         for model in models {
             let _ = write!(
@@ -1147,7 +1145,7 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
         );
     }
     if let Some(model) = selected_model(tab, models) {
-        let disabled = tab.busy() || !model.supports_reasoning_effort;
+        let disabled = !model.supports_reasoning_effort;
         let selected = tab
             .reasoning_effort
             .as_deref()
@@ -1191,6 +1189,12 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
             );
         }
         out.push_str("</select></label>");
+    }
+    if tab.pending_selection {
+        out.push_str(
+            "<span class=\"kv pending-switch\" title=\"Applies when this turn ends\">\
+             <span class=\"v\">next turn</span></span>",
+        );
     }
     match (&tab.model.phase, tab.model.status.as_deref()) {
         (Phase::Idle, _) => out.push_str("<span class=\"phase\"><i class=\"dot\"></i>idle</span>"),
@@ -1805,6 +1809,38 @@ pub fn file_preview_html(path: &str, content: &str, truncated: bool) -> String {
     out
 }
 
+/// MIME type the preview route serves for `path`, or `None` for files the
+/// sidebar shows as text. HTML keeps the sandboxed document preview; the
+/// image types let the browser render workspace media that `read_file`
+/// rejects as binary.
+pub fn preview_mime(path: &str) -> Option<&'static str> {
+    let extension = std::path::Path::new(path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "html" | "htm" => Some("text/html; charset=utf-8"),
+        "svg" => Some("image/svg+xml"),
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Render a preview of image bytes served from a same-origin ticket. The
+/// sidebar cannot show media as text, so the image itself is the preview.
+pub fn image_preview_html(path: &str, url: &str) -> String {
+    format!(
+        "<header class=\"preview-header\"><div class=\"preview-title\" title=\"{}\">{}</div><button type=\"button\" class=\"icon-button\" data-preview-close title=\"Close preview\" aria-label=\"Close preview\">×</button></header><div class=\"preview-image\"><img src=\"{}\" alt=\"{}\"></div>",
+        escape(path),
+        escape(path),
+        escape(url),
+        escape(path)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     fn navigation_tab(id: u64, workspace: &str, time: i64) -> TabInfo {
@@ -1851,6 +1887,8 @@ mod tests {
                 title: Some(title.into()),
                 workspace: workspace.map(str::to_string),
                 first_prompt: None,
+                model: None,
+                reasoning_effort: None,
                 has_children: false,
             };
         let workspaces = vec![
@@ -3925,23 +3963,28 @@ mod tests {
             "{html}"
         );
 
-        // An explicit effort is selected; a busy tab disables the picker.
+        // An explicit effort is selected; a busy tab keeps the picker usable
+        // because the switch queues for the next turn.
         let tab = ws.tab_mut(id).unwrap();
         tab.reasoning_effort = Some("max".into());
         tab.model.phase = Phase::Busy;
+        tab.pending_selection = true;
         let html = status_html(ws.tab(id).unwrap(), &models);
         assert!(
             html.contains("<option value=\"max\" selected>max</option>"),
             "{html}"
         );
         assert!(
-            html.contains("title=\"Reasoning effort\" disabled"),
+            !html.contains("title=\"Reasoning effort\" disabled"),
             "{html}"
         );
+        assert!(html.contains("class=\"kv pending-switch\""), "{html}");
+        assert!(html.contains(">next turn</span>"), "{html}");
 
         // Models without effort support keep a disabled picker.
         let tab = ws.tab_mut(id).unwrap();
         tab.model.phase = Phase::Idle;
+        tab.pending_selection = false;
         tab.model_selector = Some("west/plain".into());
         tab.reasoning_effort = None;
         let html = status_html(ws.tab(id).unwrap(), &models);
@@ -4369,5 +4412,40 @@ mod tests {
 
         // Non-thought, non-assistant blocks still return None.
         assert_eq!(assistant_body_html(ws.tab(id).unwrap(), 0, true), None);
+    }
+
+    #[test]
+    fn preview_mime_selects_a_renderable_type_per_extension() {
+        assert_eq!(
+            preview_mime("docs/a.html"),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(preview_mime("A.HTM"), Some("text/html; charset=utf-8"));
+        assert_eq!(preview_mime("art/logo.svg"), Some("image/svg+xml"));
+        assert_eq!(preview_mime("shots/a.png"), Some("image/png"));
+        assert_eq!(preview_mime("shots/a.JPG"), Some("image/jpeg"));
+        assert_eq!(preview_mime("shots/a.jpeg"), Some("image/jpeg"));
+        assert_eq!(preview_mime("shots/a.gif"), Some("image/gif"));
+        assert_eq!(preview_mime("shots/a.webp"), Some("image/webp"));
+        assert_eq!(preview_mime("src/main.rs"), None);
+        assert_eq!(preview_mime("docs/a.html.bak"), None);
+        assert_eq!(preview_mime("html"), None);
+    }
+
+    #[test]
+    fn image_preview_embeds_the_ticketed_url_and_escapes_the_path() {
+        let html = image_preview_html(
+            "shots/<diagram>.svg",
+            "/preview/6f1e0f0e-0000-0000-0000-000000000000",
+        );
+        assert!(html.contains("class=\"preview-image\""), "{html}");
+        assert!(
+            html.contains("<img src=\"/preview/6f1e0f0e-0000-0000-0000-000000000000\""),
+            "{html}"
+        );
+        assert!(!html.contains("<diagram>"), "{html}");
+        assert!(html.contains("&lt;diagram&gt;"), "{html}");
+        assert!(html.contains("data-preview-close"), "{html}");
+        assert!(!html.contains("<pre"), "{html}");
     }
 }

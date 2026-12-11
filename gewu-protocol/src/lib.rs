@@ -1341,6 +1341,15 @@ pub struct SessionSummary {
     /// Bounded opening-text label for clients that load transcripts lazily.
     #[serde(default)]
     pub first_prompt: Option<String>,
+    /// The session's model selector (`endpoint/model`), when the sending
+    /// server tracks it. Lets a client restore the model before the first
+    /// session snapshot. Absent/`None` from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The session's explicit reasoning effort; absent means the model's
+    /// configured default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// Whether stored subagent sessions were spawned by this conversation.
     #[serde(default)]
     pub has_children: bool,
@@ -1525,6 +1534,10 @@ pub enum ServerMessage {
         session_id: String,
         agent: String,
         tools: Vec<String>,
+        /// True when the switch was accepted during a running turn and
+        /// applies when it ends, rather than having taken effect already.
+        #[serde(default)]
+        pending: bool,
     },
     /// Reply to a `switch_model` request: the session now runs the model.
     ModelSwitched {
@@ -1540,6 +1553,10 @@ pub enum ServerMessage {
         /// means the new model's configured default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_effort: Option<String>,
+        /// True when the switch was accepted during a running turn and
+        /// applies when it ends, rather than having taken effect already.
+        #[serde(default)]
+        pending: bool,
     },
     /// Reply to a `switch_reasoning_effort` request.
     ReasoningEffortSwitched {
@@ -1550,6 +1567,10 @@ pub enum ServerMessage {
         /// The session's explicit effort; `None` means the model default, and
         /// [`PROVIDER_DEFAULT_EFFORT`] means the provider's own default.
         effort: Option<String>,
+        /// True when the switch was accepted during a running turn and
+        /// applies when it ends, rather than having taken effect already.
+        #[serde(default)]
+        pending: bool,
     },
     /// Reply after changing the session's active filesystem root.
     WorkspaceSwitched {
@@ -2116,6 +2137,7 @@ mod tests {
             session_id: "s".into(),
             agent: "plan".into(),
             tools: vec![],
+            pending: true,
         };
         assert_eq!(reply.kind(), "agent_switched");
         assert_eq!(reply.correlation_id(), Some(&Value::from(7)));
@@ -2123,6 +2145,7 @@ mod tests {
             serde_json::from_str::<ServerMessage>(&reply.to_line()).unwrap(),
             reply
         );
+        assert!(reply.to_line().contains("\"pending\":true"));
     }
 
     #[test]
@@ -2140,6 +2163,7 @@ mod tests {
             model: "west/coding".into(),
             label: "deepseek-reasoner".into(),
             reasoning_effort: None,
+            pending: false,
         };
         assert_eq!(reply.kind(), "model_switched");
         assert_eq!(reply.correlation_id(), Some(&Value::from(7)));
@@ -2207,6 +2231,7 @@ mod tests {
             id: 7.into(),
             session_id: "s".into(),
             effort: Some("high".into()),
+            pending: true,
         };
         assert_eq!(reply.kind(), "reasoning_effort_switched");
         assert_eq!(reply.correlation_id(), Some(&Value::from(7)));
@@ -2528,6 +2553,8 @@ mod tests {
         assert_eq!(legacy.agent, "build");
         assert_eq!(legacy.updated_at_ms, None);
         assert_eq!(legacy.title, None);
+        assert_eq!(legacy.model, None);
+        assert_eq!(legacy.reasoning_effort, None);
         assert!(!legacy.has_children);
         let summary = SessionSummary {
             agent: "build".into(),
@@ -2538,6 +2565,8 @@ mod tests {
             title: Some("Saved name".into()),
             workspace: Some("cwd".into()),
             first_prompt: Some("Opening prompt".into()),
+            model: Some("west/coding".into()),
+            reasoning_effort: Some("high".into()),
             has_children: true,
         };
         let sessions = ServerMessage::Sessions {

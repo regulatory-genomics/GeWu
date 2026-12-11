@@ -1048,7 +1048,7 @@ import {mountChat} from '/chat-ui/chat.js';
         }
         const opened = window.open(message.url, "_blank");
         if (!opened) {
-          showAlert("Allow popups for this site to preview HTML files", "error");
+          showAlert("Allow popups for this site to preview files", "error");
           break;
         }
         // The new window starts as a same-origin blank page; drop the opener
@@ -1302,9 +1302,34 @@ import {mountChat} from '/chat-ui/chat.js';
     maybeLoadEarlier();
   }
 
+  // A replaced block gets a fresh DOM subtree, so an expanded thought body
+  // would jump back to its first line on every reasoning delta. Capture the
+  // scroller before the swap and replay it afterwards, following the stream
+  // only when the reader was already parked at the bottom.
+  function thoughtScroll(block) {
+    const body = block.querySelector(".thought-body");
+    if (!body) return null;
+    return {
+      top: body.scrollTop,
+      follow: body.scrollHeight - body.scrollTop - body.clientHeight <= 24,
+    };
+  }
+
+  function restoreThoughtScroll(block, saved, streaming) {
+    if (!saved) return;
+    const body = block.querySelector(".thought-body");
+    if (!body) return;
+    if (streaming && saved.follow) {
+      body.scrollTop = body.scrollHeight;
+      return;
+    }
+    const limit = Math.max(0, body.scrollHeight - body.clientHeight);
+    body.scrollTop = Math.min(saved.top, limit);
+  }
+
   // Replace one streaming block's rendered Markdown body in place: keeping
   // the `.block` node avoids re-triggering its entry animation or moving the
-  // scroll position.
+  // transcript's scroll position.
   function updateStreamingBody(index, html) {
     const block = el.transcript.querySelector(
       `.block[data-block="${Number(index)}"]`,
@@ -1318,7 +1343,9 @@ import {mountChat} from '/chat-ui/chat.js';
       requestRefresh();
       return;
     }
+    const saved = thoughtScroll(block);
     block.replaceChildren(body);
+    restoreThoughtScroll(block, saved, body.classList.contains("streaming"));
     if (state.stuck) scrollToBottom();
   }
 
@@ -1338,15 +1365,33 @@ import {mountChat} from '/chat-ui/chat.js';
       requestRefresh();
       return;
     }
+    const saved = thoughtScroll(block);
     block.replaceWith(node);
+    restoreThoughtScroll(node, saved, node.classList.contains("streaming"));
   }
 
+  // While a model/effort picker is open, swapping the status would close it;
+  // keep the latest HTML and apply it once focus leaves the picker.
+  let pendingStatus = null;
   function setStatus(html) {
+    if (el.status.querySelector("[data-model-picker]:focus, [data-effort-picker]:focus")) {
+      pendingStatus = html;
+      syncJobsChip();
+      return;
+    }
+    pendingStatus = null;
     const refocus = document.activeElement === el.jobsChip;
     el.status.innerHTML = html;
     syncJobsChip();
     if (refocus && !el.jobsChip.hidden) el.jobsChip.focus();
   }
+  el.status.addEventListener("focusout", (event) => {
+    if (pendingStatus === null || !event.target.closest("[data-model-picker], [data-effort-picker]")) return;
+    const html = pendingStatus;
+    requestAnimationFrame(() => {
+      if (!el.status.querySelector("select:focus")) setStatus(html);
+    });
+  });
 
   // Swap one card's contents in place: keeping the `.tool-card` node avoids
   // re-triggering its entry animation or moving the scroll position.
@@ -1828,14 +1873,14 @@ import {mountChat} from '/chat-ui/chat.js';
   });
   el.status.addEventListener("click", (event) => {
     const button = event.target.closest("[data-mode]");
-    if (button && !state.busy) send({ op: "switch_agent", tab: state.active, agent: button.dataset.mode });
+    if (button) send({ op: "switch_agent", tab: state.active, agent: button.dataset.mode });
     if (!event.target.closest("[data-model-picker]") && !event.target.closest("[data-effort-picker]") && !event.target.closest("#jobs-chip")) el.prompt.focus();
   });
   el.status.addEventListener("change", (event) => {
     const picker = event.target.closest("[data-model-picker]");
-    if (picker && !state.busy) send({ op: "switch_model", tab: Number(picker.dataset.tab), model: picker.value });
+    if (picker) send({ op: "switch_model", tab: Number(picker.dataset.tab), model: picker.value });
     const effort = event.target.closest("[data-effort-picker]");
-    if (effort && !state.busy) send({
+    if (effort) send({
       op: "switch_reasoning_effort",
       tab: Number(effort.dataset.tab),
       effort: effort.value,
@@ -2117,7 +2162,7 @@ import {mountChat} from '/chat-ui/chat.js';
   function openFileMenu(entry, x, y) {
     state.fileMenu = { path: entry.dataset.path, entry };
     const preview = el.fileMenu.querySelector("[data-file-preview]");
-    if (preview) preview.hidden = !isHtmlEntry(entry);
+    if (preview) preview.hidden = !isPreviewableEntry(entry);
     el.fileMenu.hidden = false;
     el.fileMenu.style.left = "0px";
     el.fileMenu.style.top = "0px";
@@ -2130,8 +2175,9 @@ import {mountChat} from '/chat-ui/chat.js';
     if (item) item.focus({ preventScroll: true });
   }
 
-  function isHtmlEntry(entry) {
-    return entry.classList.contains("tree-file") && /\.html?$/i.test(entry.dataset.path || "");
+  function isPreviewableEntry(entry) {
+    return entry.classList.contains("tree-file") &&
+      /\.(html?|svg|png|jpe?g|gif|webp)$/i.test(entry.dataset.path || "");
   }
 
   // The preview window is opened inside the click gesture because popup

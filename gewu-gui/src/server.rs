@@ -316,10 +316,12 @@ async fn preview(State(state): State<AppState>, Path(ticket): Path<String>) -> R
     }
 
     // The upstream serves every file as an attachment with an opaque type;
-    // override both so the browser renders the page instead of downloading it.
+    // override both so the browser renders the page or image instead of
+    // downloading it.
+    let content_type = crate::view::preview_mime(&path).unwrap_or("text/html; charset=utf-8");
     let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_SECURITY_POLICY, PREVIEW_CSP)
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
@@ -730,7 +732,10 @@ mod tests {
                     "effort": request.get("effort").cloned().unwrap_or(Value::Null),
                 })],
                 "list_sessions" => vec![json!({
-                    "type": "sessions", "id": id, "sessions": if saved { vec![json!({"session_id":"sess-1","agent":"build","message_count":0,"updated_at":"2026-01-01"})] } else { vec![] },
+                    "type": "sessions", "id": id, "sessions": if saved { vec![json!({
+                        "session_id":"sess-1","agent":"build","message_count":0,"updated_at":"2026-01-01",
+                        "model":"fake/two","reasoning_effort":"max",
+                    })] } else { vec![] },
                 })],
                 "get_session" => {
                     vec![json!({"type":"session","id":id,"session_id":"sess-1","messages":[]})]
@@ -1277,6 +1282,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn previews_of_images_keep_their_own_content_type() {
+        let (upstream, _requests) = spawn_http_upstream("200 OK", "png-bytes").await;
+        let state = AppState {
+            server_http: format!("http://{upstream}"),
+            ..test_state(None)
+        };
+        let id = state
+            .downloads
+            .mint_preview("sess-1".to_string(), "shots/a.png".to_string());
+        let addr = spawn_gui(state).await;
+        let response = download_client()
+            .get(format!("http://{addr}/preview/{id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+        assert!(
+            !response.headers().contains_key(header::CONTENT_DISPOSITION),
+            "previews must render, not download"
+        );
+    }
+
+    #[tokio::test]
     async fn preview_routes_reject_other_tickets() {
         let state = test_state(None);
         let download = state
@@ -1622,6 +1656,89 @@ mod tests {
                 }
             }
             assert_eq!(histories, vec![json!("sess-1")]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remembered_views_render_the_stored_model_before_the_first_snapshot() {
+        timeout(Duration::from_secs(5), async {
+            let (records, _requests) = tokio::sync::mpsc::unbounded_channel();
+            let (ops, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let history = Arc::new(std::sync::Mutex::new(None));
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(handle_fake_connection(
+                        stream,
+                        ops.clone(),
+                        Some(records.clone()),
+                        true,
+                        history.clone(),
+                    ));
+                }
+            });
+            let addr = spawn_gui(AppState {
+                endpoint: Endpoint::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: upstream.port(),
+                },
+                ..test_state(None)
+            })
+            .await;
+            let mut socket = connect_gui(
+                addr,
+                json!({"tabs":[{"session_id":"sess-1","workspace":"cwd"}],"active":0}),
+            )
+            .await;
+            // The stored summary already names the session's model, so the
+            // first paint must not fall back to the server default while the
+            // observer snapshot is still in flight.
+            let snapshot = next_json(&mut socket).await;
+            assert_eq!(snapshot["type"], "snapshot");
+            let status = snapshot["status"].as_str().unwrap();
+            assert!(
+                status.contains("<option value=\"fake/two\" selected>fake-other</option>"),
+                "{status}"
+            );
+            assert!(!status.contains("value=\"fake/one\" selected"), "{status}");
+            // `fake/two` cannot run an explicit effort, so the stored `max`
+            // is dropped with the selector instead of flashing and settling.
+            assert!(!status.contains("value=\"max\" selected"), "{status}");
+
+            // Reopening the saved conversation from History also renders the
+            // stored model on its first status frame.
+            socket
+                .send(WsMessage::text(
+                    json!({"op":"close_tab","tab":snapshot["active"]}).to_string(),
+                ))
+                .await
+                .unwrap();
+            socket
+                .send(WsMessage::text(
+                    json!({"op":"reopen_session","session_id":"sess-1"}).to_string(),
+                ))
+                .await
+                .unwrap();
+            let mut reopened = None;
+            for _ in 0..40 {
+                let value = next_json(&mut socket).await;
+                assert_ne!(value["type"], "error", "{value}");
+                if value["type"] != "status" {
+                    continue;
+                }
+                let html = value["html"].as_str().unwrap();
+                if html.contains("<option value=\"fake/two\" selected>fake-other</option>") {
+                    reopened = Some(html.to_string());
+                    break;
+                }
+            }
+            assert!(
+                reopened.is_some(),
+                "reopening a session must select its stored model"
+            );
         })
         .await
         .unwrap();

@@ -45,10 +45,14 @@ pub struct Tab {
     /// Server model name, shown in the status line.
     pub model_label: Option<String>,
     /// The tab's model selector (`endpoint/model`) into the server's model
-    /// catalog; `None` until a snapshot reveals it (means "server default").
+    /// catalog; `None` means "server default". Restored tabs seed it from the
+    /// stored session summary, and a snapshot refreshes it.
     pub model_selector: Option<String>,
     /// The tab's explicit reasoning effort; `None` uses the model default.
     pub reasoning_effort: Option<String>,
+    /// A model, effort, or mode switch accepted during the running turn and
+    /// applied when it ends.
+    pub pending_selection: bool,
     /// Context usage `(used tokens, context limit)`.
     pub context: Option<(u64, u64)>,
     /// Whether `context.0` is anchored to a provider-reported prompt size
@@ -118,6 +122,7 @@ impl Tab {
             model_label: None,
             model_selector: None,
             reasoning_effort: None,
+            pending_selection: false,
             context: None,
             measured: false,
             cache: None,
@@ -521,6 +526,8 @@ impl Workspace {
         let tab = self.tab_mut(id).expect("just added");
         tab.model.set_session(Some(summary.session_id.clone()));
         tab.agent = summary.agent.clone();
+        tab.model_selector = summary.model.clone();
+        tab.reasoning_effort = summary.reasoning_effort.clone();
         tab.title = summary.title.clone();
         tab.pending_prompt = summary.first_prompt.clone();
         tab.updated_at_ms = summary.updated_at_ms.unwrap_or(0);
@@ -983,12 +990,16 @@ mod tests {
             message_count: 1,
             updated_at: "200".into(),
             updated_at_ms: Some(200_000),
+            model: Some("west/coding".into()),
+            reasoning_effort: Some("high".into()),
             has_children: true,
         });
         let tab = ws.tab(id).unwrap();
         assert_eq!(tab.model.session_id.as_deref(), Some("abcdef123456"));
         assert_eq!(tab.workspace, "project");
         assert_eq!(tab.agent, "plan");
+        assert_eq!(tab.model_selector.as_deref(), Some("west/coding"));
+        assert_eq!(tab.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(tab.updated_at_ms, 200_000);
         assert!(tab.title.is_none());
         assert!(tab.pending_history);

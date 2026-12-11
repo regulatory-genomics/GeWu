@@ -962,6 +962,8 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
     ensure_subagents(pool).await?;
     ensure_session_state(pool).await?;
     ensure_workspaces(pool).await?;
+    ensure_models(pool).await?;
+    ensure_reasoning_efforts(pool).await?;
     if !memory_table_exists(pool).await? {
         return Ok(Vec::new());
     }
@@ -990,6 +992,10 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
                  AND json_type(content, '$.content[0].text') = 'text'
                ELSE 0 END
              ORDER BY id LIMIT 1) AS first_prompt,
+            (SELECT model FROM session_models
+             WHERE session_models.session_id = activity.session_id) AS model,
+            (SELECT effort FROM session_reasoning_efforts
+             WHERE session_reasoning_efforts.session_id = activity.session_id) AS reasoning_effort,
             EXISTS (SELECT 1 FROM subagent_sessions
              WHERE subagent_sessions.parent_session_id = activity.session_id) AS has_children
         FROM activity
@@ -1016,6 +1022,8 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
                 title: row.try_get("title")?,
                 workspace: row.try_get("workspace")?,
                 first_prompt: row.try_get("first_prompt")?,
+                model: row.try_get("model")?,
+                reasoning_effort: row.try_get("reasoning_effort")?,
                 has_children: row.try_get("has_children")?,
             })
         })
@@ -1537,6 +1545,35 @@ mod tests {
                 .filter(|s| s.session_id != "good")
                 .all(|s| s.first_prompt.is_none())
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn summaries_report_the_stored_model_and_reasoning_effort() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        SqliteMemory::new(pool.clone(), "modeled".into()).await?;
+        let user = Message::User {
+            content: vec![ContentPart::Text {
+                text: "hello".into(),
+            }],
+        };
+        for session in ["modeled", "plain"] {
+            sqlx::query("INSERT INTO memory_messages(session_id,content) VALUES (?,?)")
+                .bind(session)
+                .bind(serde_json::to_string(&user)?)
+                .execute(&pool)
+                .await?;
+        }
+        set_session_model(&pool, "modeled", "west/coding").await?;
+        set_session_reasoning_effort(&pool, "modeled", Some("high")).await?;
+
+        let sessions = list_sessions(&pool).await?;
+        let modeled = sessions.iter().find(|s| s.session_id == "modeled").unwrap();
+        assert_eq!(modeled.model.as_deref(), Some("west/coding"));
+        assert_eq!(modeled.reasoning_effort.as_deref(), Some("high"));
+        let plain = sessions.iter().find(|s| s.session_id == "plain").unwrap();
+        assert_eq!(plain.model, None);
+        assert_eq!(plain.reasoning_effort, None);
         Ok(())
     }
 

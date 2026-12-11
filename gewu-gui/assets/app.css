@@ -2194,6 +2194,11 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+.status .pending-switch .v {
+  color: var(--warn);
+  font-style: italic;
+}
+
 .usage.warn {
   color: var(--warn);
 }
@@ -3428,6 +3433,8 @@ body {
 .preview-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 18px; border-bottom: 1px solid var(--line); }
 .preview-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font: 12px var(--mono); }
 .preview-content { flex: 1; overflow: auto; margin: 0; padding: 18px; color: var(--text); font: 12px/1.6 var(--mono); white-space: pre; }
+.preview-image { flex: 1; display: grid; place-items: center; overflow: auto; padding: 18px; }
+.preview-image img { max-width: 100%; max-height: 100%; object-fit: contain; }
 .preview-truncated { margin: 0; padding: 8px 18px; color: var(--text-faint); border-top: 1px solid var(--line); font-size: 11px; }
 
 /* On narrow screens the sidebars overlay the transcript. */

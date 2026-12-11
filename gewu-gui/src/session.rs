@@ -14,7 +14,10 @@ use futures::stream::SplitSink;
 use futures::{SinkExt, StreamExt};
 use gewu_client::session::{Block, Phase};
 use gewu_client::{AskStream, Client, Error as ClientError};
-use gewu_protocol::{AgentEvent, Observation, ServerMessage, SubagentSummary, WorkspaceSummary};
+use gewu_protocol::{
+    AgentEvent, ModelSummary, Observation, PROVIDER_DEFAULT_EFFORT, REASONING_EFFORTS,
+    ServerMessage, SubagentSummary, WorkspaceSummary,
+};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -411,7 +414,7 @@ impl GuiSession {
             workspace.open_blank();
         }
         for tab in &mut workspace.tabs {
-            tab.model_label = model_label.clone();
+            seed_tab_model(tab, &models, model_label.as_deref());
         }
 
         let update = updates.borrow().clone();
@@ -827,6 +830,21 @@ impl GuiSession {
         let tab_id = self.workspace.active_id();
         self.ensure_session(tab_id).await?;
         Ok(self.client(tab_id).expect("just ensured"))
+    }
+
+    /// Mint a same-origin preview ticket for `path` in the active tab's
+    /// session. `None` when the tab has no session yet.
+    async fn preview_url(&mut self, path: &str) -> Result<Option<String>> {
+        let tab_id = self.workspace.active_id();
+        self.file_client().await?;
+        Ok(self
+            .workspace
+            .tab(tab_id)
+            .and_then(|tab| tab.model.session_id.clone())
+            .map(|session_id| {
+                let id = self.downloads.mint_preview(session_id, path.to_string());
+                format!("/preview/{id}")
+            }))
     }
 
     fn note_active(&mut self, message: impl Into<String>) {
@@ -1787,52 +1805,57 @@ impl GuiSession {
                 if !["build", "plan"].contains(&agent.as_str()) {
                     return self.send_error(sender, "unknown mode").await;
                 }
-                if self.workspace.tab(tab).is_none_or(|tab| tab.busy()) {
-                    return self
-                        .send_error(sender, "wait for the current turn to finish")
-                        .await;
-                }
                 if let Err(e) = self.ensure_session(tab).await {
                     return self.send_error(sender, e.to_string()).await;
                 }
                 let client = self.client(tab).expect("ensured");
                 match client.switch_agent(agent.clone()).await {
-                    Ok((id, tools)) => {
+                    Ok((id, tools, pending)) => {
                         let tab_state = self.workspace.tab_mut(tab).expect("known tab");
                         tab_state.model.set_session(Some(id));
                         tab_state.agent = agent;
-                        self.tools = Ok(tools);
+                        // The reply races the turn's end on a separate
+                        // observer connection: a queued switch whose turn
+                        // already ended has been applied at teardown.
+                        let queued = pending && tab_state.busy();
+                        tab_state.pending_selection = queued;
+                        let tools = if pending && !queued {
+                            client.list_tools().await.map_err(|e| e.to_string())
+                        } else {
+                            Ok(tools)
+                        };
+                        if !queued {
+                            self.tools = tools;
+                        }
                         if self.workspace.active_id() == tab {
                             self.send_status(sender).await?;
-                            send_msg(
-                                sender,
-                                &ServerMsg::Tools {
-                                    html: view::sidebar_tools_content_html(&self.tools),
-                                },
-                            )
-                            .await?;
+                            if !queued {
+                                send_msg(
+                                    sender,
+                                    &ServerMsg::Tools {
+                                        html: view::sidebar_tools_content_html(&self.tools),
+                                    },
+                                )
+                                .await?;
+                            }
                         }
                     }
                     Err(e) => self.send_error(sender, e.to_string()).await?,
                 }
             }
             ClientMsg::SwitchModel { tab, model } => {
-                if self.workspace.tab(tab).is_none_or(|tab| tab.busy()) {
-                    return self
-                        .send_error(sender, "wait for the current turn to finish")
-                        .await;
-                }
                 if let Err(e) = self.ensure_session(tab).await {
                     return self.send_error(sender, e.to_string()).await;
                 }
                 let client = self.client(tab).expect("ensured");
                 match client.switch_model(model.clone()).await {
-                    Ok((id, label, reasoning_effort)) => {
+                    Ok((id, label, reasoning_effort, pending)) => {
                         let tab_state = self.workspace.tab_mut(tab).expect("known tab");
                         tab_state.model.set_session(Some(id));
                         tab_state.model_selector = Some(model);
                         tab_state.model_label = Some(label);
                         tab_state.reasoning_effort = reasoning_effort;
+                        tab_state.pending_selection = pending && tab_state.busy();
                         if self.workspace.active_id() == tab {
                             self.send_status(sender).await?;
                         }
@@ -1841,20 +1864,16 @@ impl GuiSession {
                 }
             }
             ClientMsg::SwitchReasoningEffort { tab, effort } => {
-                if self.workspace.tab(tab).is_none_or(|tab| tab.busy()) {
-                    return self
-                        .send_error(sender, "wait for the current turn to finish")
-                        .await;
-                }
                 if let Err(e) = self.ensure_session(tab).await {
                     return self.send_error(sender, e.to_string()).await;
                 }
                 let client = self.client(tab).expect("ensured");
                 match client.switch_reasoning_effort(effort.as_deref()).await {
-                    Ok((id, effort)) => {
+                    Ok((id, effort, pending)) => {
                         let tab_state = self.workspace.tab_mut(tab).expect("known tab");
                         tab_state.model.set_session(Some(id));
                         tab_state.reasoning_effort = effort;
+                        tab_state.pending_selection = pending && tab_state.busy();
                         if self.workspace.active_id() == tab {
                             self.send_status(sender).await?;
                         }
@@ -2195,7 +2214,13 @@ impl GuiSession {
                     else {
                         return self.send_error(sender, "session no longer exists").await;
                     };
-                    self.workspace.open_pending(summary)
+                    let id = self.workspace.open_pending(summary);
+                    // The status line renders before this session's snapshot,
+                    // so label the stored model from the catalog now.
+                    if let Some(tab) = self.workspace.tab_mut(id) {
+                        seed_tab_model(tab, &self.models, self.model_label.as_deref());
+                    }
+                    id
                 };
                 self.workspace.switch_to_id(id);
                 self.ensure_history(id).await?;
@@ -2624,6 +2649,26 @@ impl GuiSession {
                 }
             }
             ClientMsg::ReadFile { path } => {
+                // Media cannot be read as text: show the rendered image from a
+                // same-origin preview ticket instead of the binary rejection.
+                if preview_is_image(&path) {
+                    match self.preview_url(&path).await? {
+                        Some(url) => {
+                            send_msg(
+                                sender,
+                                &ServerMsg::FilePreview {
+                                    html: view::image_preview_html(&path, &url),
+                                },
+                            )
+                            .await?
+                        }
+                        None => {
+                            self.send_error(sender, "no active session to preview from")
+                                .await?
+                        }
+                    }
+                    return Ok(());
+                }
                 match self.file_client().await?.read_file(path.clone()).await {
                     Ok((content, truncated)) => {
                         send_msg(
@@ -2665,27 +2710,12 @@ impl GuiSession {
                 }
             }
             ClientMsg::PreviewFile { path } => {
-                if !is_html_path(&path) {
-                    self.send_error(sender, format!("'{path}' is not an HTML file"))
+                if view::preview_mime(&path).is_none() {
+                    self.send_error(sender, format!("'{path}' is not a previewable file"))
                         .await?
                 } else {
-                    let tab_id = self.workspace.active_id();
-                    self.file_client().await?;
-                    let session_id = self
-                        .workspace
-                        .tab(tab_id)
-                        .and_then(|tab| tab.model.session_id.clone());
-                    match session_id {
-                        Some(session_id) => {
-                            let id = self.downloads.mint_preview(session_id, path);
-                            send_msg(
-                                sender,
-                                &ServerMsg::PreviewReady {
-                                    url: format!("/preview/{id}"),
-                                },
-                            )
-                            .await?
-                        }
+                    match self.preview_url(&path).await? {
+                        Some(url) => send_msg(sender, &ServerMsg::PreviewReady { url }).await?,
                         None => {
                             self.send_error(sender, "no active session to preview from")
                                 .await?
@@ -3051,6 +3081,20 @@ impl GuiSession {
             }
             conn.last_stream_render = None;
         }
+        // A queued profile switch lands when the turn ends. Its tool list is
+        // the new profile's, which the switch reply could not describe yet.
+        if effects.pending_applied
+            && let Some(client) = self.client(tab_id)
+        {
+            self.tools = client.list_tools().await.map_err(|e| e.to_string());
+            send_msg(
+                sender,
+                &ServerMsg::Tools {
+                    html: view::sidebar_tools_content_html(&self.tools),
+                },
+            )
+            .await?;
+        }
 
         // Push the collected error into the floating alert box.
         if let Some(alert) = effects.alert {
@@ -3309,6 +3353,48 @@ async fn send_msg(sender: &mut Sender, msg: &ServerMsg) -> Result<()> {
     Ok(())
 }
 
+/// Whether the server keeps an explicit `effort` for `model`, mirroring
+/// `ModelEntry::supports_effort`. A restored tab must not show an effort the
+/// session snapshot is about to drop.
+fn model_supports_effort(model: &ModelSummary, effort: &str) -> bool {
+    model.default_effort.as_deref() == Some(effort)
+        || (model.supports_reasoning_effort
+            && (effort == PROVIDER_DEFAULT_EFFORT || REASONING_EFFORTS.contains(&effort)))
+}
+
+/// Resolve a restored tab's stored model selector into a status-line label
+/// before the first session snapshot arrives, so the status line does not
+/// flash the server default. A selector the catalog no longer offers falls
+/// back to `default_label`, mirroring the server's session load, and its
+/// stored effort goes with it.
+fn seed_tab_model(
+    tab: &mut crate::workspace::Tab,
+    models: &[ModelSummary],
+    default_label: Option<&str>,
+) {
+    let model = tab
+        .model_selector
+        .as_deref()
+        .and_then(|selector| models.iter().find(|model| model.selector == selector));
+    match model {
+        Some(model) => {
+            tab.model_label = Some(model.label.clone());
+            if tab
+                .reasoning_effort
+                .as_deref()
+                .is_some_and(|effort| !model_supports_effort(model, effort))
+            {
+                tab.reasoning_effort = None;
+            }
+        }
+        None => {
+            tab.model_selector = None;
+            tab.reasoning_effort = None;
+            tab.model_label = default_label.map(str::to_string);
+        }
+    }
+}
+
 /// Reduce a browser-provided upload name to a bare, safe file name.
 /// Mirrors the server-side sanitization: only the final path component
 /// survives, and empty/dot names are rejected.
@@ -3321,10 +3407,10 @@ fn sanitize_upload_name(name: &str) -> Option<String> {
     Some(name.to_string())
 }
 
-/// Whether a workspace path names an HTML file the preview route may serve.
-fn is_html_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".html") || lower.ends_with(".htm")
+/// Whether the preview handler should render `path` as an image rather than
+/// sending it through `read_file`, which rejects binary content.
+fn preview_is_image(path: &str) -> bool {
+    view::preview_mime(path).is_some_and(|mime| mime.starts_with("image/"))
 }
 
 /// Zero-based user-turn index of the prompt rendered at `index`.
@@ -3353,13 +3439,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_html_paths_are_previewable() {
-        assert!(is_html_path("docs/a.html"));
-        assert!(is_html_path("A.HTM"));
-        assert!(is_html_path("index.HTML"));
-        assert!(!is_html_path("src/main.rs"));
-        assert!(!is_html_path("docs/a.html.bak"));
-        assert!(!is_html_path("html"));
+    fn only_documents_and_images_use_the_rendering_preview() {
+        assert!(preview_is_image("docs/diagram.svg"));
+        assert!(preview_is_image("charts/A.PNG"));
+        assert!(preview_is_image("photo.jpeg"));
+        assert!(!preview_is_image("docs/a.html"));
+        assert!(!preview_is_image("src/main.rs"));
+        assert!(!preview_is_image("docs/a.png.bak"));
+        assert!(!preview_is_image("png"));
     }
 
     #[test]
@@ -3389,6 +3476,27 @@ mod tests {
         assert!(set.contains(&3));
         toggle(&mut set, 3);
         assert!(!set.contains(&3));
+    }
+
+    #[test]
+    fn restored_effort_survives_only_where_the_server_keeps_it() {
+        let model = |default_effort: Option<&str>, supports: bool| ModelSummary {
+            selector: "west/coding".into(),
+            label: "coding".into(),
+            supports_reasoning_effort: supports,
+            default_effort: default_effort.map(str::to_string),
+        };
+        let configurable = model(Some("medium"), true);
+        for effort in ["low", "medium", "high", "max", PROVIDER_DEFAULT_EFFORT] {
+            assert!(model_supports_effort(&configurable, effort), "{effort}");
+        }
+        let plain = model(None, false);
+        assert!(!model_supports_effort(&plain, "high"));
+        assert!(!model_supports_effort(&plain, PROVIDER_DEFAULT_EFFORT));
+        // A configured default effort is kept even without the provider knob.
+        let fixed = model(Some("high"), false);
+        assert!(model_supports_effort(&fixed, "high"));
+        assert!(!model_supports_effort(&fixed, "low"));
     }
 
     #[test]

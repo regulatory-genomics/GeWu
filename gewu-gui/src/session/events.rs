@@ -76,6 +76,9 @@ pub(super) struct WorkflowCompletion {
 pub(super) struct TabEffects {
     pub(super) active: bool,
     pub(super) terminal: bool,
+    // The turn ended with a model/effort/mode switch queued on the server;
+    // the profile (and its tool list) may have changed with it.
+    pub(super) pending_applied: bool,
     pub(super) usage_updated: bool,
     // A transient status (LLM retry backoff, compaction) arrived: only
     // the status line re-renders, not the transcript.
@@ -124,6 +127,7 @@ pub(super) fn apply_tab_event(
     let mut effects = TabEffects {
         active,
         terminal: false,
+        pending_applied: false,
         usage_updated: false,
         status_updated: false,
         sidebar_updated: false,
@@ -554,6 +558,8 @@ pub(super) fn apply_tab_event(
         }
 
         if effects.terminal {
+            effects.pending_applied = tab.pending_selection;
+            tab.pending_selection = false;
             tab.model.finish_ask();
             // A steer queued upstream but dropped before ingestion (turn
             // ended first) must not suppress a future identical steer.

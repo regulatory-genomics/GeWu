@@ -147,6 +147,9 @@ struct LiveTurn {
     model: String,
     /// The explicit reasoning effort the turn runs on, echoed in snapshots.
     reasoning_effort: Option<String>,
+    /// Model, effort, and profile switches accepted while the turn ran.
+    /// Applied when it ends so the running ask keeps its starting settings.
+    pending: Option<PendingSwitch>,
     /// Notified (waiters) when `busy` flips back to false at turn
     /// finalization, so interrupts await completion without spinning.
     done: Arc<tokio::sync::Notify>,
@@ -182,6 +185,21 @@ impl LiveTurn {
             .retain_mut(|subscriber| subscriber.send_message(&message));
         self.frames.push(message);
     }
+}
+
+/// A model, effort, or profile switch accepted during a running turn.
+///
+/// The running ask keeps the settings it started with; the switch applies at
+/// teardown. Later requests of the same kind replace earlier ones, so the
+/// last choice wins.
+#[derive(Debug, Default, Clone)]
+struct PendingSwitch {
+    /// Target model selector (`endpoint/model`).
+    model: Option<String>,
+    /// Explicit effort request; `Some(None)` selects the model default.
+    effort: Option<Option<String>>,
+    /// Target agent profile name.
+    agent: Option<String>,
 }
 
 fn title_message(session_id: &str, title: String) -> ServerMessage {
@@ -339,6 +357,7 @@ async fn attach_subscriber(
         updated_at_ms: None,
         model: session.model.clone(),
         reasoning_effort: session.reasoning_effort.clone(),
+        pending: None,
         done: Arc::new(tokio::sync::Notify::new()),
         subscribers: Vec::new(),
         cancel: None,
@@ -1418,6 +1437,359 @@ fn resolve_workspace_path(
     }
 }
 
+/// Refresh a session under a fresh claim.
+///
+/// A finishing turn may have applied a queued switch between this
+/// connection's cache refresh and the claim; the map is authoritative.
+async fn claimed_session(
+    state: &Arc<ServerState>,
+    current: ConnectionSession,
+) -> ConnectionSession {
+    state
+        .sessions
+        .lock()
+        .await
+        .get(&current.session_id)
+        .cloned()
+        .unwrap_or(current)
+}
+
+/// The effort a model switch leaves in force: the queued explicit effort when
+/// one was requested, otherwise the current effort when the new model runs it.
+fn queued_effort(
+    state: &Arc<ServerState>,
+    current: &ConnectionSession,
+    pending: &PendingSwitch,
+    model: &str,
+) -> Result<Option<String>, RequestError> {
+    let Some(entry) = state.bootstrap.models.get(model) else {
+        return Err(RequestError::Invalid(format!("unknown model: {model}")));
+    };
+    let effort = match &pending.effort {
+        Some(effort) => effort.clone(),
+        None => current
+            .reasoning_effort
+            .clone()
+            .filter(|effort| entry.supports_effort(effort)),
+    };
+    if let Some(effort) = &effort
+        && !entry.supports_effort(effort)
+    {
+        return Err(RequestError::Invalid(format!(
+            "unknown reasoning effort: {effort}"
+        )));
+    }
+    if entry.provider_for(effort.as_deref()).is_none() {
+        return Err(RequestError::Invalid(format!(
+            "reasoning effort is unavailable for model '{model}'"
+        )));
+    }
+    Ok(effort)
+}
+
+/// Validate an explicit effort against the model it will run on (the queued
+/// one when a model switch is already pending).
+fn queued_explicit_effort(
+    state: &Arc<ServerState>,
+    current: &ConnectionSession,
+    pending: &PendingSwitch,
+    effort: Option<String>,
+) -> Result<(), RequestError> {
+    let model = pending.model.as_deref().unwrap_or(&current.model);
+    let Some(entry) = state.bootstrap.models.get(model) else {
+        return Err(RequestError::Failed(format!("unknown model: {model}")));
+    };
+    if !entry.supports_reasoning_effort {
+        return Err(RequestError::Invalid(format!(
+            "model '{model}' does not support reasoning effort"
+        )));
+    }
+    if let Some(effort) = &effort
+        && !entry.supports_effort(effort)
+    {
+        return Err(RequestError::Invalid(format!(
+            "unknown reasoning effort: {effort}"
+        )));
+    }
+    if entry.provider_for(effort.as_deref()).is_none() {
+        return Err(RequestError::Invalid(format!(
+            "reasoning effort '{}' is unavailable for model '{model}'",
+            effort.as_deref().unwrap_or("default")
+        )));
+    }
+    Ok(())
+}
+
+/// Apply a model switch to the session's connection fields and shared agent,
+/// persisting the choice and the effort it implies. Returns that effort.
+async fn apply_model_switch(
+    state: &Arc<ServerState>,
+    session: &mut ConnectionSession,
+    agent: &mut gewu_core::Agent,
+    target: &str,
+) -> Result<Option<String>, RequestError> {
+    let Some(entry) = state.bootstrap.models.get(target) else {
+        return Err(RequestError::Invalid(format!("unknown model: {target}")));
+    };
+    let reasoning_effort = session
+        .reasoning_effort
+        .clone()
+        .filter(|effort| entry.supports_effort(effort));
+    let Some(provider) = entry.provider_for(reasoning_effort.as_deref()) else {
+        return Err(RequestError::Invalid(format!(
+            "reasoning effort is unavailable for model '{target}'"
+        )));
+    };
+    gewu_storage::set_session_model(&state.bootstrap.pool, &session.session_id, target)
+        .await
+        .map_err(|e| RequestError::Failed(e.to_string()))?;
+    gewu_storage::set_session_reasoning_effort(
+        &state.bootstrap.pool,
+        &session.session_id,
+        reasoning_effort.as_deref(),
+    )
+    .await
+    .map_err(|e| RequestError::Failed(e.to_string()))?;
+    agent.set_llm(provider.clone());
+    agent.context_limit = entry.context_limit;
+    session.model = target.to_string();
+    session.provider = provider;
+    session.reasoning_effort = reasoning_effort.clone();
+    session.context_limit = entry.context_limit;
+    Ok(reasoning_effort)
+}
+
+/// Apply an explicit reasoning effort to the session's provider and agent.
+async fn apply_effort_switch(
+    state: &Arc<ServerState>,
+    session: &mut ConnectionSession,
+    agent: &mut gewu_core::Agent,
+    effort: Option<String>,
+) -> Result<Option<String>, RequestError> {
+    let Some(entry) = state.bootstrap.models.get(&session.model).cloned() else {
+        return Err(RequestError::Failed(format!(
+            "unknown model: {}",
+            session.model
+        )));
+    };
+    if !entry.supports_reasoning_effort {
+        return Err(RequestError::Invalid(format!(
+            "model '{}' does not support reasoning effort",
+            session.model
+        )));
+    }
+    if let Some(effort) = &effort
+        && !entry.supports_effort(effort)
+    {
+        return Err(RequestError::Invalid(format!(
+            "unknown reasoning effort: {effort}"
+        )));
+    }
+    let Some(provider) = entry.provider_for(effort.as_deref()) else {
+        return Err(RequestError::Invalid(format!(
+            "reasoning effort '{}' is unavailable for model '{}'",
+            effort.as_deref().unwrap_or("default"),
+            session.model
+        )));
+    };
+    gewu_storage::set_session_reasoning_effort(
+        &state.bootstrap.pool,
+        &session.session_id,
+        effort.as_deref(),
+    )
+    .await
+    .map_err(|e| RequestError::Failed(e.to_string()))?;
+    agent.set_llm(provider.clone());
+    session.provider = provider;
+    session.reasoning_effort = effort.clone();
+    Ok(effort)
+}
+
+/// Apply a profile switch: rebuild the profile, keep a bound session's
+/// declared tool allowlist, and persist the reminder state.
+async fn apply_agent_switch(
+    state: &Arc<ServerState>,
+    session: &mut ConnectionSession,
+    agent: &mut gewu_core::Agent,
+    target: &str,
+) -> Result<(Vec<String>, Vec<String>), RequestError> {
+    if !["build", "plan"].contains(&target) {
+        return Err(RequestError::Invalid(
+            "switch_agent supports build or plan".into(),
+        ));
+    }
+    let (tools, prompt, _) = registry::agent_profile(registry::ProfileInputs {
+        model_catalog: Some(registry::ModelCatalog {
+            entries: Arc::new(state.bootstrap.models.clone()),
+            default: state.bootstrap.model_selector.clone(),
+        }),
+        name: target,
+        provider: session.provider.clone(),
+        pool: state.bootstrap.pool.clone(),
+        working_directory: std::path::PathBuf::from(&session.workspace.path),
+        additional_tools: state
+            .workflow_tools(Path::new(&session.workspace.path))
+            .await
+            .map_err(|e| RequestError::Failed(e.to_string()))?,
+        skills: state.bootstrap.skills.clone(),
+        enforcement: state.bootstrap.enforcement,
+        image_limits: state.bootstrap.image_limits,
+        context_limit: Some(session.context_limit),
+        agents: state.bootstrap.agents.clone(),
+        workflow_progress: Some(state.workflow_progress.clone()),
+        question_broker: Some(state.questions.clone()),
+        bash_jobs: Some(state.bash_jobs.clone()),
+        task_host: Some(state.task_host()),
+        session_id: &session.session_id,
+    })
+    .map_err(|e| RequestError::Failed(e.to_string()))?;
+    gewu_storage::set_session_agent(&state.bootstrap.pool, &session.session_id, target)
+        .await
+        .map_err(|e| RequestError::Failed(e.to_string()))?;
+    // A bound session keeps its declared allowlist when it switches profile;
+    // the new profile only decides which of those names it can offer.
+    let (tools, tools_unavailable) =
+        match gewu_storage::session_tools(&state.bootstrap.pool, &session.session_id).await {
+            Ok(Some(declared)) => narrow_tools(&tools, &declared),
+            Ok(None) => (tools, Vec::new()),
+            Err(e) => {
+                tracing::error!("could not read the declared tool allowlist: {e}");
+                (tools, Vec::new())
+            }
+        };
+    let reminder = registry::profile_reminder(Some(&session.agent_name), target);
+    let policy =
+        registry::profile_tool_policy(target, &state.bootstrap.agents, &state.bootstrap.mcp_tools);
+    agent.set_profile(prompt, tools, reminder, policy);
+    if let Err(e) =
+        gewu_storage::set_reminder(&state.bootstrap.pool, &session.session_id, agent.reminder())
+            .await
+    {
+        tracing::error!("failed to persist reminder state after switch: {e}");
+    }
+    let tools = agent.list_tools();
+    session.agent_name = target.to_string();
+    session.tools = tools.clone();
+    session.tools_unavailable = tools_unavailable.clone();
+    Ok((tools, tools_unavailable))
+}
+
+/// Apply a queued switch at turn teardown, in the order the user expects:
+/// the model decides the effective effort, an explicit effort then overrides
+/// it, and the profile is rebuilt last on the final provider.
+async fn apply_pending_switch(
+    state: &Arc<ServerState>,
+    session: &mut ConnectionSession,
+    agent: &mut gewu_core::Agent,
+    pending: PendingSwitch,
+) -> Result<(), RequestError> {
+    if let Some(model) = &pending.model {
+        apply_model_switch(state, session, agent, model).await?;
+    }
+    if let Some(effort) = &pending.effort {
+        apply_effort_switch(state, session, agent, effort.clone()).await?;
+    }
+    if let Some(target) = &pending.agent {
+        apply_agent_switch(state, session, agent, target).await?;
+    }
+    Ok(())
+}
+
+/// Queue a model switch on this connection's running turn and build its
+/// acknowledgement. `None` means the turn already ended: apply immediately.
+async fn queue_model_switch(
+    state: &Arc<ServerState>,
+    current: &ConnectionSession,
+    id: &Value,
+    target: &str,
+) -> Result<Option<ServerMessage>, RequestError> {
+    let Some(turn) = state.turns.lock().await.get(&current.session_id).cloned() else {
+        return Ok(None);
+    };
+    let mut live = turn.lock().await;
+    if !live.busy {
+        return Ok(None);
+    }
+    let Some(entry) = state.bootstrap.models.get(target) else {
+        return Err(RequestError::Invalid(format!("unknown model: {target}")));
+    };
+    let mut pending = live.pending.clone().unwrap_or_default();
+    pending.model = Some(target.to_string());
+    // The effort chosen for the previous model does not carry over when the
+    // new one cannot run it; mirror the immediate switch, which drops it.
+    if pending
+        .effort
+        .as_ref()
+        .and_then(|effort| effort.as_deref())
+        .is_some_and(|effort| !entry.supports_effort(effort))
+    {
+        pending.effort = None;
+    }
+    let reasoning_effort = queued_effort(state, current, &pending, target)?;
+    live.pending = Some(pending);
+    Ok(Some(ServerMessage::ModelSwitched {
+        id: id.clone(),
+        session_id: current.session_id.clone(),
+        model: target.to_string(),
+        label: entry.label.clone(),
+        reasoning_effort,
+        pending: true,
+    }))
+}
+
+/// Queue an explicit effort change on this connection's running turn.
+async fn queue_effort_switch(
+    state: &Arc<ServerState>,
+    current: &ConnectionSession,
+    id: &Value,
+    effort: Option<String>,
+) -> Result<Option<ServerMessage>, RequestError> {
+    let Some(turn) = state.turns.lock().await.get(&current.session_id).cloned() else {
+        return Ok(None);
+    };
+    let mut live = turn.lock().await;
+    if !live.busy {
+        return Ok(None);
+    }
+    let mut pending = live.pending.clone().unwrap_or_default();
+    queued_explicit_effort(state, current, &pending, effort.clone())?;
+    pending.effort = Some(effort.clone());
+    live.pending = Some(pending);
+    Ok(Some(ServerMessage::ReasoningEffortSwitched {
+        id: id.clone(),
+        session_id: current.session_id.clone(),
+        effort,
+        pending: true,
+    }))
+}
+
+/// Queue a profile switch on this connection's running turn. The reply
+/// carries the tools in force until the turn ends.
+async fn queue_agent_switch(
+    state: &Arc<ServerState>,
+    current: &ConnectionSession,
+    id: &Value,
+    target: &str,
+) -> Result<Option<ServerMessage>, RequestError> {
+    let Some(turn) = state.turns.lock().await.get(&current.session_id).cloned() else {
+        return Ok(None);
+    };
+    let mut live = turn.lock().await;
+    if !live.busy {
+        return Ok(None);
+    }
+    let mut pending = live.pending.clone().unwrap_or_default();
+    pending.agent = Some(target.to_string());
+    live.pending = Some(pending);
+    Ok(Some(ServerMessage::AgentSwitched {
+        id: id.clone(),
+        session_id: current.session_id.clone(),
+        agent: target.to_string(),
+        tools: current.tools.clone(),
+        pending: true,
+    }))
+}
+
 /// Handle one parsed client request, producing a reply or an ask to run.
 ///
 /// An `interrupt` request aborts and awaits the running ask task here and
@@ -1757,11 +2129,6 @@ async fn handle_request(
                 })
         }
         Op::SwitchAgent { agent: target } => {
-            if running.is_some() {
-                return Err(RequestError::Failed(
-                    "cannot switch agent while a turn is running".into(),
-                ));
-            }
             if !["build", "plan"].contains(&target.as_str()) {
                 return Err(RequestError::Invalid(
                     "switch_agent supports build or plan".into(),
@@ -1771,108 +2138,45 @@ async fn handle_request(
                 .get_or_create_session(session, request.session_id, None)
                 .await
                 .map_err(|e| RequestError::Failed(e.to_string()))?;
+            if running
+                .as_ref()
+                .is_some_and(|active| active.session_id == current.session_id)
+                && let Some(reply) =
+                    queue_agent_switch(state, &current, &request.id, &target).await?
+            {
+                return Ok(Handled::Reply(reply));
+            }
             if !state.claim_session(&current.session_id).await {
                 return Err(RequestError::Failed(
                     "session is busy on another connection".into(),
                 ));
             }
-            let replacement = registry::agent_profile(registry::ProfileInputs {
-                model_catalog: Some(registry::ModelCatalog {
-                    entries: Arc::new(state.bootstrap.models.clone()),
-                    default: state.bootstrap.model_selector.clone(),
-                }),
-                name: &target,
-                provider: current.provider.clone(),
-                pool: state.bootstrap.pool.clone(),
-                working_directory: std::path::PathBuf::from(&current.workspace.path),
-                additional_tools: state
-                    .workflow_tools(Path::new(&current.workspace.path))
-                    .await
-                    .map_err(|e| RequestError::Failed(e.to_string()))?,
-                skills: state.bootstrap.skills.clone(),
-                enforcement: state.bootstrap.enforcement,
-                image_limits: state.bootstrap.image_limits,
-                context_limit: Some(current.context_limit),
-                agents: state.bootstrap.agents.clone(),
-                workflow_progress: Some(state.workflow_progress.clone()),
-                question_broker: Some(state.questions.clone()),
-                bash_jobs: Some(state.bash_jobs.clone()),
-                task_host: Some(state.task_host()),
-                session_id: &current.session_id,
-            });
-            let result = match replacement {
-                Ok((tools, prompt, _)) => match gewu_storage::set_session_agent(
-                    &state.bootstrap.pool,
-                    &current.session_id,
-                    &target,
-                )
-                .await
-                {
-                    Ok(()) => {
-                        // A bound session keeps its declared allowlist when it
-                        // switches profile; the new profile only decides which
-                        // of those names it can actually offer.
-                        let (tools, tools_unavailable) = match gewu_storage::session_tools(
-                            &state.bootstrap.pool,
-                            &current.session_id,
-                        )
-                        .await
-                        {
-                            Ok(Some(declared)) => narrow_tools(&tools, &declared),
-                            Ok(None) => (tools, Vec::new()),
-                            Err(e) => {
-                                tracing::error!("could not read the declared tool allowlist: {e}");
-                                (tools, Vec::new())
-                            }
-                        };
-                        let mut agent = current.agent.lock().await;
-                        let reminder =
-                            registry::profile_reminder(Some(&current.agent_name), &target);
-                        let policy = registry::profile_tool_policy(
-                            &target,
-                            &state.bootstrap.agents,
-                            &state.bootstrap.mcp_tools,
-                        );
-                        agent.set_profile(prompt, tools, reminder, policy);
-                        if let Err(e) = gewu_storage::set_reminder(
-                            &state.bootstrap.pool,
-                            &current.session_id,
-                            agent.reminder(),
-                        )
-                        .await
-                        {
-                            tracing::error!("failed to persist reminder state after switch: {e}");
-                        }
-                        let tools = agent.list_tools();
-                        *session = Some(ConnectionSession {
-                            agent: current.agent.clone(),
-                            session_id: current.session_id.clone(),
-                            agent_name: target.clone(),
-                            model: current.model.clone(),
-                            provider: current.provider.clone(),
-                            reasoning_effort: current.reasoning_effort.clone(),
-                            context_limit: current.context_limit,
-                            tools: tools.clone(),
-                            tools_unavailable: tools_unavailable.clone(),
-                            inbox: current.inbox.clone(),
-                            workspace: current.workspace.clone(),
-                        });
-                        state.sessions.lock().await.insert(
-                            current.session_id.clone(),
-                            session.as_ref().unwrap().clone(),
-                        );
-                        Ok(Handled::Reply(ServerMessage::AgentSwitched {
-                            id: request.id,
-                            session_id: current.session_id.clone(),
-                            agent: target,
-                            tools,
-                        }))
-                    }
-                    Err(e) => Err(RequestError::Failed(e.to_string())),
-                },
-                Err(e) => Err(RequestError::Failed(e.to_string())),
+            let mut current = claimed_session(state, current).await;
+            let session_id = current.session_id.clone();
+            let agent_arc = current.agent.clone();
+            let result = {
+                let mut agent = agent_arc.lock().await;
+                apply_agent_switch(state, &mut current, &mut agent, &target).await
             };
-            state.release_session(&current.session_id).await;
+            let result = match result {
+                Ok((tools, _)) => {
+                    state
+                        .sessions
+                        .lock()
+                        .await
+                        .insert(session_id.clone(), current.clone());
+                    *session = Some(current);
+                    Ok(Handled::Reply(ServerMessage::AgentSwitched {
+                        id: request.id,
+                        session_id: session_id.clone(),
+                        agent: target,
+                        tools,
+                        pending: false,
+                    }))
+                }
+                Err(error) => Err(error),
+            };
+            state.release_session(&session_id).await;
             result
         }
         Op::SwitchWorkspace { workspace } => workspaces::activate(
@@ -1907,184 +2211,104 @@ async fn handle_request(
                 .map(Handled::Reply)
         }
         Op::SwitchModel { model: target } => {
-            if running.is_some() {
-                return Err(RequestError::Failed(
-                    "cannot switch model while a turn is running".into(),
-                ));
-            }
             let current = state
                 .get_or_create_session(session, request.session_id, None)
                 .await
                 .map_err(|e| RequestError::Failed(e.to_string()))?;
+            if running
+                .as_ref()
+                .is_some_and(|active| active.session_id == current.session_id)
+                && let Some(reply) =
+                    queue_model_switch(state, &current, &request.id, &target).await?
+            {
+                return Ok(Handled::Reply(reply));
+            }
             if !state.claim_session(&current.session_id).await {
                 return Err(RequestError::Failed(
                     "session is busy on another connection".into(),
                 ));
             }
-            let result = match state.bootstrap.models.get(&target) {
-                Some(entry) => {
-                    // Keep the explicit effort only when the new model
-                    // supports it; otherwise fall back to its default.
-                    let reasoning_effort = current
-                        .reasoning_effort
-                        .clone()
-                        .filter(|effort| entry.supports_effort(effort));
-                    let Some(provider) = entry.provider_for(reasoning_effort.as_deref()) else {
-                        state.release_session(&current.session_id).await;
-                        return Err(RequestError::Invalid(format!(
-                            "reasoning effort is unavailable for model '{target}'"
-                        )));
-                    };
-                    match gewu_storage::set_session_model(
-                        &state.bootstrap.pool,
-                        &current.session_id,
-                        &target,
-                    )
-                    .await
-                    {
-                        Ok(()) => match gewu_storage::set_session_reasoning_effort(
-                            &state.bootstrap.pool,
-                            &current.session_id,
-                            reasoning_effort.as_deref(),
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                {
-                                    let mut agent = current.agent.lock().await;
-                                    agent.set_llm(provider.clone());
-                                    agent.context_limit = entry.context_limit;
-                                }
-                                let replacement = ConnectionSession {
-                                    agent: current.agent.clone(),
-                                    session_id: current.session_id.clone(),
-                                    agent_name: current.agent_name.clone(),
-                                    model: target.clone(),
-                                    provider,
-                                    reasoning_effort: reasoning_effort.clone(),
-                                    context_limit: entry.context_limit,
-                                    tools: current.tools.clone(),
-                                    tools_unavailable: current.tools_unavailable.clone(),
-                                    inbox: current.inbox.clone(),
-                                    workspace: current.workspace.clone(),
-                                };
-                                *session = Some(replacement.clone());
-                                state
-                                    .sessions
-                                    .lock()
-                                    .await
-                                    .insert(current.session_id.clone(), replacement);
-                                if let Some(turn) =
-                                    state.turns.lock().await.get(&current.session_id).cloned()
-                                {
-                                    let mut turn = turn.lock().await;
-                                    turn.model = target.clone();
-                                    turn.reasoning_effort = reasoning_effort.clone();
-                                }
-                                Ok(Handled::Reply(ServerMessage::ModelSwitched {
-                                    id: request.id,
-                                    session_id: current.session_id.clone(),
-                                    model: target,
-                                    label: entry.label.clone(),
-                                    reasoning_effort,
-                                }))
-                            }
-                            Err(e) => Err(RequestError::Failed(e.to_string())),
-                        },
-                        Err(e) => Err(RequestError::Failed(e.to_string())),
-                    }
-                }
-                None => Err(RequestError::Invalid(format!("unknown model: {target}"))),
+            let mut current = claimed_session(state, current).await;
+            let session_id = current.session_id.clone();
+            let agent_arc = current.agent.clone();
+            let result = {
+                let mut agent = agent_arc.lock().await;
+                apply_model_switch(state, &mut current, &mut agent, &target).await
             };
-            state.release_session(&current.session_id).await;
+            let result = match (result, state.bootstrap.models.get(&target)) {
+                (Ok(reasoning_effort), Some(entry)) => {
+                    state
+                        .sessions
+                        .lock()
+                        .await
+                        .insert(session_id.clone(), current.clone());
+                    *session = Some(current);
+                    if let Some(turn) = state.turns.lock().await.get(&session_id).cloned() {
+                        let mut turn = turn.lock().await;
+                        turn.model = target.clone();
+                        turn.reasoning_effort = reasoning_effort.clone();
+                    }
+                    Ok(Handled::Reply(ServerMessage::ModelSwitched {
+                        id: request.id,
+                        session_id: session_id.clone(),
+                        model: target,
+                        label: entry.label.clone(),
+                        reasoning_effort,
+                        pending: false,
+                    }))
+                }
+                (Ok(_), None) => Err(RequestError::Invalid(format!("unknown model: {target}"))),
+                (Err(error), _) => Err(error),
+            };
+            state.release_session(&session_id).await;
             result
         }
         Op::SwitchReasoningEffort { effort } => {
-            if running.is_some() {
-                return Err(RequestError::Failed(
-                    "cannot switch reasoning effort while a turn is running".into(),
-                ));
-            }
             let current = state
                 .get_or_create_session(session, request.session_id, None)
                 .await
                 .map_err(|e| RequestError::Failed(e.to_string()))?;
+            if running
+                .as_ref()
+                .is_some_and(|active| active.session_id == current.session_id)
+                && let Some(reply) =
+                    queue_effort_switch(state, &current, &request.id, effort.clone()).await?
+            {
+                return Ok(Handled::Reply(reply));
+            }
             if !state.claim_session(&current.session_id).await {
                 return Err(RequestError::Failed(
                     "session is busy on another connection".into(),
                 ));
             }
-            let result = match state.bootstrap.models.get(&current.model).cloned() {
-                Some(entry) if !entry.supports_reasoning_effort => {
-                    Err(RequestError::Invalid(format!(
-                        "model '{}' does not support reasoning effort",
-                        current.model
-                    )))
-                }
-                Some(entry) => {
-                    if let Some(effort) = &effort
-                        && !entry.supports_effort(effort)
-                    {
-                        Err(RequestError::Invalid(format!(
-                            "unknown reasoning effort: {effort}"
-                        )))
-                    } else {
-                        match entry.provider_for(effort.as_deref()) {
-                            Some(provider) => match gewu_storage::set_session_reasoning_effort(
-                                &state.bootstrap.pool,
-                                &current.session_id,
-                                effort.as_deref(),
-                            )
-                            .await
-                            {
-                                Ok(()) => {
-                                    current.agent.lock().await.set_llm(provider.clone());
-                                    let replacement = ConnectionSession {
-                                        agent: current.agent.clone(),
-                                        session_id: current.session_id.clone(),
-                                        agent_name: current.agent_name.clone(),
-                                        model: current.model.clone(),
-                                        provider,
-                                        reasoning_effort: effort.clone(),
-                                        context_limit: current.context_limit,
-                                        tools: current.tools.clone(),
-                                        tools_unavailable: current.tools_unavailable.clone(),
-                                        inbox: current.inbox.clone(),
-                                        workspace: current.workspace.clone(),
-                                    };
-                                    *session = Some(replacement.clone());
-                                    state
-                                        .sessions
-                                        .lock()
-                                        .await
-                                        .insert(current.session_id.clone(), replacement);
-                                    if let Some(turn) =
-                                        state.turns.lock().await.get(&current.session_id).cloned()
-                                    {
-                                        turn.lock().await.reasoning_effort = effort.clone();
-                                    }
-                                    Ok(Handled::Reply(ServerMessage::ReasoningEffortSwitched {
-                                        id: request.id,
-                                        session_id: current.session_id.clone(),
-                                        effort,
-                                    }))
-                                }
-                                Err(e) => Err(RequestError::Failed(e.to_string())),
-                            },
-                            None => Err(RequestError::Invalid(format!(
-                                "reasoning effort '{}' is unavailable for model '{}'",
-                                effort.as_deref().unwrap_or("default"),
-                                current.model
-                            ))),
-                        }
-                    }
-                }
-                None => Err(RequestError::Failed(format!(
-                    "unknown model: {}",
-                    current.model
-                ))),
+            let mut current = claimed_session(state, current).await;
+            let session_id = current.session_id.clone();
+            let agent_arc = current.agent.clone();
+            let result = {
+                let mut agent = agent_arc.lock().await;
+                apply_effort_switch(state, &mut current, &mut agent, effort.clone()).await
             };
-            state.release_session(&current.session_id).await;
+            let result = match result {
+                Ok(effort) => {
+                    state
+                        .sessions
+                        .lock()
+                        .await
+                        .insert(session_id.clone(), current.clone());
+                    *session = Some(current);
+                    if let Some(turn) = state.turns.lock().await.get(&session_id).cloned() {
+                        turn.lock().await.reasoning_effort = effort.clone();
+                    }
+                    Ok(Handled::Reply(ServerMessage::ReasoningEffortSwitched {
+                        id: request.id,
+                        session_id: session_id.clone(),
+                        effort,
+                        pending: false,
+                    }))
+                }
+                Err(error) => Err(error),
+            };
+            state.release_session(&session_id).await;
             result
         }
         Op::ListModels => Ok(Handled::Reply(ServerMessage::Models {
@@ -2604,7 +2828,7 @@ async fn handle_request(
                     "an ask is already in progress; send 'interrupt' first".to_string(),
                 ));
             }
-            let session = state
+            let current = state
                 .get_or_create_session_with_workspace(
                     session,
                     request.session_id,
@@ -2616,8 +2840,8 @@ async fn handle_request(
                 .map_err(|e| RequestError::Failed(e.to_string()))?;
             // Resolve attachments before claiming the session so a bad
             // attachment cannot strand a claim.
-            let root = session.workspace.path.clone();
-            let store_dir = state.bootstrap.attachment_store.join(&session.session_id);
+            let root = current.workspace.path.clone();
+            let store_dir = state.bootstrap.attachment_store.join(&current.session_id);
             let media = resolve_ask_attachments(
                 &root,
                 state.bootstrap.enforcement,
@@ -2626,18 +2850,23 @@ async fn handle_request(
             )?;
             // Claim the session across connections so two connections cannot
             // interleave writes into one conversation.
-            if !state.claim_session(&session.session_id).await {
+            if !state.claim_session(&current.session_id).await {
                 return Err(RequestError::Failed(format!(
                     "session '{}' is busy with an ask on another connection",
-                    session.session_id
+                    current.session_id
                 )));
             }
+            // A queued switch may have been applied at turn teardown between
+            // this connection's cache refresh and the claim; the map is
+            // authoritative now, and the turn must start on the new settings.
+            let current = claimed_session(state, current).await;
+            *session = Some(current.clone());
             // Recheck under the claim: a switch on another connection could
             // have completed between session validation and claim acquisition.
-            match gewu_storage::session_agent(&state.bootstrap.pool, &session.session_id).await {
-                Ok(agent) if agent == session.agent_name => {}
+            match gewu_storage::session_agent(&state.bootstrap.pool, &current.session_id).await {
+                Ok(agent) if agent == current.agent_name => {}
                 result => {
-                    state.release_session(&session.session_id).await;
+                    state.release_session(&current.session_id).await;
                     return Err(RequestError::Failed(match result {
                         Err(e) => e.to_string(),
                         _ => "session agent changed; reconnect before continuing".into(),
@@ -2646,20 +2875,20 @@ async fn handle_request(
             }
             let request_id = crate::bootstrap::new_session_id();
             if let Err(e) =
-                gewu_storage::commit_chat_revert(&state.bootstrap.pool, &session.session_id).await
+                gewu_storage::commit_chat_revert(&state.bootstrap.pool, &current.session_id).await
             {
-                state.release_session(&session.session_id).await;
+                state.release_session(&current.session_id).await;
                 return Err(RequestError::Failed(e.to_string()));
             }
             Ok(Handled::Ask {
                 ready: ServerMessage::Ready {
                     id: request.id,
                     request_id: request_id.clone(),
-                    session_id: session.session_id.clone(),
-                    agent: session.agent_name.clone(),
+                    session_id: current.session_id.clone(),
+                    agent: current.agent_name.clone(),
                 },
                 request_id,
-                session_id: session.session_id.clone(),
+                session_id: current.session_id.clone(),
                 input: AskInput { prompt, media },
             })
         }
@@ -2850,6 +3079,7 @@ async fn start_session_turn(
         updated_at_ms: None,
         model: session.model.clone(),
         reasoning_effort: session.reasoning_effort.clone(),
+        pending: None,
         done: Arc::new(tokio::sync::Notify::new()),
         subscribers: vec![],
         cancel: Some(cancel),
@@ -2905,6 +3135,9 @@ async fn start_session_turn(
     drop(new_turn);
     let worker_pool = state.bootstrap.pool.clone();
     tokio::spawn(async move {
+        // Teardown applies switches queued during the turn, so the worker
+        // needs its own mutable view of the session.
+        let mut session = session;
         let title_request = request_id.clone();
         let worker_session = session.clone();
         let worker_live = live.clone();
@@ -2954,7 +3187,8 @@ async fn start_session_turn(
         let mut dropped_prompt = false;
         let title_succeeded;
         {
-            let mut agent = session.agent.lock().await;
+            let agent_arc = session.agent.clone();
+            let mut agent = agent_arc.lock().await;
             if let Some(tools) = original_tools {
                 agent.replace_tools(tools);
             }
@@ -2969,6 +3203,29 @@ async fn start_session_turn(
                 state.questions.cancel_session(&session.session_id);
             }
             let mut live = live.lock().await;
+            // Apply switches accepted while the turn ran. Holding `live`
+            // across the apply makes the handoff atomic: a request waiting
+            // for it observes `busy: false` below and applies its own switch
+            // directly instead of queueing on a finished turn.
+            if let Some(pending) = live.pending.take() {
+                match apply_pending_switch(&state, &mut session, &mut agent, pending).await {
+                    Ok(()) => {
+                        state
+                            .sessions
+                            .lock()
+                            .await
+                            .insert(session.session_id.clone(), session.clone());
+                    }
+                    Err(error) => {
+                        warn!(
+                            "could not apply the switch queued for session {}: {error}",
+                            session.session_id
+                        );
+                    }
+                }
+                live.model = session.model.clone();
+                live.reasoning_effort = session.reasoning_effort.clone();
+            }
             if failure.is_some() && !live.interrupted {
                 session.inbox.steering.pause();
             }
@@ -6558,6 +6815,229 @@ mod tests {
         assert_eq!(recv_json(&mut rx).await["type"], "error");
         drop(tx);
         handle.await.unwrap().unwrap();
+    }
+
+    /// Read frames until `kind` arrives. The running turn streams events
+    /// into the same socket, so a reply is not necessarily the next frame.
+    async fn recv_type(rx: &mut mpsc::Receiver<String>, kind: &str) -> Value {
+        loop {
+            let frame = recv_json(rx).await;
+            if frame["type"] == kind {
+                return frame;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_switch_during_a_turn_is_queued_and_applied_at_its_end() {
+        let llm = RecordingLlm::gated();
+        let state = server_state_with(llm.clone() as Arc<dyn gewu_core::traits::LlmProvider>);
+        let (tx, mut rx, handle) = spawn_connection(state.clone()).await;
+        tx.send(r#"{"id":1,"op":"ask","prompt":"plan it"}"#.to_string())
+            .await
+            .unwrap();
+        let ready = recv_type(&mut rx, "ready").await;
+        let session_id = ready["session_id"].as_str().unwrap().to_string();
+        llm.wait_for_first_send().await;
+
+        tx.send(r#"{"id":2,"op":"switch_model","model":"test-plain"}"#.to_string())
+            .await
+            .unwrap();
+        let reply = recv_type(&mut rx, "model_switched").await;
+        assert_eq!(reply["pending"], true, "{reply}");
+        assert_eq!(reply["model"], "test-plain");
+        assert_eq!(reply["label"], "test-plain");
+        assert_eq!(
+            gewu_storage::session_model(&state.bootstrap.pool, &session_id)
+                .await
+                .unwrap(),
+            None,
+            "the running turn must keep its model until it ends"
+        );
+
+        llm.release_first_send();
+        recv_result(&mut rx).await;
+        assert_eq!(
+            gewu_storage::session_model(&state.bootstrap.pool, &session_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("test-plain")
+        );
+        let session = state
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .unwrap();
+        assert_eq!(session.model, "test-plain");
+
+        // The next ask on this connection runs on the queued model.
+        tx.send(r#"{"id":3,"op":"ask","prompt":"Say ok"}"#.to_string())
+            .await
+            .unwrap();
+        loop {
+            if recv_json(&mut rx).await["type"] == "result" {
+                break;
+            }
+        }
+        let snapshot = state.turns.lock().await.get(&session_id).cloned().unwrap();
+        assert_eq!(snapshot.lock().await.model, "test-plain");
+        drop(tx);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_queued_effort_and_mode_apply_together_without_losing_the_allowlist() {
+        let llm = RecordingLlm::gated();
+        let state = server_state_with(llm.clone() as Arc<dyn gewu_core::traits::LlmProvider>);
+        let (tx, mut rx, handle) = spawn_connection(state.clone()).await;
+        // Bind the session to a declared allowlist so the profile switch has
+        // to keep it.
+        tx.send(r#"{"id":1,"op":"ask","prompt":"start","tools":["read_file"]}"#.to_string())
+            .await
+            .unwrap();
+        let ready = recv_type(&mut rx, "ready").await;
+        let session_id = ready["session_id"].as_str().unwrap().to_string();
+        llm.wait_for_first_send().await;
+
+        tx.send(r#"{"id":2,"op":"switch_reasoning_effort","effort":"low"}"#.to_string())
+            .await
+            .unwrap();
+        let effort = recv_type(&mut rx, "reasoning_effort_switched").await;
+        assert_eq!(effort["pending"], true, "{effort}");
+        assert_eq!(effort["effort"], "low");
+        tx.send(r#"{"id":3,"op":"switch_agent","target_agent":"plan"}"#.to_string())
+            .await
+            .unwrap();
+        let plan = recv_type(&mut rx, "agent_switched").await;
+        assert_eq!(plan["pending"], true, "{plan}");
+        assert_eq!(plan["agent"], "plan");
+        assert_eq!(
+            plan["tools"],
+            serde_json::json!(["read_file"]),
+            "a pending switch still reports the tools in force"
+        );
+        assert_eq!(
+            gewu_storage::session_agent(&state.bootstrap.pool, &session_id)
+                .await
+                .unwrap(),
+            "build",
+            "the mode must not change under the running turn"
+        );
+
+        llm.release_first_send();
+        recv_result(&mut rx).await;
+        assert_eq!(
+            gewu_storage::session_agent(&state.bootstrap.pool, &session_id)
+                .await
+                .unwrap(),
+            "plan"
+        );
+        assert_eq!(
+            gewu_storage::session_reasoning_effort(&state.bootstrap.pool, &session_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("low")
+        );
+        let session = state
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .unwrap();
+        assert_eq!(session.agent_name, "plan");
+        assert_eq!(session.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(
+            session.tools,
+            vec!["read_file".to_string()],
+            "the declared allowlist survives a queued profile switch"
+        );
+        drop(tx);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_still_applies_the_switch_queued_behind_it() {
+        let llm = RecordingLlm::gated();
+        let state = server_state_with(llm.clone() as Arc<dyn gewu_core::traits::LlmProvider>);
+        let (tx, mut rx, handle) = spawn_connection(state.clone()).await;
+        tx.send(r#"{"id":1,"op":"ask","prompt":"write an essay"}"#.to_string())
+            .await
+            .unwrap();
+        let ready = recv_type(&mut rx, "ready").await;
+        let session_id = ready["session_id"].as_str().unwrap().to_string();
+        llm.wait_for_first_send().await;
+        tx.send(r#"{"id":2,"op":"switch_model","model":"test-plain"}"#.to_string())
+            .await
+            .unwrap();
+        assert_eq!(recv_type(&mut rx, "model_switched").await["pending"], true);
+
+        tx.send(r#"{"id":3,"op":"interrupt"}"#.to_string())
+            .await
+            .unwrap();
+        recv_type(&mut rx, "interrupted").await;
+        // Interrupt waits for finalization, which applies the queued switch.
+        assert_eq!(
+            gewu_storage::session_model(&state.bootstrap.pool, &session_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("test-plain")
+        );
+        drop(tx);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_switch_from_another_connection_is_still_rejected_while_busy() {
+        let llm = RecordingLlm::gated();
+        let state = server_state_with(llm.clone() as Arc<dyn gewu_core::traits::LlmProvider>);
+        let (owner, mut owner_rx, owner_task) = spawn_connection(state.clone()).await;
+        owner
+            .send(r#"{"id":1,"op":"ask","prompt":"hold it"}"#.to_string())
+            .await
+            .unwrap();
+        let ready = recv_type(&mut owner_rx, "ready").await;
+        let session_id = ready["session_id"].as_str().unwrap().to_string();
+        llm.wait_for_first_send().await;
+
+        let (other, mut other_rx, other_task) = spawn_connection(state.clone()).await;
+        other
+            .send(
+                serde_json::json!({
+                    "id": 1, "op": "switch_model", "model": "test-plain",
+                    "session_id": session_id,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let error = recv_json(&mut other_rx).await;
+        assert_eq!(error["type"], "error", "{error}");
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("busy on another connection"),
+            "{error}"
+        );
+        assert_eq!(
+            gewu_storage::session_model(&state.bootstrap.pool, &session_id)
+                .await
+                .unwrap(),
+            None
+        );
+
+        llm.release_first_send();
+        recv_result(&mut owner_rx).await;
+        drop(owner);
+        drop(other);
+        owner_task.await.unwrap().unwrap();
+        other_task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
