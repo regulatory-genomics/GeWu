@@ -3,7 +3,7 @@ import {startFixture} from './fixtures.mjs';
 
 const chunk=(delta,reason=null)=>`data: ${JSON.stringify({id:'fixture',model:'fixture',object:'chat.completion.chunk',choices:[{index:0,delta,finish_reason:reason}]})}\n\n`;
 
-test('a turn that finishes in the background leaves a flat green dot until opened',async({page})=>{
+test('a turn that finishes in the background leaves a flat accent dot until opened',async({page})=>{
   let release;
   const gate=new Promise(resolve=>{release=resolve;});
   const fixture=await startFixture({disabled:true,async respond(turn,res) {
@@ -34,15 +34,15 @@ test('a turn that finishes in the background leaves a flat green dot until opene
     release();
     await expect(cwdRow.locator('.session-done[aria-label="finished"]')).toHaveCount(1);
     await expect(cwdRow.locator('.session-spinner')).toHaveCount(0);
-    // One marker per row: the unseen finished turn is a flat green dot, not
-    // another pulse, so it survives reduced motion.
+    // One marker per row: the unseen finished turn uses the pulse's tint but
+    // is flat, not another pulse, so it survives reduced motion.
     const style=await cwdRow.locator('.session-done').evaluate(el=>{
       const s=getComputedStyle(el);
       return {animation:s.animationName,shadow:s.boxShadow,background:s.backgroundColor};
     });
     expect(style.animation).toBe('none');
     expect(style.shadow).toBe('none');
-    expect(style.background).toBe('rgb(126, 231, 135)');
+    expect(style.background).toBe('rgb(79, 209, 197)');
     await expect(page.locator('[data-session-workspace-group="other"] .session-done')).toHaveCount(0);
 
     // Opening the session acknowledges the completion.
