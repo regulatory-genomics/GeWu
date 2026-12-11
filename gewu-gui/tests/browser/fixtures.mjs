@@ -1,5 +1,5 @@
 import {once} from 'node:events';
-import {createServer as createHttp, request as httpRequest} from 'node:http';
+import {createServer as createHttp, get as httpGet} from 'node:http';
 import {createServer as createTcp} from 'node:net';
 import {spawn} from 'node:child_process';
 import {cp, mkdtemp, readFile, mkdir, rm, symlink, writeFile} from 'node:fs/promises';
@@ -15,7 +15,7 @@ const timing = (label, from) => {
   if (process.env.GEWU_TEST_TIMING) console.log(`[gewu-fixture] ${label}: ${Date.now() - from}ms`);
 };
 
-export async function port() {
+async function port() {
   const server=createTcp(); server.listen(0,'127.0.0.1'); await once(server,'listening');
   const {port}=server.address(); server.close(); await once(server,'close'); return port;
 }
@@ -135,8 +135,11 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
     endpoints:{local:{base_url:`${origin}/v1`,api_key:'test-only',models:{fixture:{provider:'openai-compatible'}}}},
     workspaces:{other},plugins:marketplace ? {} : {[manifest.id]:{package:installed ? '' : pkg,enabled:!disabled,settings:useDemo && !installed ? {service:origin, ...(contextProvider ? {contextFixture:true} : {})} : settings}},
   }));
-  const [socket,tcp,http,gui]=await Promise.all([port(),port(),port(),port()]);
+  // Bind port zero in each listening process. Keep the assigned addresses for
+  // restart tests, which reload the same browser origin and upstream session.
+  let socket=0,tcp=0,http=0,gui=0,url;
   let output='';
+  const childLogs=new WeakMap();
   // A private HOME keeps ~/.gewu/plugins out of the workspace's inventory.
   const env={...process.env,HOME:temp,GEWU_GUI_TOKEN:'',GEWU_SERVE_TOKEN:'',NO_PROXY:'127.0.0.1,localhost',no_proxy:'127.0.0.1,localhost'};
   for (const key of ['OPENAI_MODEL','GEWU_PROVIDER','OPENAI_API_KEY','OPENAI_BASE_URL','OPENAI_ENDPOINT']) delete env[key];
@@ -146,15 +149,36 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
   }
   const start=(args)=>{
     const child=spawn(binary,['--no-update-check',...args],{cwd:root,env,stdio:['ignore','pipe','pipe']});
-    child.on('error',err=>{output+=err.message;});
-    for (const channel of [child.stdout,child.stderr]) channel.on('data',data=>{output=(output+data).slice(-24000);});
+    childLogs.set(child,'');
+    const record=data=>{
+      childLogs.set(child,(childLogs.get(child)+data).slice(-24000));
+      output=(output+data).slice(-24000);
+    };
+    child.on('error',err=>record(err.message));
+    for (const channel of [child.stdout,child.stderr]) channel.on('data',record);
     return child;
+  };
+  const waitForLog=async(child,pattern)=>{
+    for(let i=0;i<150;i++) {
+      const match=childLogs.get(child).match(pattern);
+      if(match) return match;
+      if(!child.pid || child.exitCode!==null || child.signalCode!==null) break;
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    throw Error(`GeWu fixture could not start:\n${childLogs.get(child)}`);
+  };
+  const guiUrl=async child=>{
+    const [,address]=await waitForLog(child,/gewu-gui listening on (http:\/\/gui\.gewu\.localhost:\d+)\s/);
+    const {port,host}=new URL(address);
+    const req=httpGet({hostname:'127.0.0.1',port,path:'/api/config',headers:{Host:host},signal:AbortSignal.timeout(7500)});
+    const [response]=await once(req,'response');
+    response.resume();
+    if(response.statusCode!==200) throw Error(`GUI configuration returned HTTP ${response.statusCode}`);
+    return address;
   };
   const serve=()=>start(['serve','--llm-config',config,'--db-path',join(temp,'test.db'),'--ws-port',`${socket}`,'--tcp-port',`${tcp}`,'--http-port',`${http}`]);
   let server=serve();
   let guiChild;
-  const explicitAppOrigins=appOrigins === true;
-  const url=`http://gui.gewu.localhost:${gui}`;
   const stop=async()=>{
     for (const child of [guiChild,server]) {
       if (!child?.pid || child.exitCode!==null || child.signalCode!==null) continue;
@@ -175,25 +199,27 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
     timing('lifetime', startedAt);
   };
   const ready=async()=>{
-  let serverReady = false;
-  for (let i=0;i<150;i++) {
-    try {
-      await fetch(`http://127.0.0.1:${http}/ready`,{signal:AbortSignal.timeout(150)});
-        if (!serverReady) { serverReady = true; timing('server-http', startedAt); }
-        if (!guiChild) {
-          guiChild = start(['gui','--port',`${gui}`,'--server',`ws://127.0.0.1:${socket}`,'--server-http',`http://127.0.0.1:${http}`,...(explicitAppOrigins?['--public-origin',url,'--plugin-app-origin-template',`http://{view}.apps.gewu.localhost:${gui}`]:[])]);
-          timing('gui-spawned', startedAt);
-        }
-       const status=await new Promise((resolve,reject)=>{
-          const req=httpRequest({hostname:'127.0.0.1',port:gui,path:'/api/config',headers:{Host:new URL(url).host},timeout:150},res=>{res.resume();resolve(res.statusCode);});
-         req.on('error',reject);req.on('timeout',()=>req.destroy(Error('GUI probe timed out')));req.end();
-       });
-       if (status===200) { timing('gui-http', startedAt); return; }
-    } catch {}
-    if (server.exitCode!==null || (guiChild && guiChild.exitCode!==null)) break;
-    await new Promise(resolve=>setTimeout(resolve,50));
-  }
-  throw Error(`GeWu fixture could not start:\n${output}`);
+    socket=Number((await waitForLog(server,/WebSocket: ws:\/\/127\.0\.0\.1:(\d+)\s/))[1]);
+    tcp=Number((await waitForLog(server,/TCP \(newline-delimited JSON\): 127\.0\.0\.1:(\d+)\s/))[1]);
+    http=Number((await waitForLog(server,/HTTP downloads: http:\/\/127\.0\.0\.1:(\d+)\s/))[1]);
+    timing('server-listening', startedAt);
+    const explicit=appOrigins===true;
+    for(let attempt=1;;attempt++) {
+      // Explicit origin arguments include the port before the GUI binds.
+      const requested=explicit && !gui ? await port() : gui;
+      const origins=explicit ? ['--public-origin',`http://gui.gewu.localhost:${requested}`,'--plugin-app-origin-template',`http://{view}.apps.gewu.localhost:${requested}`] : [];
+      guiChild=start(['gui','--port',String(requested),'--server',`ws://127.0.0.1:${socket}`,'--server-http',`http://127.0.0.1:${http}`,...origins]);
+      timing('gui-spawned', startedAt);
+      try {
+        url=await guiUrl(guiChild);
+      } catch(error) {
+        if(explicit && !gui && attempt<3 && guiChild.exitCode!==null && /Address already in use/i.test(error.message)) continue;
+        throw error;
+      }
+      gui=Number(new URL(url).port);
+      timing('gui-http', startedAt);
+      return;
+    }
   };
   try { await ready(); timing('ready', startedAt); } catch (error) { await close(); throw error; }
   const restart=async({crash=false}={})=>{
@@ -203,7 +229,29 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
     server=serve();
     await ready();
   };
-  return {url,close,restart,root,other,home:temp,start,tcp,packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
+  const openWorkspace=async(page)=>{
+    await page.goto(url);
+    await page.locator('[data-session-new]').waitFor({state:'attached'});
+    const sidebar=page.getByRole('button',{name:'Open sidebar',exact:true});
+    const wasClosed=await sidebar.isVisible();
+    if(wasClosed) await sidebar.click();
+    await page.getByRole('button',{name:'Open workspace',exact:true}).click();
+    await page.locator('[data-new-session-workspace="cwd"]').click();
+    await page.locator('#session-workspace-picker').waitFor({state:'hidden'});
+    if(wasClosed) await page.locator('[data-sessions-collapse]').click();
+  };
+  const restoreWorkspace=async(page, target=url)=>{
+    const endpoint=(await (await page.request.get(`${target}/api/config`)).json()).server;
+    await page.addInitScript(({origin, endpoint})=>{
+      if(location.origin!==origin) return;
+      const key=`gewu-open-views.v2:${endpoint}`;
+      if(sessionStorage.getItem(key)===null) {
+        sessionStorage.setItem(key,JSON.stringify({tabs:[{session_id:null,workspace:'cwd'}],active:0}));
+      }
+    },{origin:target,endpoint});
+    await page.goto(target);
+  };
+  return {url,guiUrl,openWorkspace,restoreWorkspace,close,restart,root,other,home:temp,start,tcp,packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
 }
 
 export function reply(response, text) {

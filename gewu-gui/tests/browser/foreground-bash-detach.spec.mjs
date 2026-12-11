@@ -17,7 +17,7 @@ function respondWith(commands) {
 }
 
 async function ask(page,fixture) {
-  await page.goto(fixture.url);
+  await fixture.restoreWorkspace(page);
   await expect(page.locator('#transcript')).toContainText('connected');
   const prompt=page.getByRole('textbox',{name:'Message'});
   await prompt.fill('run a foreground command');

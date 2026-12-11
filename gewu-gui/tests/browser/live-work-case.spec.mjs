@@ -69,7 +69,7 @@ test('Live Work: repair, same-process handoff, review and automatic result verif
   }});
   try {
     await cp(example,fixture.root,{recursive:true});
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.locator('#transcript')).toContainText('connected');
     const prompt=page.getByRole('textbox',{name:'Message'});
     await expect(prompt).toBeEnabled();

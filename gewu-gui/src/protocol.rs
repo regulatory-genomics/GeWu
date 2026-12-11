@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 pub struct TabInfo {
     pub id: u64,
     pub label: String,
+    #[serde(default)]
+    pub in_use_elsewhere: bool,
     pub busy: bool,
     /// Busy on a user-facing form; the sidebar pulse turns amber.
     #[serde(default)]
@@ -60,6 +62,9 @@ pub struct OpenView {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientMsg {
+    Settings {
+        tab: u64,
+    },
     /// Startup frame, after authentication and before the first snapshot.
     Initialize {
         views: Option<OpenViews>,
@@ -227,6 +232,25 @@ pub enum ClientMsg {
         block: usize,
     },
     /// Open a workflow run's graph in the zoom panel.
+    CheckWorkflow {
+        tab: u64,
+        spec: serde_json::Value,
+    },
+    ImportWorkflow {
+        tab: u64,
+    },
+    PreviewWorkflow {
+        seq: u64,
+        spec: serde_json::Value,
+    },
+    EditWorkflow {
+        tab: u64,
+        update: Option<gewu_protocol::DraftUpdate>,
+    },
+    RunWorkflowDraft {
+        tab: u64,
+        revision: u64,
+    },
     ZoomWorkflow {
         tab: u64,
         block: usize,
@@ -287,6 +311,13 @@ pub struct UploadedFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    Settings {
+        tab: u64,
+        settings: gewu_protocol::SessionSettings,
+        models: Vec<gewu_protocol::ModelSummary>,
+        efforts: Vec<String>,
+        workspaces: Vec<gewu_protocol::WorkspaceSummary>,
+    },
     TaskReply {
         tab: u64,
         request: u64,
@@ -458,6 +489,32 @@ pub enum ServerMsg {
     /// Close the file preview overlay.
     ClosePreview,
     /// Show or refresh the workflow graph zoom panel.
+    WorkflowChecked {
+        tab: u64,
+        message: String,
+    },
+    WorkflowImport {
+        tab: u64,
+        spec: serde_json::Value,
+    },
+    WorkflowPreview {
+        seq: u64,
+        html: String,
+    },
+    WorkflowDraft {
+        tab: u64,
+        example: String,
+        draft: gewu_protocol::DraftUpdate,
+        runs: Vec<gewu_protocol::InspectionEntry>,
+    },
+    DraftChanged {
+        tab: u64,
+        revision: u64,
+    },
+    WorkflowRunUpdate {
+        tab: u64,
+        run: gewu_protocol::WorkflowRunState,
+    },
     WorkflowZoom {
         run_id: String,
         html: String,
@@ -635,6 +692,7 @@ mod tests {
 
         let msg = ServerMsg::Tabs {
             tabs: vec![TabInfo {
+                in_use_elsewhere: false,
                 id: 1,
                 label: "new".to_string(),
                 busy: false,

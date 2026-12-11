@@ -6,7 +6,7 @@ import {openPreview,startFixture} from './fixtures.mjs';
 test('editor saves workspace text and refuses a stale second edit', async ({page})=>{
   const fixture=await startFixture();
   try {
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await expect(page.getByRole('textbox',{name:'Message'})).toBeEnabled();
     await openPreview(page);
     await page.locator('.plugin-row').filter({hasText:'Demo adapter'}).getByRole('button',{name:'Open…',exact:true}).click();

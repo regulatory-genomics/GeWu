@@ -45,7 +45,7 @@ nodes:
    outputs: {answer: {type: text}}
 edges: [[brief,analyst_web],[brief,analyst_repo],[analyst_web,reporter],[analyst_repo,reporter]]
 `);
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     const message=page.getByRole('textbox',{name:'Message',exact:true});
     await message.fill('call workflow {"action":"apply","workflow_id":"observable","source_path":"team.yaml","expected_revision":0}');await page.getByRole('button',{name:/^Send/}).click();
     await page.getByRole('button',{name:'Open workflow',exact:true}).click();
@@ -120,7 +120,7 @@ test('activity pages stay bounded, retain history and fence rapid node filters',
     const workers=['worker_a','worker_b','worker_c','worker_d'];
     const nodes=workers.map(id=>` - id: ${id}\n   uses: '@basic_agent'\n   with: {model: local/fixture, tools: [], prompt: '${id} public activity.'}\n   outputs: {text: {type: text}}\n`).join('');
     await writeFile(join(fixture.root,'many.yaml'),`schema_version: 1\nname: Many events\nentry: start\nnodes:\n - id: start\n   uses: '@script'\n   with: {interpreter: python3, script: a.py}\n${nodes}edges: [${workers.map(w=>`[start,${w}]`).join(',')}]\n`);
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await page.getByRole('textbox',{name:'Message',exact:true}).fill('call workflow {"action":"apply","workflow_id":"many","source_path":"many.yaml","expected_revision":0}');
     await page.getByRole('button',{name:/^Send/}).click();
     await page.getByRole('button',{name:'Open workflow',exact:true}).click();

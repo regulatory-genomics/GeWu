@@ -62,7 +62,7 @@ test('an agent writes complete resources, shows the exact revision, edits select
     res.end('data: [DONE]\n\n');
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     const message=page.getByRole('textbox',{name:'Message',exact:true});
     await message.fill('Build demo team and show it');await page.getByRole('button',{name:/^Send/}).click();
     const studio=page.frameLocator('iframe[title="Workflow Studio"]');

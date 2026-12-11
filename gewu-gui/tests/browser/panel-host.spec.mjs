@@ -8,7 +8,7 @@ test('view calls wait without blocking other requests, resolve in bulk and rejec
   try {
     await appendFile(join(fixture.packagePath,'web/view.mjs'),'\nglobalThis.fixtureRpc=(...args)=>rpc(...args);');
     await writeFile(join(fixture.root,'bulk.txt'),'bulk resource');
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await expect(page.getByRole('textbox',{name:'Message'})).toBeEnabled();
     await openPreview(page);
     await page.locator('.plugin-row').filter({hasText:'Demo adapter'}).getByRole('button',{name:'Open…',exact:true}).click();
@@ -44,7 +44,7 @@ test('view calls wait without blocking other requests, resolve in bulk and rejec
 test('binds an opaque frame, streams native HTTP, restores state and revokes stale assets', async ({page})=>{
   const fixture=await startFixture();
   try {
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await expect(page.getByRole('textbox',{name:'Message'})).toBeEnabled();
     await openPreview(page);
     await page.locator('.plugin-row').filter({hasText:'Demo adapter'}).getByRole('button',{name:'Open…',exact:true}).click();

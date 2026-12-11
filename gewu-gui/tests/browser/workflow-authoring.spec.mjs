@@ -14,7 +14,7 @@ test('Studio replaces the YAML button and saved runs remain inspectable after re
   }});
   try {
     await writeFile(join(fixture.root,'workflow.yaml'),'schema_version: 1\nname: saved-report\nnodes:\n - id: write\n   uses: "@basic_agent"\n   with: {tools: [], prompt: Write a report}\n   outputs: {text: {type: text}}\n');
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await expect(page.getByRole('button',{name:'Workflows',exact:true})).toHaveCount(0);
     // Use the standard fixture provider for authoring, then the configured node response.
     const config=await (await page.request.get(`${fixture.url}/api/config`)).json();
@@ -48,7 +48,7 @@ test('Studio replaces the YAML button and saved runs remain inspectable after re
 test('CLI and agent tool use the same frozen package and structured output reader', async ({page})=>{
   const fixture=await startFixture();
   try {
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     const config=await (await page.request.get(`${fixture.url}/api/config`)).json();
     const cli=async (...args)=>{
       const child=fixture.start(['workflow','--server',config.server,...args]);

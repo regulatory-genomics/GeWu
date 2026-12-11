@@ -4,7 +4,7 @@ import {openPreview,startFixture} from './fixtures.mjs';
 test('a real agent turn calls the adapter and Plan does not advertise plugin tools', async ({page})=>{
   const fixture=await startFixture();
   try {
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await openPreview(page);
     const demo = page.locator('.plugin-row').filter({hasText:'Demo adapter'});
     await expect(demo.getByRole('button',{name:'Open…',exact:true})).toBeVisible();
@@ -33,7 +33,7 @@ test('a real agent turn calls the adapter and Plan does not advertise plugin too
 test('a globally disabled plugin can be enabled for this session only', async ({page})=>{
   const fixture=await startFixture({disabled:true});
   try {
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await expect(page.getByRole('textbox',{name:'Message'})).toBeEnabled();
     await openPreview(page);
     const demo = page.locator('.plugin-row').filter({hasText:'Demo adapter'});
@@ -55,7 +55,7 @@ test('a globally disabled plugin can be enabled for this session only', async ({
 test('a conversation opens the application in Preview without manual setup', async ({page})=>{
   const fixture=await startFixture();
   try {
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     const prompt=page.getByRole('textbox',{name:'Message'});
     await expect(prompt).toBeEnabled();
     await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();
@@ -71,7 +71,7 @@ test('a conversation opens the application in Preview without manual setup', asy
 test('the conversation names a plugin tool and renders its result', async ({page})=>{
   const fixture=await startFixture();
   try {
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await expect(page.getByRole('textbox',{name:'Message'})).toBeEnabled();
     // Plugin tools reach the agent, never a button wall in the panels. They
     // exist only while the application instance is open.

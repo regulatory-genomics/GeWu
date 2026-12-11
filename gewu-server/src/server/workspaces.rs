@@ -22,6 +22,13 @@ impl ServerState {
     }
 
     pub(super) fn workspace(&self, id: &str) -> Result<WorkspaceSummary> {
+        if id.is_empty() {
+            return Ok(WorkspaceSummary {
+                id: String::new(),
+                path: String::new(),
+                name: None,
+            });
+        }
         if let Some(path) = self.bootstrap.workspace_roots.get(id) {
             return Ok(WorkspaceSummary {
                 id: id.to_string(),
@@ -46,7 +53,7 @@ impl ServerState {
         })
     }
 
-    fn workspace_for_path(&self, path: &Path) -> Result<WorkspaceSummary> {
+    pub(super) fn workspace_for_path(&self, path: &Path) -> Result<WorkspaceSummary> {
         let path = std::fs::canonicalize(path)
             .with_context(|| format!("cannot resolve directory: {}", path.display()))?;
         anyhow::ensure!(path.is_dir(), "path is not a directory: {}", path.display());
@@ -136,8 +143,14 @@ pub(super) async fn activate(
         };
         return Err(RequestError::Failed(message.into()));
     }
+    let requested = match &activation {
+        Activation::Switch(target) if session_id.is_none() && target.is_empty() => {
+            Some(String::new())
+        }
+        _ => None,
+    };
     let current = state
-        .get_or_create_session(session, session_id, None)
+        .get_or_create_session_with_workspace(session, session_id, None, requested, None)
         .await
         .map_err(|e| RequestError::Failed(e.to_string()))?;
     if !state.claim_session(&current.session_id).await {
@@ -165,7 +178,7 @@ pub(super) async fn activate(
 }
 
 async fn activate_claimed(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     session: &mut Option<ConnectionSession>,
     current: &ConnectionSession,
     activation: &Activation,
@@ -176,24 +189,11 @@ async fn activate_claimed(
     }
     .map_err(|e| RequestError::Invalid(e.to_string()))?;
 
-    gewu_storage::set_session_workspace(&state.bootstrap.pool, &current.session_id, &workspace.id)
+    let replacement = state
+        .bind_workspace(current, workspace.clone())
         .await
         .map_err(|e| RequestError::Failed(e.to_string()))?;
-    current
-        .agent
-        .lock()
-        .await
-        .set_working_directory(PathBuf::from(&workspace.path));
-    let replacement = ConnectionSession {
-        workspace: workspace.clone(),
-        ..current.clone()
-    };
-    *session = Some(replacement.clone());
-    state
-        .sessions
-        .lock()
-        .await
-        .insert(current.session_id.clone(), replacement);
+    *session = Some(replacement);
     remember_runtime_workspace(state, &workspace).await;
     Ok(workspace)
 }
@@ -272,7 +272,7 @@ pub(super) async fn available(
     active: &WorkspaceSummary,
 ) -> Result<Vec<WorkspaceSummary>, RequestError> {
     let mut workspaces = state.workspace_summaries();
-    if !workspaces.iter().any(|workspace| workspace.id == active.id) {
+    if !active.id.is_empty() && !workspaces.iter().any(|workspace| workspace.id == active.id) {
         workspaces.push(active.clone());
     }
     // Folders opened from the picker survive restarts; prune the ones

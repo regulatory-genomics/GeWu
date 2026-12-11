@@ -106,7 +106,7 @@ test('all windows reorder an accepted request before its response finishes', asy
 test('long groups count only their workspace and keep the older active session visible', async ({page}) => {
   const fixture = await startFixture({disabled:true});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.locator('#transcript')).toContainText('connected');
     const prompt = page.getByRole('textbox', {name:'Message', exact:true});
     await expect(prompt).toBeEnabled();
@@ -212,7 +212,7 @@ test('the visible right dock constrains the sidebar and canvas focus hides its h
   const fixture = await startFixture();
   try {
     await page.setViewportSize({width:1440,height:900});
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.locator('#transcript')).toContainText('connected');
     await openPreview(page);
     await page.locator('.plugin-row').filter({hasText:'Demo adapter'}).getByRole('button', {name:'Open…', exact:true}).click();

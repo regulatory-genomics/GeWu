@@ -76,7 +76,7 @@ test('Marketplace shows one latest release per plugin and copies the right repai
       return {GEWU_MARKETPLACE_BASE_URL:origin, GEWU_MARKETPLACE_PUBLIC_KEY:Buffer.from(key, 'base64url').toString('base64')};
     }});
     await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {value:undefined}));
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     const prompt = page.getByRole('textbox', {name:'Message'});
     await expect(prompt).toBeEnabled();
     await expect(page.getByRole('button', {name:/^Send/})).toBeEnabled();

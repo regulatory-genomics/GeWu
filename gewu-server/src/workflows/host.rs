@@ -124,6 +124,7 @@ impl WorkflowHost {
             context_limit: Some(entry.context_limit),
             agents: self.agents.clone(),
             workflow_progress: None,
+            session_workflows: None,
             question_broker: None,
             bash_jobs: None,
             task_host: None,

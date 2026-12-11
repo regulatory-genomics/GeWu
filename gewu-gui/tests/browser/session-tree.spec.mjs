@@ -33,7 +33,7 @@ test('shared child view preserves drafts and selection, accepts busy follow-up, 
   }});
   try {
     await page.setViewportSize({width:1440,height:900});
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     const prompt=page.getByRole('textbox',{name:'Message',exact:true});
     await expect(page.locator('#transcript')).toContainText('connected');
     await prompt.fill('Delegate a tree child');await prompt.press('Enter');
@@ -102,7 +102,7 @@ test('child summaries start collapsed behind a plus toggle',async({page})=>{
     else finish(res,ran?{content:'Toggle parent ready'}:call('task',{description:'Toggle child',prompt:'TOGGLE_CHILD',subagent_type:'explore'},'toggle-child'));
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     const prompt=page.getByRole('textbox',{name:'Message',exact:true});
     await expect(page.locator('#transcript')).toContainText('connected');
     await prompt.fill('Toggle root');await prompt.press('Enter');
@@ -158,7 +158,7 @@ test('reload restores an explicitly open child view without creating a blank par
     else finish(res,ran?{content:'Restore parent ready'}:call('task',{description:'Restore child',prompt:'RESTORE_CHILD',subagent_type:'explore'},'restore-child'));
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     const prompt=page.getByRole('textbox',{name:'Message',exact:true});
     await expect(page.locator('#transcript')).toContainText('connected');
     await prompt.fill('Restore root');await prompt.press('Enter');
@@ -428,7 +428,7 @@ test('a delayed admission receipt cannot clear newer child text and generic chil
     } else finish(res,turn.messages.some(m=>m.role==='tool')?{content:'Receipt parent'}:call('task',{description:'Receipt gate',prompt:'TREE_RECEIPT',subagent_type:'explore'},'receipt-child'));
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     const prompt=page.getByRole('textbox',{name:'Message',exact:true});
     await expect(page.locator('#transcript')).toContainText('connected');
     await prompt.fill('Receipt root');await prompt.press('Enter');
@@ -499,7 +499,7 @@ test('a missing Stop reply permits explicit retry and cannot lock Stop on a cont
       :call('task',{description:'Stop recovery',prompt:'TREE_STOP_CHILD',subagent_type:'explore'},'stop-child'));
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     const prompt=page.getByRole('textbox',{name:'Message',exact:true});
     await expect(page.locator('#transcript')).toContainText('connected');
     await prompt.fill('Stop recovery root');await prompt.press('Enter');
@@ -557,7 +557,7 @@ test('following child output stays windowed and Load earlier first reveals cache
   }});
   try {
     await writeFile(join(fixture.root,'example.txt'),Array.from({length:100},(_,i)=>`Window line ${i}`).join('\n'));
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     const prompt=page.getByRole('textbox',{name:'Message',exact:true});
     await expect(page.locator('#transcript')).toContainText('connected');
     await prompt.fill('Window root');await prompt.press('Enter');
@@ -587,7 +587,7 @@ test('deleting a root removes its open child views and drains their real process
       : ran?{content:'Delete parent ready'}:call('task',{description:'Delete child',prompt:'TREE_DELETE_CHILD',subagent_type:'general'},'delete-child'));
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     const prompt=page.getByRole('textbox',{name:'Message',exact:true});
     await expect(page.locator('#transcript')).toContainText('connected');
     await prompt.fill('Delete tree root');await prompt.press('Enter');
@@ -622,7 +622,7 @@ test('three waiting children accept same-child follow-up and Stop leaves both si
     })}}))});
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     const prompt=page.getByRole('textbox',{name:'Message',exact:true});
     await expect(page.locator('#transcript')).toContainText('connected');
     await prompt.fill('Fill three child slots');await prompt.press('Enter');

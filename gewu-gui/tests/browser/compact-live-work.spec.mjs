@@ -17,7 +17,7 @@ test('background work uses compact notices and collapsed details live and after 
     res.end('data: [DONE]\n\n');
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     const prompt=page.getByRole('textbox',{name:'Message'});
     await expect(prompt).toBeEnabled();
     await prompt.fill('Run a background check');

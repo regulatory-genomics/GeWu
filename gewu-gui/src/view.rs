@@ -1361,7 +1361,7 @@ pub fn session_sidebar_html_with_update(
         .unwrap_or_default();
 
     let mut out = format!(
-        "<aside class=\"session-sidebar\" aria-label=\"Sessions by workspace\"><header class=\"session-sidebar-header\"><span class=\"brand-mark session-brand\" title=\"GeWu agent\"><svg class=\"brand-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3.5\" y=\"3.5\" width=\"17\" height=\"17\" rx=\"3.5\"/><circle cx=\"12\" cy=\"12\" r=\"4.25\"/><path d=\"M12 3.5v4.25M12 16.25v4.25M3.5 12h4.25M16.25 12h4.25\"/></svg></span><span class=\"session-sidebar-title\">GeWu <span class=\"session-sidebar-version\">v{}</span></span><button type=\"button\" class=\"session-collapse\" data-sessions-collapse title=\"Close sidebar\" aria-label=\"Close sidebar\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M9 4v16\"/><path d=\"m16 15-3-3 3-3\"/></svg></button></header>{update}<div class=\"session-primary-actions\"><button type=\"button\" class=\"session-new-primary\" data-session-new title=\"Open workspace\" aria-label=\"Open workspace\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3.5 6.5A1.5 1.5 0 0 1 5 5h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5V10\"/><path d=\"M3.5 10.5h17l-2 8h-13l-2-8Z\"/></svg><span>Open workspace</span></button><button type=\"button\" class=\"icon-button session-history\" data-session-history title=\"Session history\" aria-label=\"Session history\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3 12a9 9 0 1 0 3-6.7\"/><path d=\"M3 4v5h5\"/><path d=\"M12 7v5l3 2\"/></svg></button></div><div class=\"session-section-label\">WORKSPACE</div><div class=\"session-workspace-groups\">",
+        "<aside class=\"session-sidebar\" aria-label=\"Sessions by workspace\"><header class=\"session-sidebar-header\"><span class=\"brand-mark session-brand\" title=\"GeWu agent\"><svg class=\"brand-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3.5\" y=\"3.5\" width=\"17\" height=\"17\" rx=\"3.5\"/><circle cx=\"12\" cy=\"12\" r=\"4.25\"/><path d=\"M12 3.5v4.25M12 16.25v4.25M3.5 12h4.25M16.25 12h4.25\"/></svg></span><span class=\"session-sidebar-title\">GeWu <span class=\"session-sidebar-version\">v{}</span></span><button type=\"button\" class=\"session-collapse\" data-sessions-collapse title=\"Close sidebar\" aria-label=\"Close sidebar\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M9 4v16\"/><path d=\"m16 15-3-3 3-3\"/></svg></button></header>{update}<button type=\"button\" class=\"session-new-primary\" data-chat-new>New chat</button><div class=\"session-primary-actions\"><button type=\"button\" class=\"session-new-primary\" data-session-new title=\"Open workspace\" aria-label=\"Open workspace\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3.5 6.5A1.5 1.5 0 0 1 5 5h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5V10\"/><path d=\"M3.5 10.5h17l-2 8h-13l-2-8Z\"/></svg><span>Open workspace</span></button><button type=\"button\" class=\"icon-button session-history\" data-session-history title=\"Session history\" aria-label=\"Session history\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3 12a9 9 0 1 0 3-6.7\"/><path d=\"M3 4v5h5\"/><path d=\"M12 7v5l3 2\"/></svg></button></div><div class=\"session-section-label\">WORKSPACE</div><div class=\"session-workspace-groups\">",
         escape(version)
     );
     for (group_index, workspace_id) in workspace_ids.into_iter().enumerate() {
@@ -1388,22 +1388,29 @@ pub fn session_sidebar_html_with_update(
             }
         });
         let list_id = format!("session-list-{group_index}");
-        let _ = write!(
-            out,
-            "<section class=\"session-workspace-group\" data-session-workspace-group=\"{}\" data-workspace-path=\"{}\"><header class=\"session-workspace-header\"><button type=\"button\" class=\"session-workspace-toggle\" data-session-workspace-toggle=\"{}\" aria-expanded=\"true\" aria-controls=\"{list_id}\" title=\"{}\"><span class=\"session-workspace-caret\" aria-hidden=\"true\"></span><span class=\"session-workspace-heading\"><strong>{}</strong><code>{}</code></span></button><button type=\"button\" class=\"session-workspace-menu-trigger\" data-session-workspace-menu=\"{}\" aria-haspopup=\"menu\" aria-expanded=\"false\" aria-controls=\"session-menu\" title=\"Workspace actions\" aria-label=\"Workspace actions for {}\">⋯</button><button type=\"button\" class=\"session-compose\" data-session-new-workspace=\"{}\" data-session-new-path=\"{}\" title=\"New session in {}\" aria-label=\"New session in {}\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M14 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-8\"/><path d=\"m14 4 3-2 5 5-2 3-8 5-3 1 1-3Z\"/></svg></button></header><div class=\"session-list\" id=\"{list_id}\">",
-            escape(&workspace_id),
-            escape(&path),
-            escape(&workspace_id),
-            escape(&path),
-            escape(&label),
-            escape(&path),
-            escape(&workspace_id),
-            escape(&label),
-            escape(&workspace_id),
-            escape(&path),
-            escape(&label),
-            escape(&label),
-        );
+        if workspace_id.is_empty() {
+            let _ = write!(
+                out,
+                r#"<section class="session-workspace-group" data-session-workspace-group="" data-workspace-path=""><header class="session-workspace-header">Chats</header><div class="session-list" id="{list_id}">"#
+            );
+        } else {
+            let _ = write!(
+                out,
+                "<section class=\"session-workspace-group\" data-session-workspace-group=\"{}\" data-workspace-path=\"{}\"><header class=\"session-workspace-header\"><button type=\"button\" class=\"session-workspace-toggle\" data-session-workspace-toggle=\"{}\" aria-expanded=\"true\" aria-controls=\"{list_id}\" title=\"{}\"><span class=\"session-workspace-caret\" aria-hidden=\"true\"></span><span class=\"session-workspace-heading\"><strong>{}</strong><code>{}</code></span></button><button type=\"button\" class=\"session-workspace-menu-trigger\" data-session-workspace-menu=\"{}\" aria-haspopup=\"menu\" aria-expanded=\"false\" aria-controls=\"session-menu\" title=\"Workspace actions\" aria-label=\"Workspace actions for {}\">⋯</button><button type=\"button\" class=\"session-compose\" data-session-new-workspace=\"{}\" data-session-new-path=\"{}\" title=\"New session in {}\" aria-label=\"New session in {}\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M14 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-8\"/><path d=\"m14 4 3-2 5 5-2 3-8 5-3 1 1-3Z\"/></svg></button></header><div class=\"session-list\" id=\"{list_id}\">",
+                escape(&workspace_id),
+                escape(&path),
+                escape(&workspace_id),
+                escape(&path),
+                escape(&label),
+                escape(&path),
+                escape(&workspace_id),
+                escape(&label),
+                escape(&workspace_id),
+                escape(&path),
+                escape(&label),
+                escape(&label),
+            );
+        }
         let mut group_tabs: Vec<&TabInfo> = tabs
             .iter()
             .filter(|tab| tab.workspace == workspace_id && tab.parent_session_id.is_none())
@@ -1420,7 +1427,9 @@ pub fn session_sidebar_html_with_update(
             let waiting = if tab.waiting { " waiting" } else { "" };
             // One pulse per row: a running turn and a running background job
             // share the same green heartbeat instead of stacking two dots.
-            let spinner = if tab.busy || tab.running_jobs > 0 {
+            let spinner = if tab.in_use_elsewhere {
+                String::from("<span class=\"session-occupied\">In use</span>")
+            } else if tab.busy || tab.running_jobs > 0 {
                 let label = if tab.waiting {
                     "waiting for input"
                 } else if tab.busy {
@@ -1599,6 +1608,9 @@ pub fn file_tree_with_workspaces_html(
     expanded: &BTreeSet<String>,
     cache: &BTreeMap<String, Vec<FileEntry>>,
 ) -> String {
+    if _active_workspace.is_empty() {
+        return r#"<section class="side-section file-tree-section" id="file-tree"><p>No workspace selected</p><button type="button" data-workspace-browse-path="">Choose workspace</button></section>"#.into();
+    }
     let root_label = root.unwrap_or("files");
     let mut out =
         String::from("<section class=\"side-section file-tree-section\" id=\"file-tree\">");
@@ -1845,6 +1857,7 @@ mod tests {
             |id: &str, title: &str, workspace: Option<&str>| gewu_protocol::SessionSummary {
                 agent: "build".into(),
                 session_id: id.into(),
+                workspace_path: None,
                 message_count: 2,
                 updated_at: "2026-01-01 00:00:00".into(),
                 updated_at_ms: Some(1),
@@ -2194,6 +2207,7 @@ mod tests {
         let html = session_sidebar_html_with_update(
             &[
                 TabInfo {
+                    in_use_elsewhere: false,
                     id: 1,
                     label: "tachyon work".into(),
                     busy: false,
@@ -2203,6 +2217,7 @@ mod tests {
                     ..Default::default()
                 },
                 TabInfo {
+                    in_use_elsewhere: false,
                     id: 2,
                     label: "wiki notes".into(),
                     busy: true,
@@ -2238,7 +2253,7 @@ mod tests {
             ),
             "{html}"
         );
-        assert!(html.contains("session-new-primary"), "{html}");
+        assert!(html.contains("data-chat-new"), "{html}");
         assert!(
             html.contains("title=\"Open workspace\" aria-label=\"Open workspace\""),
             "{html}"
@@ -3136,12 +3151,14 @@ mod tests {
             tasks_attempted: 1,
             nodes: vec![
                 gewu_protocol::WorkflowNodeState {
+                    sessions: vec![],
                     id: "read".into(),
                     status: "ok".into(),
                     done: 1,
                     failed: 0,
                 },
                 gewu_protocol::WorkflowNodeState {
+                    sessions: vec![],
                     id: "write".into(),
                     status: "pending".into(),
                     done: 0,

@@ -25,7 +25,7 @@ test('explicit task cancellation stops its command and deliberate continuation r
     }
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     const prompt=page.getByRole('textbox',{name:'Message'});
     await expect(prompt).toBeEnabled();
     await expect(page.locator('#transcript')).toContainText('connected');
@@ -69,7 +69,7 @@ test('a failed child remains inspectable without a new provider request',async({
     finish(res,turn.messages.some(message=>message.role==='tool') ? {content:'parent saw failure'} : {tool_calls:[{index:0,id:'failed-review',type:'function',function:{name:'task',arguments:JSON.stringify({description:'Failing review',prompt:'reject this review',subagent_type:'explore'})}}]});
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     const prompt=page.getByRole('textbox',{name:'Message'});
     await expect(prompt).toBeEnabled();
     await expect(page.locator('#transcript')).toContainText('connected');
@@ -101,7 +101,7 @@ test('the parent can inspect a saved child without running it again', async ({pa
     res.end('data: [DONE]\n\n');
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.locator('#transcript')).toContainText('connected');
     const prompt=page.getByRole('textbox',{name:'Message'});
     await expect(prompt).toBeEnabled();
@@ -154,7 +154,7 @@ test('live child output can be followed without restarting or canceling the chil
     res.end('data: [DONE]\n\n');
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.locator('#transcript')).toContainText('connected');
     const prompt=page.getByRole('textbox',{name:'Message'});
     await prompt.fill('start live probe');

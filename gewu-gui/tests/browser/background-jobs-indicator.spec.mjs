@@ -31,7 +31,7 @@ async function startJob(page) {
 test('the chip and row pulse show a running job until it completes',async({page})=>{
   const fixture=await startFixture({respond});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.locator('#transcript')).toContainText('connected');
     await startJob(page);
     const chip=page.locator('#jobs-chip');
@@ -66,7 +66,7 @@ test('the chip and row pulse show a running job until it completes',async({page}
 test('reload restores the indicator from the reconnect snapshot',async({page})=>{
   const fixture=await startFixture({respond});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.locator('#transcript')).toContainText('connected');
     await startJob(page);
     await expect(page.locator('#jobs-chip')).toHaveText('1 background job');
@@ -85,7 +85,7 @@ test('reload restores the indicator from the reconnect snapshot',async({page})=>
 test('the chip follows the active conversation',async({page})=>{
   const fixture=await startFixture({respond});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.locator('#transcript')).toContainText('connected');
     await startJob(page);
     const chip=page.locator('#jobs-chip');
@@ -126,7 +126,7 @@ test('the chip steps aside while the conversation is thinking',async({page})=>{
   };
   const fixture=await startFixture({respond:holdAfterTool});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.locator('#transcript')).toContainText('connected');
     const prompt=page.getByRole('textbox',{name:'Message'});
     await expect(prompt).toBeEnabled();

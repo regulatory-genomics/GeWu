@@ -3,7 +3,7 @@ import {createServer,connect} from 'node:net';
 import {once} from 'node:events';
 import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {port,startFixture} from './fixtures.mjs';
+import {startFixture} from './fixtures.mjs';
 
 for(const timing of ['running','finished']) {
 test(`a ${timing} automatic continuation survives the result-to-observer handoff`,async({page})=>{
@@ -90,13 +90,8 @@ test(`a ${timing} automatic continuation survives the result-to-observer handoff
   try {
     proxy.listen(0,'127.0.0.1');
     await once(proxy,'listening');
-    const guiPort=await port();
-    gui=fixture.start(['gui','--port',String(guiPort),'--server',`tcp://127.0.0.1:${proxy.address().port}`]);
-    await expect.poll(async()=>{
-      try {return (await fetch(`http://127.0.0.1:${guiPort}/api/config`,{headers:{Host:`gui.gewu.localhost:${guiPort}`}})).status;}
-      catch {return 0;}
-    }).toBe(200);
-    await page.goto(`http://gui.gewu.localhost:${guiPort}`);
+    gui=fixture.start(['gui','--port','0','--server',`tcp://127.0.0.1:${proxy.address().port}`]);
+    await fixture.restoreWorkspace(page,await fixture.guiUrl(gui));
     await expect(page.locator('#transcript')).toContainText('connected');
     const prompt=page.getByRole('textbox',{name:'Message'});
     await prompt.fill('call bash {"command":"printf ready; while [ ! -f handoff-release ]; do sleep .01; done","run_in_background":true}');
