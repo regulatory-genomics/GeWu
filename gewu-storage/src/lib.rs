@@ -271,7 +271,7 @@ pub async fn get_subagent_page(
             .bind(child).bind(cursor.unwrap_or(i64::MAX)).bind(upper_bound.unwrap_or(i64::MAX)).bind(lower).fetch_all(pool).await?;
         for row in rows {
             let message = match row.try_get::<Option<String>, _>(2)? {
-                Some(content) => serde_json::from_str(&content)?,
+                Some(content) => decode_stored_message(&content)?,
                 None => Message::Assistant {
                     content: Some("[Message omitted: larger than 4 MiB]".into()),
                     reasoning: None,
@@ -521,7 +521,7 @@ pub async fn revert_chat(
             .await?;
     let current: Vec<Message> = rows
         .iter()
-        .map(|(text,)| serde_json::from_str(text))
+        .map(|(text,)| decode_stored_message(text))
         .collect::<std::result::Result<_, _>>()?;
     let (next, restored_reminder) = if undo {
         let saved: Option<(String, Option<String>)> = sqlx::query_as(
@@ -532,7 +532,11 @@ pub async fn revert_chat(
         .await?;
         let (saved_messages, saved_reminder) =
             saved.ok_or_else(|| anyhow::anyhow!("no chat revert to undo"))?;
-        let next: Vec<Message> = serde_json::from_str(&saved_messages)?;
+        // A snapshot taken before the redactor existed can hold raw rows too.
+        let mut next: Vec<Message> = serde_json::from_str(&saved_messages)?;
+        for message in &mut next {
+            gewu_core::redaction::redact_message(message);
+        }
         let restored = saved_reminder.and_then(|text| serde_json::from_str(&text).ok());
         (next, restored)
     } else {
@@ -1066,9 +1070,13 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
                     .try_get::<Option<String>, _>("updated_at")?
                     .unwrap_or_else(|| "unknown".to_string()),
                 updated_at_ms: row.try_get("updated_at_ms")?,
-                title: row.try_get("title")?,
+                title: row
+                    .try_get::<Option<String>, _>("title")?
+                    .map(|title| gewu_core::redaction::redact_text(&title)),
                 workspace: row.try_get("workspace")?,
-                first_prompt: row.try_get("first_prompt")?,
+                first_prompt: row
+                    .try_get::<Option<String>, _>("first_prompt")?
+                    .map(|prompt| gewu_core::redaction::redact_text(&prompt)),
                 model: row.try_get("model")?,
                 reasoning_effort: row.try_get("reasoning_effort")?,
                 has_children: row.try_get("has_children")?,
@@ -1165,7 +1173,7 @@ pub async fn load_session(pool: &SqlitePool, session_id: &str) -> Result<Vec<Sto
         .map(|row| {
             let id: i64 = row.try_get("id")?;
             let content: String = row.try_get("content")?;
-            let message = serde_json::from_str(&content)
+            let message = decode_stored_message(&content)
                 .with_context(|| format!("Failed to deserialize memory message {}", id))?;
             Ok(StoredMessage {
                 id,
@@ -1176,6 +1184,17 @@ pub async fn load_session(pool: &SqlitePool, session_id: &str) -> Result<Vec<Sto
             })
         })
         .collect()
+}
+
+/// Parses one stored row and scrubs credentials from it.
+///
+/// Rows written before the redactor existed, by an older binary, or restored
+/// from a backup are read through the same paths as live ones, so the scrub
+/// cannot live on the write side alone.
+fn decode_stored_message(content: &str) -> Result<Message> {
+    let mut message: Message = serde_json::from_str(content)?;
+    gewu_core::redaction::redact_message(&mut message);
+    Ok(message)
 }
 
 /// SQLite-backed implementation of [`Memory`] for persistent storage.
@@ -1250,7 +1269,7 @@ impl SqliteMemory {
         for row in rows {
             let content: String = row.try_get("content")?;
             let message: Message =
-                serde_json::from_str(&content).context("Failed to deserialize message content")?;
+                decode_stored_message(&content).context("Failed to deserialize message content")?;
             messages.push(message);
         }
 

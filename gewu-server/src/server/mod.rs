@@ -3702,6 +3702,7 @@ mod tests {
     mod bash_completion;
     #[cfg(unix)]
     mod plugins;
+    mod redaction;
     #[cfg(target_os = "linux")]
     mod shutdown;
     mod subscriptions;

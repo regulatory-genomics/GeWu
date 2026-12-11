@@ -1,4 +1,5 @@
 //! Shared credential redaction before model, persistence and UI result sinks.
+use crate::types::{ContentPart, Message};
 use serde_json::{Map, Value};
 use std::sync::{OnceLock, RwLock};
 
@@ -29,6 +30,13 @@ pub fn redact_text(text: &str) -> String {
         output = output.replace(secret, REDACTED);
     }
     output
+}
+
+fn has_secrets() -> bool {
+    !secrets()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
 }
 
 /// Stable public prefix: retain partial credentials and UTF-8 at the boundary.
@@ -132,6 +140,11 @@ fn sensitive_key(key: &str) -> bool {
         .any(|suffix| key.ends_with(suffix))
 }
 
+/// Payload kinds whose `data` field holds opaque base64 media bytes.
+fn opaque_data(kind: Option<&str>) -> bool {
+    matches!(kind, Some("media" | "image" | "audio" | "video" | "file"))
+}
+
 /// Preserve unchanged formatting and opaque media bytes, but scrub envelope text.
 pub fn redact_output(text: &str) -> String {
     let Ok(value @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str::<Value>(text)
@@ -145,18 +158,100 @@ pub fn redact_output(text: &str) -> String {
     serde_json::to_string(&redacted).unwrap_or_else(|_| redact_text(text))
 }
 
+/// Scrub credentials from a message parsed out of storage before it reaches a
+/// read sink: the transcript, the model history, or a revert snapshot.
+///
+/// Only envelope text is rewritten. Base64 media payloads are opaque bytes and
+/// are never scanned, so a stored image costs nothing here regardless of size.
+/// With no registered secret there is nothing to find, so the walk is skipped
+/// entirely: reads stay O(1) when the process holds no credential.
+/// Returns whether any field changed, letting callers skip re-serialization.
+pub fn redact_message(message: &mut Message) -> bool {
+    if !has_secrets() {
+        return false;
+    }
+    match message {
+        Message::Compaction {
+            summary,
+            recent,
+            media,
+        } => {
+            let changed = scrub_text(summary);
+            changed | scrub_text(recent) | redact_parts(media)
+        }
+        Message::System { content } => scrub_text(content),
+        Message::User { content } => redact_parts(content),
+        Message::Assistant {
+            content,
+            reasoning,
+            tool_calls,
+            ..
+        } => {
+            let mut changed = false;
+            for text in [content, reasoning].into_iter().flatten() {
+                changed |= scrub_text(text);
+            }
+            // Arguments are a JSON string: preserve opaque media inside it.
+            for call in tool_calls.iter_mut().flatten() {
+                changed |= scrub_output(&mut call.function.arguments);
+            }
+            changed
+        }
+        Message::Tool { content, media, .. } => {
+            let changed = scrub_output(content);
+            changed | redact_parts(media)
+        }
+    }
+}
+
+fn scrub_text(text: &mut String) -> bool {
+    let redacted = redact_text(text);
+    if redacted == *text {
+        return false;
+    }
+    *text = redacted;
+    true
+}
+
+/// Same as [`scrub_text`] for tool payloads: envelope text is scrubbed, media
+/// bytes are left byte-identical.
+fn scrub_output(text: &mut String) -> bool {
+    let redacted = redact_output(text);
+    if redacted == *text {
+        return false;
+    }
+    *text = redacted;
+    true
+}
+
+fn redact_parts(parts: &mut [ContentPart]) -> bool {
+    let mut changed = false;
+    for part in parts {
+        changed |= match part {
+            ContentPart::Text { text } | ContentPart::Reminder { text } => scrub_text(text),
+            // Base64 payloads are opaque: scanning them would cost more than
+            // the whole message and can only ever corrupt the media.
+            ContentPart::Image { .. }
+            | ContentPart::Audio { .. }
+            | ContentPart::Video { .. }
+            | ContentPart::File { .. } => false,
+        };
+    }
+    changed
+}
+
 fn redact_payload(value: Value) -> Value {
     match value {
         Value::Array(items) => Value::Array(items.into_iter().map(redact_payload).collect()),
         Value::Object(object) => {
-            let media = object.get("type").and_then(Value::as_str) == Some("media");
+            let opaque = opaque_data(object.get("type").and_then(Value::as_str));
             Value::Object(
                 object
                     .into_iter()
                     .map(|(key, value)| {
                         let value = if sensitive_key(&key) {
                             Value::String(REDACTED.into())
-                        } else if media && key == "data" {
+                        } else if opaque && key == "data" {
                             value
                         } else {
                             redact_payload(value)
@@ -174,6 +269,7 @@ fn redact_payload(value: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{FunctionCall, ToolCall};
     use serde_json::json;
 
     #[test]
@@ -245,5 +341,125 @@ mod tests {
     fn bracketed_progress_and_process_labels_are_not_withheld_as_json() {
         let input = "[node] [1/2] [failed] ready\n";
         assert_eq!(redact_output_prefix(input.as_bytes(), false), input);
+    }
+
+    #[test]
+    fn stored_message_text_is_scrubbed_while_media_bytes_stay_verbatim() {
+        register_secret("stored-row-secret");
+        let bytes = "c3RvcmVkLXJvdy1zZWNyZXQ=";
+        let media = ContentPart::Image {
+            data: bytes.into(),
+            mime_type: "image/png".into(),
+        };
+        let tool_output = json!({
+            "type": "media",
+            "mime": "image/png",
+            "data": bytes,
+            "message": "stored-row-secret"
+        })
+        .to_string();
+        let mut message = Message::Tool {
+            tool_call_id: "call-1".into(),
+            invocation_id: None,
+            tool_name: Some("read_file".into()),
+            execution_link: None,
+            content: tool_output,
+            media: vec![media.clone()],
+        };
+
+        assert!(redact_message(&mut message));
+        let Message::Tool { content, media, .. } = &message else {
+            panic!("message variant changed");
+        };
+        assert!(!content.contains("stored-row-secret"), "{content}");
+        assert!(content.contains(bytes), "{content}");
+        assert_eq!(media, &vec![media_part(bytes)]);
+
+        let mut user = Message::User {
+            content: vec![
+                ContentPart::Text {
+                    text: "key stored-row-secret here".into(),
+                },
+                media_part(bytes),
+            ],
+        };
+        assert!(redact_message(&mut user));
+        let Message::User { content } = &user else {
+            panic!("message variant changed");
+        };
+        assert_eq!(
+            content,
+            &vec![
+                ContentPart::Text {
+                    text: "key [redacted] here".into(),
+                },
+                media_part(bytes),
+            ]
+        );
+
+        let mut assistant = Message::Assistant {
+            content: Some("answer with stored-row-secret".into()),
+            reasoning: Some("thought stored-row-secret".into()),
+            replay: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "call-2".into(),
+                r#type: "function".into(),
+                function: FunctionCall {
+                    name: "bash".into(),
+                    arguments: json!({"command": "export KEY=stored-row-secret"}).to_string(),
+                },
+            }]),
+        };
+        assert!(redact_message(&mut assistant));
+        let Message::Assistant {
+            content,
+            reasoning,
+            tool_calls,
+            ..
+        } = &assistant
+        else {
+            panic!("message variant changed");
+        };
+        assert_eq!(content.as_deref(), Some("answer with [redacted]"));
+        assert_eq!(reasoning.as_deref(), Some("thought [redacted]"));
+        assert!(
+            !serde_json::to_string(tool_calls)
+                .unwrap()
+                .contains("stored-row-secret"),
+            "{tool_calls:?}"
+        );
+    }
+
+    #[test]
+    fn stored_message_without_credentials_reports_no_change() {
+        register_secret("unrelated-stored-canary");
+        let original = Message::User {
+            content: vec![ContentPart::Text {
+                text: "figure 3 reports a 0.25 ratio".into(),
+            }],
+        };
+        let mut message = original.clone();
+        assert!(!redact_message(&mut message));
+        assert_eq!(message, original);
+    }
+
+    #[test]
+    fn serialized_content_parts_keep_their_data_field() {
+        register_secret("content-part-canary");
+        let bytes = "Y29udGVudC1wYXJ0LWNhbmFyeQ==";
+        for kind in ["image", "audio", "video", "file"] {
+            let text = json!({"type":kind,"data":bytes,"mime_type":"image/png","note":"content-part-canary"})
+                .to_string();
+            let redacted: Value = serde_json::from_str(&redact_output(&text)).unwrap();
+            assert_eq!(redacted["data"], bytes, "{kind}");
+            assert_eq!(redacted["note"], REDACTED, "{kind}");
+        }
+    }
+
+    fn media_part(bytes: &str) -> ContentPart {
+        ContentPart::Image {
+            data: bytes.into(),
+            mime_type: "image/png".into(),
+        }
     }
 }
