@@ -772,7 +772,9 @@ import {mountChat} from '/chat-ui/chat.js';
     }
     panels.switchTab(activeView());
     mountPanels();
-    schedulePanelSync();
+    // A running turn can open or close instances from the agent side, so its
+    // tab updates must list again instead of reusing the switch's snapshot.
+    schedulePanelSync(message.tabs.some((tab) => tab.id === message.active && tab.busy));
   }
 
   let panelSyncFresh = false;

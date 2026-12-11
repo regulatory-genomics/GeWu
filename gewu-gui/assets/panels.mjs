@@ -1277,6 +1277,15 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
     if(panel) {active=`${instance.id}/${view.id}`;render();onShow?.();await panel.reload?.();}
     else await openView(instance,view,null);
   }
-  // Revealing the dock can happen long after the seed a tab switch cached.
-  return {switchTab, sync, agentResult, openWorkflow, setVisible: (on) => { if (on) sync(true); }};
+  // Revealing the dock can happen long after the seed a tab switch cached, so
+  // that one lists again; a dock that stays visible must not add a request to
+  // every tab message that re-mounts it.
+  let revealed = false;
+  return {
+    switchTab, sync, agentResult, openWorkflow,
+    setVisible: (on) => {
+      if (on && !revealed) sync(true);
+      revealed = on;
+    },
+  };
 }
