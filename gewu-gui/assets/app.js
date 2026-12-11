@@ -1216,7 +1216,9 @@ import {mountChat} from '/chat-ui/chat.js';
       state.scrollTops.set(state.transcriptTab, el.transcript.scrollTop);
     }
     state.transcriptTab = state.active;
+    const thoughts = switched ? [] : thoughtScrolls();
     el.transcript.innerHTML = html;
+    restoreThoughtScrolls(thoughts);
     if (switched && !forceScroll && state.scrollTops.has(state.active)) {
       // Returning to a visited tab: put the viewport back where it was.
       el.transcript.scrollTop = state.scrollTops.get(state.active);
@@ -1315,16 +1317,36 @@ import {mountChat} from '/chat-ui/chat.js';
     };
   }
 
-  function restoreThoughtScroll(block, saved, streaming) {
+  function restoreThoughtScroll(block, saved) {
     if (!saved) return;
     const body = block.querySelector(".thought-body");
     if (!body) return;
-    if (streaming && saved.follow) {
+    if (saved.follow) {
       body.scrollTop = body.scrollHeight;
       return;
     }
     const limit = Math.max(0, body.scrollHeight - body.clientHeight);
     body.scrollTop = Math.min(saved.top, limit);
+  }
+
+  // A full transcript refresh rebuilds the subtree too, so capture every open
+  // thought scroller before the swap and replay it afterwards.
+  function thoughtScrolls() {
+    const saved = [];
+    for (const block of el.transcript.querySelectorAll(".block.thought")) {
+      if (!block.querySelector(".thought-body")) continue;
+      saved.push({block: block.dataset.block, ...thoughtScroll(block)});
+    }
+    return saved;
+  }
+
+  function restoreThoughtScrolls(saved) {
+    for (const entry of saved) {
+      const block = el.transcript.querySelector(
+        `.block[data-block="${entry.block}"]`,
+      );
+      if (block) restoreThoughtScroll(block, entry);
+    }
   }
 
   // Replace one streaming block's rendered Markdown body in place: keeping
@@ -1345,7 +1367,7 @@ import {mountChat} from '/chat-ui/chat.js';
     }
     const saved = thoughtScroll(block);
     block.replaceChildren(body);
-    restoreThoughtScroll(block, saved, body.classList.contains("streaming"));
+    restoreThoughtScroll(block, saved);
     if (state.stuck) scrollToBottom();
   }
 
@@ -1367,7 +1389,7 @@ import {mountChat} from '/chat-ui/chat.js';
     }
     const saved = thoughtScroll(block);
     block.replaceWith(node);
-    restoreThoughtScroll(node, saved, node.classList.contains("streaming"));
+    restoreThoughtScroll(node, saved);
   }
 
   // While a model/effort picker is open, swapping the status would close it;
