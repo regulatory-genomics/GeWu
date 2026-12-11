@@ -656,6 +656,18 @@ mod tests {
         let mut agent = "build".to_string();
         let mut model = "fake/one".to_string();
         let mut effort = Value::Null;
+        // Workspaces the client closed; `info` stops offering them.
+        let mut hidden: Vec<String> = Vec::new();
+        let summary = |target: &str| {
+            json!({
+                "id": target,
+                "path": match target {
+                    "cwd" => "/tmp/fake-project".to_string(),
+                    "tfseq" => "/canonical/TFSeq".to_string(),
+                    other => other.strip_prefix("runtime:").unwrap_or(other).to_string(),
+                },
+            })
+        };
         while let Ok(Some(line)) = lines.next_line().await {
             let Ok(request) = serde_json::from_str::<Value>(&line) else {
                 continue;
@@ -702,12 +714,41 @@ mod tests {
                         {"type":"event", "id":null, "request_id":"req-1", "event":{"type":"content_delta", "delta":"hello world"}}
                     ], "busy":false, "seq":4})),
                 ],
-                "info" => vec![json!({
-                    "type": "info", "id": id, "model": "fake-model", "provider": "fake",
-                    "working_directory": "/tmp/fake-project",
-                    "workspaces": [{"id":"cwd","path":"/tmp/fake-project"},{"id":"tfseq","path":"/canonical/TFSeq"}],
-                    "active_workspace": if saved && request["session_id"].is_string() { "tfseq" } else { &workspace },
-                })],
+                "info" => {
+                    let workspaces: Vec<Value> = [
+                        json!({"id":"cwd","path":"/tmp/fake-project"}),
+                        json!({"id":"tfseq","path":"/canonical/TFSeq"}),
+                    ]
+                    .into_iter()
+                    .filter(|entry| !hidden.iter().any(|closed| entry["id"] == closed.as_str()))
+                    .collect();
+                    vec![json!({
+                        "type": "info", "id": id, "model": "fake-model", "provider": "fake",
+                        "working_directory": "/tmp/fake-project",
+                        "workspaces": workspaces,
+                        "active_workspace": if saved && request["session_id"].is_string() { "tfseq" } else { &workspace },
+                    })]
+                }
+                "forget_workspace" => {
+                    let target = request["workspace"].as_str().unwrap_or("").to_string();
+                    if !hidden.iter().any(|closed| closed == &target) {
+                        hidden.push(target.clone());
+                    }
+                    vec![json!({"type":"workspace_forgotten", "id":id, "workspace":target})]
+                }
+                "restore_workspace" => {
+                    let target = request["workspace"].as_str().unwrap_or("").to_string();
+                    hidden.retain(|closed| closed != &target);
+                    vec![json!({"type":"workspace_restored", "id":id, "workspace":summary(&target)})]
+                }
+                "remember_workspace" => {
+                    let target = format!(
+                        "runtime:{}",
+                        request["path"].as_str().unwrap_or_default()
+                    );
+                    hidden.retain(|closed| closed != &target);
+                    vec![json!({"type":"workspace_remembered", "id":id, "workspace":summary(&target)})]
+                }
                 "list_models" => vec![json!({
                     "type": "models", "id": id,
                     "models": [
@@ -1523,25 +1564,29 @@ mod tests {
             ))
             .await
             .unwrap();
+            // Async observation refreshes can interleave with the close, so
+            // wait for the sidebar state instead of the next frame.
+            let mut last_tabs = Value::Null;
             loop {
                 let value = next_json(&mut ws).await;
                 assert_ne!(value["type"], "error");
-                if value["type"] == "tabs" && value["active"].as_u64() != Some(initial) {
-                    assert_eq!(value["tabs"].as_array().unwrap().len(), 1);
-                    assert_ne!(value["active"].as_u64().unwrap(), initial);
-                    assert_eq!(value["tabs"][0]["workspace"], "cwd");
-                    assert!(value["tabs"][0]["session_id"].is_null());
+                if value["type"] == "tabs" {
+                    last_tabs = value;
+                } else if value["type"] == "session_sidebar"
+                    && !value["html"]
+                        .as_str()
+                        .unwrap()
+                        .contains("data-session-workspace-group=\"cwd\"")
+                {
                     break;
                 }
             }
-            let sidebar = next_json(&mut ws).await;
-            assert_eq!(sidebar["type"], "session_sidebar");
-            assert!(
-                sidebar["html"]
-                    .as_str()
-                    .unwrap()
-                    .contains("data-session-workspace-group=\"cwd\"")
-            );
+            assert_ne!(last_tabs["active"].as_u64().unwrap(), initial);
+            assert_eq!(last_tabs["tabs"].as_array().unwrap().len(), 1);
+            // The blank view moves to a workspace the server still offers
+            // instead of reopening the closed one.
+            assert_eq!(last_tabs["tabs"][0]["workspace"], "tfseq");
+            assert!(last_tabs["tabs"][0]["session_id"].is_null());
             for op in ["create_tab", "close_workspace", "create_tab"] {
                 ws.send(WsMessage::text(
                     json!({"op":op,"workspace":"runtime:/tmp/other","path":"/tmp/other"})
@@ -1549,19 +1594,17 @@ mod tests {
                 ))
                 .await
                 .unwrap();
+                let expected = op != "close_workspace";
                 loop {
                     let value = next_json(&mut ws).await;
                     assert_ne!(value["type"], "error");
-                    if value["type"] == "tabs" {
-                        let sidebar = next_json(&mut ws).await;
-                        assert_eq!(sidebar["type"], "session_sidebar");
-                        assert_eq!(
-                            sidebar["html"]
-                                .as_str()
-                                .unwrap()
-                                .contains("data-session-workspace-group=\"runtime:/tmp/other\""),
-                            op != "close_workspace"
-                        );
+                    if value["type"] == "session_sidebar"
+                        && value["html"]
+                            .as_str()
+                            .unwrap()
+                            .contains("data-session-workspace-group=\"runtime:/tmp/other\"")
+                            == expected
+                    {
                         break;
                     }
                 }
@@ -1571,6 +1614,7 @@ mod tests {
                 observed.push(op);
             }
             assert!(observed.iter().any(|op| op == "close_session"));
+            assert!(observed.iter().any(|op| op == "forget_workspace"));
             assert!(!observed.iter().any(|op| op == "delete_session"));
         })
         .await

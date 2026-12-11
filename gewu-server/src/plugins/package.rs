@@ -44,6 +44,7 @@ pub struct Package {
     pub manifest: Manifest,
     executable: PathBuf,
     pub(crate) skills: Vec<gewu_tools::SkillInfo>,
+    settings_validator: Option<jsonschema::Validator>,
 }
 
 pub fn validator(schema: &Value) -> Result<jsonschema::Validator> {
@@ -149,9 +150,11 @@ impl Package {
                 validator(&Value::Object(state_schema.clone()))?;
             }
         }
-        if let Some(schema) = &manifest.settings_schema {
-            validator(&Value::Object(schema.clone()))?;
-        }
+        let settings_validator = manifest
+            .settings_schema
+            .as_ref()
+            .map(|schema| validator(&Value::Object(schema.clone())))
+            .transpose()?;
         let skills = if let Ok(dir) = contained(&root, Path::new("skills")) {
             gewu_tools::skill::discover(&[dir])
                 .into_iter()
@@ -168,28 +171,26 @@ impl Package {
             manifest,
             executable,
             skills,
+            settings_validator,
         })
     }
 
     pub fn validate_settings(&self, settings: &Object) -> Result<()> {
-        if let Some(schema) = &self.manifest.settings_schema {
-            let validator = validator(&Value::Object(schema.clone()))?;
-            let value = Value::Object(settings.clone());
-            if let Err(error) = validator.validate(&value) {
-                let path = error.instance_path().to_string();
-                let path = if path.is_empty() { "/" } else { &path };
-                // The generic validator message can include the user's settings values.
-                if let jsonschema::error::ValidationErrorKind::Required { property } = error.kind()
-                {
-                    anyhow::bail!(
-                        "invalid settings at {path}: missing required property {property}"
-                    );
-                }
-                anyhow::bail!(
-                    "invalid settings at {path}: check the plugin's settings schema ({})",
-                    error.schema_path()
-                );
+        let Some(validator) = &self.settings_validator else {
+            return Ok(());
+        };
+        let value = Value::Object(settings.clone());
+        if let Err(error) = validator.validate(&value) {
+            let path = error.instance_path().to_string();
+            let path = if path.is_empty() { "/" } else { &path };
+            // The generic validator message can include the user's settings values.
+            if let jsonschema::error::ValidationErrorKind::Required { property } = error.kind() {
+                anyhow::bail!("invalid settings at {path}: missing required property {property}");
             }
+            anyhow::bail!(
+                "invalid settings at {path}: check the plugin's settings schema ({})",
+                error.schema_path()
+            );
         }
         Ok(())
     }

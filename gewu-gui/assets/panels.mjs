@@ -276,6 +276,8 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
   const installWatches = new Set();
   let dismissed = new Set();
   let tabEpoch = 0;
+  let listing = null;
+  let instanceEpoch = 0;
   const panels = new Map();
   const tabs = node('nav');
   tabs.setAttribute('aria-label', 'Application views');
@@ -288,6 +290,23 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
 
   const fail = (target, error) => target.append(node('p', String(error.message ?? error)));
   const requestFor = (tab = scope?.id) => (action) => rpc(tab, action);
+  const LIST_CACHE_MS = 1000;
+  /// One list request serves both the immediate manager render and the
+  /// delayed sync that reattaches open views after a tab switch.
+  function listPlugins({fresh = false} = {}) {
+    if (!scope) return Promise.resolve({plugins: [], instances: []});
+    const key = `${scope.id}:${tabEpoch}`;
+    if (!fresh && listing && listing.key === key && Date.now() - listing.at < LIST_CACHE_MS) {
+      return listing.promise;
+    }
+    const entry = {key, at: Date.now(), promise: requestFor()({action: 'list'})};
+    listing = entry;
+    entry.promise.catch(() => { if (listing === entry) listing = null; });
+    return entry.promise;
+  }
+  /// A plugin action that changes live instances must not let a later sync
+  /// reconcile against a list fetched before that change.
+  const invalidateListing = () => { listing = null; instanceEpoch++; };
   const read = (key, fallback) => {
     try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
   };
@@ -301,7 +320,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
 
   function render() {
     tabs.replaceChildren();
-    const tab = button('Plugins', () => { active = 'plugins'; render(); refresh(); });
+    const tab = button('Plugins', () => { active = 'plugins'; render(); refresh(true); });
     tab.setAttribute('aria-pressed', String(active === 'plugins'));
     tabs.append(tab);
     const changed = button('Changes', () => showChanges());
@@ -505,6 +524,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
       for (const resource of result.resources ?? []) panel.content.append(button(resource.uri, async () => {
         try {
           const instance = await request({action: 'open', pluginId, bindingResource: bindingResource ?? undefined});
+          invalidateListing();
           if (scope?.id === key) openResultResource(instance, resource);
         } catch (error) { fail(panel.content, error); }
       }));
@@ -777,7 +797,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
               selectedRuntime = plugin?.generations?.[plugin.activeGeneration]?.runtime;
             }
             runtimeInfo.textContent = runtimeDescription(selectedRuntime);
-            const {plugins} = await request({action: 'list'});
+            const {plugins} = await listPlugins({fresh: true});
             if (!current(job)) return;
             showOpen(plugins.find(p => p.id === release.plugin));
           } catch (error) {
@@ -968,19 +988,21 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
 
   /// Reconcile open tabs with the live instances. This only attaches and
   /// detaches; it never opens an instance.
-  function sync() {
+  function sync(fresh = false) {
     if (!scope?.session_id || syncing) return syncing;
     const request = requestFor();
     const epoch = tabEpoch;
+    const instancesAt = instanceEpoch;
     syncing = (async () => {
       try {
-        const {plugins,instances} = await request({action: 'list'});
-        if (tabEpoch !== epoch) return;
+        const {plugins,instances} = await listPlugins({fresh});
+        if (tabEpoch !== epoch || instanceEpoch !== instancesAt) return;
         const studio=plugins?.find(plugin=>plugin.id==='gewu-workflow-studio' && plugin.builtin && (plugin.session?.enabled??plugin.enabled));
         if(studio && !instances.some(instance=>instance.pluginId===studio.id)) {
           const view=studio.views?.find(view=>view.id==='studio');
           if(view && read(`${stateKey(scope,{pluginId:studio.id},view)}:visible`,false)) {
             instances.push(await request({action:'open',pluginId:studio.id}));
+            invalidateListing();
             if(tabEpoch!==epoch)return;
           }
         }
@@ -1031,19 +1053,20 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
       : undefined;
     if (plugin.scope === 'resource' && !resource) return;
     const instance = await request({action: 'open', pluginId: plugin.id, bindingResource: resource});
+    invalidateListing();
     if (tabEpoch !== epoch) return;
     dismiss(instance.id, true);
     const view = primaryView(instance);
     if (view) await openView(instance, view);
-    else { active = 'plugins'; render(); refresh(); }
+    else { active = 'plugins'; render(); refresh(true); }
   }
 
-  async function refresh() {
+  async function refresh(fresh = false) {
     if (active !== 'plugins' || !scope) return;
-    const request = requestFor();
     const key = scope.id;
     try {
-      const {plugins, instances} = await request({action: 'list'});
+      const {plugins, instances} = await listPlugins({fresh});
+      const request = requestFor();
       if (active !== 'plugins' || scope?.id !== key) return;
       const view = node('div');
       view.append(node('h3', 'Plugins'));
@@ -1098,21 +1121,21 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
         const actions = node('div');
         actions.className = 'plugin-actions';
         actions.append(button(plugin.enabled ? 'Disable globally' : 'Enable globally', async () => {
-          try { await request({action: 'set_enabled', pluginId: plugin.id, enabled: !plugin.enabled}); await refresh(); }
+          try { await request({action: 'set_enabled', pluginId: plugin.id, enabled: !plugin.enabled}); await refresh(true); }
           catch (error) { fail(view, error); }
         }));
         if (session.override === null) {
           actions.append(button(effective ? 'Disable in this session' : 'Enable in this session', async () => {
             try {
               await request({action: 'set_session', pluginId: plugin.id, enabled: !effective, profiles: session.profiles});
-              await refresh();
+              await refresh(true);
             } catch (error) { fail(view, error); }
           }));
         } else {
           actions.append(button('Follow global setting', async () => {
             try {
               await request({action: 'set_session', pluginId: plugin.id, enabled: null, profiles: session.profiles});
-              await refresh();
+              await refresh(true);
             } catch (error) { fail(view, error); }
           }));
         }
@@ -1126,6 +1149,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
               const epoch = tabEpoch;
               try {
                 const instance = await request({action:'activate', pluginId:plugin.id});
+                invalidateListing();
                 if (epoch === tabEpoch) await openView(instance, sidebar);
               } catch (error) { if (epoch === tabEpoch) fail(view, error); }
             }));
@@ -1147,7 +1171,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
               input.disabled = true;
               try {
                 await request({action: 'set_session', pluginId: plugin.id, enabled: session.override, profiles: next});
-                await refresh();
+                await refresh(true);
               } catch (error) {
                 input.disabled = false;
                 input.checked = !input.checked;
@@ -1197,7 +1221,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
       }));
     }
     row.append(button('Stop', async () => {
-      try { await request({action: 'close', instanceId: instance.id}); await sync(); }
+      try { await request({action: 'close', instanceId: instance.id}); await sync(true); }
       catch (error) { fail(view, error); }
     }));
     return row;
@@ -1215,6 +1239,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
     installWatches.clear();
     scope = next;
     tabEpoch++;
+    listing = null;
     syncing = null;
     dismissed = new Set(read(dismissedKey(next), []));
     for (const panel of panels.values()) panel.dispose?.();
@@ -1237,6 +1262,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
 
   async function openWorkflow(target,nodeId=null) {
     const instance=await requestFor()({action:'open',pluginId:'gewu-workflow-studio'});
+    invalidateListing();
     const view=instance.views.find(v=>v.id==='studio');
     if(!view) throw Error('Workflow Studio is unavailable');
     const key=stateKey(scope,instance,view);

@@ -175,6 +175,12 @@ pub enum Op {
     RememberWorkspace {
         path: String,
     },
+    /// Close a workspace: keep it out of the offered list until it is
+    /// re-opened. The workspace id is carried in [`ClientRequest::workspace`].
+    ForgetWorkspace,
+    /// Offer a closed workspace again. The workspace id is carried in
+    /// [`ClientRequest::workspace`].
+    RestoreWorkspace,
     /// List persisted conversation sessions, newest first.
     ListSessions,
     /// Load one persisted session's messages. The session id is carried in
@@ -372,6 +378,8 @@ impl Serialize for ClientRequest {
                     | Op::BrowseWorkspace { .. }
                     | Op::AddWorkspace { .. }
                     | Op::RememberWorkspace { .. }
+                    | Op::ForgetWorkspace
+                    | Op::RestoreWorkspace
                     | Op::RenameSession { .. }
                     | Op::RenameWorkspace { .. }
             )) as usize
@@ -469,6 +477,8 @@ impl Serialize for ClientRequest {
                 map.serialize_entry("op", "remember_workspace")?;
                 map.serialize_entry("path", path)?;
             }
+            Op::ForgetWorkspace => map.serialize_entry("op", "forget_workspace")?,
+            Op::RestoreWorkspace => map.serialize_entry("op", "restore_workspace")?,
             Op::Ask { prompt, tools } => {
                 map.serialize_entry("op", "ask")?;
                 map.serialize_entry("prompt", prompt)?;
@@ -613,6 +623,14 @@ impl ClientRequest {
     }
     pub fn remember_workspace(id: impl Into<Value>, path: impl Into<String>) -> Self {
         Self::simple(id, Op::RememberWorkspace { path: path.into() })
+    }
+    /// Close a workspace so the picker stops offering it.
+    pub fn forget_workspace(id: impl Into<Value>, workspace: impl Into<String>) -> Self {
+        Self::simple(id, Op::ForgetWorkspace).with_workspace(workspace)
+    }
+    /// Offer a closed workspace again.
+    pub fn restore_workspace(id: impl Into<Value>, workspace: impl Into<String>) -> Self {
+        Self::simple(id, Op::RestoreWorkspace).with_workspace(workspace)
     }
     /// Build an `ask` request.
     pub fn ask(id: impl Into<Value>, prompt: impl Into<String>) -> Self {
@@ -1092,6 +1110,18 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
                 .ok_or_else(|| RequestError::Invalid("remember_workspace requires path".into()))?
                 .to_string(),
         },
+        "forget_workspace" | "restore_workspace" => {
+            if obj.get("workspace").and_then(Value::as_str).is_none() {
+                return Err(RequestError::Invalid(format!(
+                    "{op_str} requires workspace"
+                )));
+            }
+            if op_str == "forget_workspace" {
+                Op::ForgetWorkspace
+            } else {
+                Op::RestoreWorkspace
+            }
+        }
         "ask" => {
             let prompt = obj
                 .get("prompt")
@@ -1596,6 +1626,16 @@ pub enum ServerMessage {
         id: Value,
         workspace: WorkspaceSummary,
     },
+    /// A workspace was closed and is no longer offered.
+    WorkspaceForgotten {
+        id: Value,
+        workspace: String,
+    },
+    /// A closed workspace is offered again.
+    WorkspaceRestored {
+        id: Value,
+        workspace: WorkspaceSummary,
+    },
     /// Sent when an `ask` begins; carries the server-assigned request id
     /// and the session handling the request.
     Ready {
@@ -1859,6 +1899,8 @@ impl ServerMessage {
             ServerMessage::Directories { .. } => "directories",
             ServerMessage::WorkspaceAdded { .. } => "workspace_added",
             ServerMessage::WorkspaceRemembered { .. } => "workspace_remembered",
+            ServerMessage::WorkspaceForgotten { .. } => "workspace_forgotten",
+            ServerMessage::WorkspaceRestored { .. } => "workspace_restored",
             ServerMessage::Ready { .. } => "ready",
             ServerMessage::Event { .. } => "event",
             ServerMessage::WorkflowProgress { .. } => "workflow_progress",
@@ -1907,6 +1949,8 @@ impl ServerMessage {
             ServerMessage::Directories { id, .. } => Some(id),
             ServerMessage::WorkspaceAdded { id, .. } => Some(id),
             ServerMessage::WorkspaceRemembered { id, .. } => Some(id),
+            ServerMessage::WorkspaceForgotten { id, .. }
+            | ServerMessage::WorkspaceRestored { id, .. } => Some(id),
             ServerMessage::Ready { id, .. }
             | ServerMessage::Pong { id }
             | ServerMessage::Plugin { id, .. }
@@ -2894,6 +2938,23 @@ mod tests {
             ClientRequest::remember_workspace("c", "/tmp/other").to_line(),
             r#"{"id":"c","op":"remember_workspace","path":"/tmp/other"}"#
         );
+        let forget =
+            parse_request(r#"{"id":"d","op":"forget_workspace","workspace":"runtime:/tmp"}"#)
+                .unwrap();
+        assert_eq!(forget.op, Op::ForgetWorkspace);
+        assert_eq!(forget.workspace.as_deref(), Some("runtime:/tmp"));
+        assert_eq!(
+            ClientRequest::forget_workspace("d", "runtime:/tmp").to_line(),
+            r#"{"id":"d","op":"forget_workspace","workspace":"runtime:/tmp"}"#
+        );
+        let restore =
+            parse_request(r#"{"id":"e","op":"restore_workspace","workspace":"cwd"}"#).unwrap();
+        assert_eq!(restore.op, Op::RestoreWorkspace);
+        assert_eq!(
+            ClientRequest::restore_workspace("e", "cwd").to_line(),
+            r#"{"id":"e","op":"restore_workspace","workspace":"cwd"}"#
+        );
+        assert!(parse_request(r#"{"id":"f","op":"forget_workspace"}"#).is_err());
     }
 
     #[test]
@@ -2968,6 +3029,30 @@ mod tests {
         let decoded: ServerMessage =
             serde_json::from_str(&serde_json::to_string(&remembered).unwrap()).unwrap();
         assert_eq!(decoded, remembered);
+
+        let forgotten = ServerMessage::WorkspaceForgotten {
+            id: Value::from(8),
+            workspace: "runtime:/work/other".into(),
+        };
+        assert_eq!(forgotten.kind(), "workspace_forgotten");
+        assert_eq!(forgotten.correlation_id(), Some(&Value::from(8)));
+        let decoded: ServerMessage =
+            serde_json::from_str(&serde_json::to_string(&forgotten).unwrap()).unwrap();
+        assert_eq!(decoded, forgotten);
+
+        let restored = ServerMessage::WorkspaceRestored {
+            id: Value::from(9),
+            workspace: WorkspaceSummary {
+                id: "runtime:/work/other".into(),
+                path: "/work/other".into(),
+                name: None,
+            },
+        };
+        assert_eq!(restored.kind(), "workspace_restored");
+        assert_eq!(restored.correlation_id(), Some(&Value::from(9)));
+        let decoded: ServerMessage =
+            serde_json::from_str(&serde_json::to_string(&restored).unwrap()).unwrap();
+        assert_eq!(decoded, restored);
 
         let dirs = ServerMessage::Directories {
             id: Value::from(6),

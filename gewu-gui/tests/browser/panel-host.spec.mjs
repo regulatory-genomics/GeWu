@@ -101,3 +101,32 @@ test('binds an opaque frame, streams native HTTP, restores state and revokes sta
     await expect.poll(async()=> (await page.request.get(asset)).status()).toBe(404);
   } finally { await fixture.close(); }
 });
+
+test('one plugin inventory request serves a session switch and its panel sync', async ({page})=>{
+  const fixture=await startFixture();
+  try {
+    await page.addInitScript(()=>{
+      const send=WebSocket.prototype.send;
+      window.__pluginLists=0;
+      WebSocket.prototype.send=function(data){
+        try {
+          const frame=JSON.parse(data);
+          if(frame.op==='plugin'&&frame.plugin?.action==='list') window.__pluginLists++;
+        } catch {}
+        return send.call(this,data);
+      };
+    });
+    await page.goto(fixture.url);
+    await expect(page.getByRole('textbox',{name:'Message'})).toBeEnabled();
+    await openPreview(page);
+    const first=await page.locator('.session-row.active [data-session-tab]').getAttribute('data-session-tab');
+    await page.locator('[data-session-new-workspace="other"]').click();
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+    await page.waitForTimeout(300);
+    await page.evaluate(()=>{ window.__pluginLists=0; });
+    await page.locator(`[data-session-tab="${first}"]`).click();
+    await expect(page.locator('[data-session-workspace-group="cwd"] .session-row.active')).toHaveCount(1);
+    await page.waitForTimeout(400);
+    expect(await page.evaluate(()=>window.__pluginLists)).toBe(1);
+  } finally { await fixture.close(); }
+});

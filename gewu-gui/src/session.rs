@@ -85,8 +85,9 @@ pub struct GuiSession {
     tools: Result<Vec<String>, String>,
     /// Working directory the upstream server's agent operates in.
     working_directory: Option<String>,
+    /// Workspaces the server still offers. Closing one drops it here and on
+    /// the server, so a reload does not bring it back.
     workspaces: Vec<WorkspaceSummary>,
-    closed_workspaces: BTreeSet<String>,
     expanded_dirs: BTreeSet<String>,
     file_cache: BTreeMap<String, Vec<gewu_protocol::FileEntry>>,
     /// Workflow run currently shown in the zoom panel, if any.
@@ -434,7 +435,6 @@ impl GuiSession {
             tools,
             working_directory,
             workspaces,
-            closed_workspaces: BTreeSet::new(),
             expanded_dirs: BTreeSet::new(),
             file_cache,
             zoom: None,
@@ -601,14 +601,6 @@ impl GuiSession {
         self.workspaces.iter().find(|workspace| workspace.id == id)
     }
 
-    fn visible_workspaces(&self) -> Vec<WorkspaceSummary> {
-        self.workspaces
-            .iter()
-            .filter(|root| !self.closed_workspaces.contains(&root.id))
-            .cloned()
-            .collect()
-    }
-
     fn active_root_path(&self) -> Option<String> {
         let tab = self.workspace.tab(self.workspace.active_id())?;
         self.workspace_root(&tab.workspace)
@@ -621,7 +613,7 @@ impl GuiSession {
         let latest = self.update.as_ref().map(|update| update.latest.to_string());
         view::session_sidebar_html_with_update(
             &self.workspace.infos(),
-            &self.visible_workspaces(),
+            &self.workspaces,
             self.workspace.active_id(),
             &self.version,
             latest.as_deref(),
@@ -1899,7 +1891,9 @@ impl GuiSession {
                 let client = self.client(tab).expect("ensured");
                 match client.switch_workspace(workspace.clone()).await {
                     Ok((session_id, workspace)) => {
-                        self.closed_workspaces.remove(&workspace.id);
+                        if !self.workspaces.iter().any(|root| root.id == workspace.id) {
+                            self.workspaces.push(workspace.clone());
+                        }
                         let tab_state = self.workspace.tab_mut(tab).expect("known tab");
                         tab_state.workspace = workspace.id;
                         tab_state.model.set_session(Some(session_id));
@@ -1994,7 +1988,6 @@ impl GuiSession {
                         name: None,
                     });
                 }
-                self.closed_workspaces.remove(&workspace);
                 let id = self.workspace.open_blank_in_workspace(workspace);
                 self.workspace.tab_mut(id).expect("just added").model_label =
                     self.model_label.clone();
@@ -2016,7 +2009,6 @@ impl GuiSession {
                 let client = self.client(tab).expect("ensured");
                 match client.add_workspace(path).await {
                     Ok((session_id, workspace)) => {
-                        self.closed_workspaces.remove(&workspace.id);
                         if !self.workspaces.iter().any(|root| root.id == workspace.id) {
                             self.workspaces.push(workspace.clone());
                         }
@@ -2224,8 +2216,22 @@ impl GuiSession {
                 };
                 self.workspace.switch_to_id(id);
                 self.ensure_history(id).await?;
-                self.closed_workspaces
-                    .remove(&self.workspace.tab(id).expect("known").workspace);
+                // The conversation may live in a workspace that was closed
+                // since; reopening it offers that workspace again.
+                let workspace = self.workspace.tab(id).expect("known").workspace.clone();
+                if !self.workspaces.iter().any(|root| root.id == workspace) {
+                    match self
+                        .admin_client()
+                        .await?
+                        .restore_workspace(workspace.clone())
+                        .await
+                    {
+                        Ok(summary) => self.workspaces.push(summary),
+                        Err(error) => {
+                            debug!("could not reopen workspace {workspace}: {error}");
+                        }
+                    }
+                }
                 self.refresh_tree_cache().await?;
                 self.send_active_full(sender).await?;
                 self.activate_active(sender).await?;
@@ -2388,6 +2394,24 @@ impl GuiSession {
                 .await?;
             }
             ClientMsg::CloseWorkspace { workspace } => {
+                // Close it on the server first, so reconnecting or reloading
+                // the window does not offer it again. A failure leaves every
+                // view and the catalog untouched.
+                match self.admin_client().await {
+                    Ok(admin) => {
+                        if let Err(error) = admin.forget_workspace(workspace.clone()).await {
+                            return self
+                                .send_error(sender, format!("could not close workspace: {error}"))
+                                .await;
+                        }
+                        self.workspaces.retain(|root| root.id != workspace);
+                    }
+                    Err(error) => {
+                        return self
+                            .send_error(sender, format!("could not close workspace: {error}"))
+                            .await;
+                    }
+                }
                 let active = self.workspace.active_id();
                 let ids: Vec<_> = self
                     .workspace
@@ -2412,8 +2436,7 @@ impl GuiSession {
                 {
                     self.close_zoom(sender).await?;
                 }
-                self.closed_workspaces.insert(workspace);
-                self.ensure_blank_tab();
+                self.ensure_blank_tab(None).await?;
                 if self.workspace.active_id() != active {
                     self.expanded_dirs.clear();
                     self.file_cache.clear();
@@ -2912,6 +2935,7 @@ impl GuiSession {
     /// release its connections, then drop the tab. The conversation stays on
     /// the server and can be reopened from History.
     async fn close_tab(&mut self, tab_id: u64) -> Result<()> {
+        let workspace = self.workspace.tab(tab_id).map(|tab| tab.workspace.clone());
         if let Some(owner) = self
             .workspace
             .tab(tab_id)
@@ -2930,13 +2954,13 @@ impl GuiSession {
             {
                 self.workspace.switch_to_id(parent);
             }
-            self.ensure_blank_tab();
+            self.ensure_blank_tab(workspace.as_deref()).await?;
             return Ok(());
         }
         self.stop_tab(tab_id).await?;
 
         self.workspace.close(tab_id);
-        self.ensure_blank_tab();
+        self.ensure_blank_tab(workspace.as_deref()).await?;
         Ok(())
     }
 
@@ -2944,6 +2968,7 @@ impl GuiSession {
     /// Subagent sessions it spawned go with it; a failed deletion keeps the tab
     /// open with a note instead of losing the view.
     async fn delete_session(&mut self, tab_id: u64) -> Result<()> {
+        let workspace = self.workspace.tab(tab_id).map(|tab| tab.workspace.clone());
         self.stop_tab(tab_id).await?;
 
         let session_id = self
@@ -2975,16 +3000,35 @@ impl GuiSession {
         }
 
         self.workspace.close(tab_id);
-        self.ensure_blank_tab();
+        self.ensure_blank_tab(workspace.as_deref()).await?;
         Ok(())
     }
 
-    fn ensure_blank_tab(&mut self) {
-        if self.workspace.is_empty() {
-            self.closed_workspaces.remove("cwd");
-            let id = self.workspace.open_blank();
-            self.workspace.tab_mut(id).expect("just added").model_label = self.model_label.clone();
+    /// Keep at least one view open, in a workspace the server still offers.
+    async fn ensure_blank_tab(&mut self, preferred: Option<&str>) -> Result<()> {
+        if !self.workspace.is_empty() {
+            return Ok(());
         }
+        let workspace = match preferred
+            .filter(|id| self.workspaces.iter().any(|root| root.id == *id))
+            .map(str::to_string)
+            .or_else(|| self.workspaces.first().map(|root| root.id.clone()))
+        {
+            Some(id) => id,
+            // Every workspace was closed: fall back to the server's working
+            // directory and offer it again, so the blank view is not stranded
+            // in a root the picker no longer lists.
+            None => {
+                match self.admin_client().await?.restore_workspace("cwd").await {
+                    Ok(workspace) => self.workspaces.push(workspace),
+                    Err(error) => debug!("could not reopen cwd: {error}"),
+                }
+                "cwd".into()
+            }
+        };
+        let id = self.workspace.open_blank_in_workspace(workspace);
+        self.workspace.tab_mut(id).expect("just added").model_label = self.model_label.clone();
+        Ok(())
     }
 
     async fn stop_tab(&mut self, tab_id: u64) -> Result<()> {

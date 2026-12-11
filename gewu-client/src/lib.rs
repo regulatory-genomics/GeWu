@@ -862,6 +862,29 @@ impl Client {
         }
     }
 
+    /// Close a workspace so it is no longer offered in the picker.
+    pub async fn forget_workspace(&self, workspace: impl Into<String>) -> Result<String> {
+        let request = ClientRequest::forget_workspace(self.next_correlation_id(), workspace);
+        match self.request(request).await? {
+            ServerMessage::WorkspaceForgotten { workspace, .. } => Ok(workspace),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "workspace_forgotten")),
+        }
+    }
+
+    /// Offer a closed workspace again.
+    pub async fn restore_workspace(
+        &self,
+        workspace: impl Into<String>,
+    ) -> Result<WorkspaceSummary> {
+        let request = ClientRequest::restore_workspace(self.next_correlation_id(), workspace);
+        match self.request(request).await? {
+            ServerMessage::WorkspaceRestored { workspace, .. } => Ok(workspace),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "workspace_restored")),
+        }
+    }
+
     /// The session's context usage against the agent's context window.
     ///
     /// Pass the session id to have the server create/load that session before

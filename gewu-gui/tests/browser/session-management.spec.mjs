@@ -63,6 +63,34 @@ test('Close survives reload without deleting history and reopens the same worksp
   } finally { await fixture.close(); }
 });
 
+test('closing a workspace keeps it closed across reloads until a session reopens it', async ({page}) => {
+  const fixture = await startFixture({disabled:true, titleModel:'off', respond:(_turn,res) => reply(res,'Normal answer')});
+  try {
+    await page.goto(fixture.url);
+    await page.locator('[data-session-new-workspace="other"]').click();
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+    await ask(page, 'Workspace to close');
+    const before = saved(fixture.home);
+    const other = page.locator('[data-session-workspace-group="other"]');
+    await page.locator('[data-session-workspace-menu="other"]').click();
+    await page.getByRole('menuitem', {name:'Close', exact:true}).click();
+    await expect(other).toHaveCount(0);
+    // The close is stored on the server, so a reload does not restore it.
+    await page.reload();
+    await expect(page.locator('#transcript')).toContainText('connected');
+    await expect(page.locator('[data-session-workspace-group="other"]')).toHaveCount(0);
+    await expect(page.locator('[data-session-workspace-group="cwd"]')).toHaveCount(1);
+    expect(saved(fixture.home)).toEqual(before);
+    // Reopening its conversation offers the workspace again.
+    await page.getByRole('button', {name:'Session history', exact:true}).click();
+    await page.locator(`[data-session-reopen="${before[0].session_id}"]`).click();
+    await expect(page.locator('#transcript')).toContainText('Workspace to close');
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+    await page.reload();
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row')).toHaveCount(1);
+  } finally { await fixture.close(); }
+});
+
 test('a new browser tab reopens the last window\'s tabs and workspaces', async ({page}) => {
   const fixture = await startFixture({disabled:true, titleModel:'off', respond:(_turn,res) => reply(res,'Normal answer')});
   try {

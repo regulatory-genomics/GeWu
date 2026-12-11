@@ -33,6 +33,7 @@ use std::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
+    time::SystemTime,
 };
 use stdio::{Adapter, Limits};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -63,6 +64,10 @@ pub struct PluginHost {
     configured_packages: BTreeMap<String, bool>,
     runtimes: RwLock<BTreeMap<String, runtime::RuntimeBundle>>,
     protected: std::collections::BTreeSet<String>,
+    /// The generation last loaded for each installed plugin. Reconciliation
+    /// compares this before re-reading a package, so switching sessions (which
+    /// lists plugins) does not revalidate unchanged generations.
+    loaded: RwLock<BTreeMap<String, LoadedGeneration>>,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -77,6 +82,47 @@ struct InstanceKey {
 struct Slot {
     instance: Option<Arc<Instance>>,
     blocked: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LoadedGeneration {
+    active: Option<state::GenerationState>,
+    manifest: Option<FileStamp>,
+    runtime: Option<FileStamp>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+fn loaded_generation(root: &Path, plugin: &state::PluginInstallState) -> LoadedGeneration {
+    let active = plugin
+        .active_generation
+        .as_ref()
+        .and_then(|release| plugin.generations.get(release))
+        .cloned();
+    let manifest = active.as_ref().and_then(|generation| {
+        file_stamp(&root.join(&generation.package_path).join("plugin.json"))
+    });
+    let runtime = active
+        .as_ref()
+        .and_then(|generation| generation.runtime_path.as_ref())
+        .and_then(|path| file_stamp(&root.join(path).join("runtime.json")));
+    LoadedGeneration {
+        active,
+        manifest,
+        runtime,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,6 +317,18 @@ impl PluginHost {
             .as_ref()
             .context("host has no installation root")?;
         let installation = state::StateStore::new(root).load()?;
+        self.refresh_installation_in(id, root, &installation)
+    }
+
+    fn refresh_installation_in(
+        &self,
+        id: &str,
+        root: &Path,
+        installation: &state::InstallationState,
+    ) -> Result<()> {
+        if self.protected.contains(id) {
+            return Ok(());
+        }
         let mut entries = self.entries.write().unwrap();
         if self.configured_packages.get(id) == Some(&true)
             && entries.get(id).is_some_and(|(entry, _)| {
@@ -285,8 +343,10 @@ impl PluginHost {
             entries.remove(id);
             self.runtimes.write().unwrap().remove(id);
             self.blocked.write().unwrap().remove(id);
+            self.loaded.write().unwrap().remove(id);
             return Ok(());
         };
+        let signature = loaded_generation(root, plugin_state);
         let mut entry = entries
             .get(id)
             .map(|(entry, _)| entry.clone())
@@ -336,12 +396,14 @@ impl PluginHost {
                 blocked.remove(id);
                 let enabled = entry.enabled;
                 entries.insert(id.into(), (entry, enabled.then_some(package)));
+                self.loaded.write().unwrap().insert(id.into(), signature);
                 Ok(())
             }
             Err(error) => {
                 runtimes.remove(id);
                 blocked.insert(id.into(), format!("{error:#}"));
                 entries.insert(id.into(), (entry, None));
+                self.loaded.write().unwrap().insert(id.into(), signature);
                 Err(error)
             }
         }
@@ -432,7 +494,9 @@ impl PluginHost {
         self.catalog_for(None)
     }
 
-    /// Re-read CLI installs on each list; an mtime cache can miss an in-flight install.
+    /// Re-read CLI installs on each list, but only reload a generation whose
+    /// state or manifest changed. Listing is the GUI's session-switch path, so
+    /// revalidating every unchanged package there would be needless work.
     pub(crate) fn reconcile_installed(&self) {
         if !self.persist {
             return;
@@ -443,17 +507,45 @@ impl PluginHost {
         let Ok(installed) = state::StateStore::new(root).load() else {
             return;
         };
-        let ids: HashSet<_> = installed
-            .plugins
-            .keys()
-            .cloned()
-            .chain(self.entries.read().unwrap().keys().cloned())
-            .collect();
-        for id in ids {
-            if let Err(error) = self.refresh_installation(&id) {
+        for (id, plugin_state) in &installed.plugins {
+            if self.protected.contains(id) || self.keeps_external_package(id, root) {
+                continue;
+            }
+            let signature = loaded_generation(root, plugin_state);
+            let unchanged = {
+                let loaded = self.loaded.read().unwrap();
+                loaded.get(id) == Some(&signature)
+            };
+            if unchanged {
+                continue;
+            }
+            if let Err(error) = self.refresh_installation_in(id, root, &installed) {
                 tracing::warn!(plugin = %id, %error, "could not load a newly installed generation");
             }
         }
+        let ids: Vec<_> = self.entries.read().unwrap().keys().cloned().collect();
+        for id in ids {
+            if installed.plugins.contains_key(&id) || self.protected.contains(&id) {
+                continue;
+            }
+            if let Err(error) = self.refresh_installation_in(&id, root, &installed) {
+                tracing::warn!(plugin = %id, %error, "could not load a newly installed generation");
+            }
+        }
+    }
+
+    fn keeps_external_package(&self, id: &str, root: &Path) -> bool {
+        self.configured_packages.get(id) == Some(&true)
+            && self
+                .entries
+                .read()
+                .unwrap()
+                .get(id)
+                .is_some_and(|(entry, _)| {
+                    !entry
+                        .package
+                        .starts_with(root.join("plugins").join(id).join("generations"))
+                })
     }
 
     fn catalog_for(&self, workspace: Option<&str>) -> Vec<Value> {
@@ -465,10 +557,13 @@ impl PluginHost {
                 // A globally disabled plugin keeps its manifest metadata so the
                 // UI can offer a session-only enable instead of guessing from an
                 // empty row. Reading is cheap and only happens while disabled.
-                let meta = package
-                    .clone()
-                    .or_else(|| Package::read(&entry.package).ok())
-                    .filter(|_| !blocked.contains_key(id));
+                let meta = if blocked.contains_key(id) {
+                    None
+                } else {
+                    package
+                        .clone()
+                        .or_else(|| Package::read(&entry.package).ok())
+                };
                 let settings = workspace.and_then(|id| entry.workspace_settings.get(id)).unwrap_or(&entry.settings);
                 let settings_error = meta.as_ref().and_then(|package| package.validate_settings(settings).err()).map(|error| error.to_string());
                 json!({

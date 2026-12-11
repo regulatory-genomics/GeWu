@@ -57,6 +57,16 @@ async fn a_cli_install_is_reconciled_by_the_next_list() {
         "non-persistent probes do not refresh installations"
     );
 
+    // An unchanged generation stays loaded: listing again must not re-run
+    // package validation. Removing the entry file only matters on reload.
+    std::fs::remove_file(package.join("adapter.py")).unwrap();
+    assert!(
+        host.catalog()
+            .iter()
+            .any(|entry| entry["id"] == "demo" && entry["enabled"] == true),
+        "an unchanged generation is served from the loaded package"
+    );
+
     // A partially written or invalid install must not destroy the live catalog.
     std::fs::write(&state_path, "{").unwrap();
     assert!(
@@ -69,5 +79,10 @@ async fn a_cli_install_is_reconciled_by_the_next_list() {
         host.catalog()
             .iter()
             .any(|entry| entry["id"] == "demo" && entry["version"] == "0.1.0")
+    );
+    std::fs::remove_file(state_path).unwrap();
+    assert!(
+        !host.catalog().iter().any(|entry| entry["id"] == "demo"),
+        "an uninstalled CLI plugin disappears from the next list"
     );
 }

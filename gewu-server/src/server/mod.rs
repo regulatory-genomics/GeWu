@@ -2205,6 +2205,14 @@ async fn handle_request(
         Op::RememberWorkspace { path } => workspaces::remember(state, request.id, &path)
             .await
             .map(Handled::Reply),
+        Op::ForgetWorkspace => workspaces::forget(state, request.id, request.workspace.as_deref())
+            .await
+            .map(Handled::Reply),
+        Op::RestoreWorkspace => {
+            workspaces::restore(state, request.id, request.workspace.as_deref())
+                .await
+                .map(Handled::Reply)
+        }
         Op::RenameWorkspace { name } => {
             workspaces::rename(state, request.id, request.workspace.as_deref(), &name)
                 .await
@@ -5998,6 +6006,118 @@ mod tests {
                 .await
                 .unwrap(),
             vec![(kept_id, kept_path.to_string_lossy().to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_workspaces_stay_out_of_info_until_restored() {
+        let cwd = tempfile::tempdir().unwrap();
+        let tachyon = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let runtime_path = runtime.path().canonicalize().unwrap();
+        let runtime_id = format!("runtime:{}", runtime_path.display());
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let mut state = server_state_with(TestLlm::plain());
+        {
+            let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+            bootstrap.pool = pool;
+            bootstrap.working_directory = cwd.path().to_string_lossy().to_string();
+            bootstrap.workspace_roots = Arc::new(BTreeMap::from([
+                ("cwd".into(), cwd.path().to_path_buf()),
+                ("tachyon".into(), tachyon.path().to_path_buf()),
+            ]));
+        }
+        gewu_storage::remember_workspace(
+            &state.bootstrap.pool,
+            &runtime_id,
+            &runtime_path.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+
+        let mut session = None;
+        let mut running = None;
+        for workspace in ["tachyon", runtime_id.as_str()] {
+            let reply = handle_request(
+                &state,
+                &mut session,
+                &mut running,
+                ClientRequest::forget_workspace(1, workspace),
+            )
+            .await
+            .unwrap();
+            match reply {
+                Handled::Reply(ServerMessage::WorkspaceForgotten {
+                    workspace: closed, ..
+                }) => {
+                    assert_eq!(closed, workspace)
+                }
+                _ => panic!("expected workspace_forgotten"),
+            }
+        }
+        // Closing a runtime root drops it from the picker even though its
+        // directory still exists.
+        assert!(
+            gewu_storage::known_workspaces(&state.bootstrap.pool)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let result = handle_request(&state, &mut session, &mut running, ClientRequest::info(1))
+            .await
+            .unwrap();
+        let workspaces = match result {
+            Handled::Reply(ServerMessage::Info { workspaces, .. }) => workspaces,
+            _ => panic!("expected info"),
+        };
+        assert_eq!(
+            workspaces
+                .iter()
+                .map(|workspace| workspace.id.as_str())
+                .collect::<Vec<_>>(),
+            ["cwd"]
+        );
+
+        // Reopening a conversation in a closed workspace offers it again.
+        for workspace in ["tachyon", runtime_id.as_str()] {
+            let reply = handle_request(
+                &state,
+                &mut session,
+                &mut running,
+                ClientRequest::restore_workspace(3, workspace),
+            )
+            .await
+            .unwrap();
+            match reply {
+                Handled::Reply(ServerMessage::WorkspaceRestored {
+                    workspace: restored,
+                    ..
+                }) => {
+                    assert_eq!(restored.id, workspace)
+                }
+                _ => panic!("expected workspace_restored"),
+            }
+        }
+        let result = handle_request(&state, &mut session, &mut running, ClientRequest::info(4))
+            .await
+            .unwrap();
+        let workspaces = match result {
+            Handled::Reply(ServerMessage::Info { workspaces, .. }) => workspaces,
+            _ => panic!("expected info"),
+        };
+        for id in ["cwd", "tachyon", runtime_id.as_str()] {
+            assert!(workspaces.iter().any(|workspace| workspace.id == id));
+        }
+        assert!(
+            gewu_storage::known_workspaces(&state.bootstrap.pool)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(id, _)| id == &runtime_id)
         );
     }
 

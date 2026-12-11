@@ -640,9 +640,11 @@ async fn ensure_workspace_roots(pool: &SqlitePool) -> Result<()> {
 /// Record a workspace the picker offered so it survives a server restart.
 ///
 /// Re-remembering a root keeps its original `added_ms`, so the picker order
-/// stays stable instead of reshuffling on every switch.
+/// stays stable instead of reshuffling on every switch. Re-opening a closed
+/// workspace clears its hidden flag.
 pub async fn remember_workspace(pool: &SqlitePool, workspace: &str, path: &str) -> Result<()> {
     ensure_workspace_roots(pool).await?;
+    ensure_hidden_workspaces(pool).await?;
     sqlx::query(
         "INSERT INTO workspace_roots(workspace_id, path, added_ms) VALUES (?, ?, ?)
         ON CONFLICT(workspace_id) DO UPDATE SET path = excluded.path",
@@ -652,6 +654,10 @@ pub async fn remember_workspace(pool: &SqlitePool, workspace: &str, path: &str) 
     .bind(now_ms())
     .execute(pool)
     .await?;
+    sqlx::query("DELETE FROM hidden_workspaces WHERE workspace_id = ?")
+        .bind(workspace)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -674,6 +680,47 @@ pub async fn forget_workspace(pool: &SqlitePool, workspace: &str) -> Result<()> 
         .execute(pool)
         .await?;
     Ok(())
+}
+
+async fn ensure_hidden_workspaces(pool: &SqlitePool) -> Result<()> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS hidden_workspaces(workspace_id TEXT PRIMARY KEY, hidden_ms INTEGER NOT NULL)").execute(pool).await?;
+    Ok(())
+}
+
+/// Keep a closed workspace out of the offered list until it is re-opened.
+///
+/// Configured roots live in the server's configuration and cannot be dropped,
+/// so a closed one is remembered here instead of being removed.
+pub async fn hide_workspace(pool: &SqlitePool, workspace: &str) -> Result<()> {
+    ensure_hidden_workspaces(pool).await?;
+    sqlx::query(
+        "INSERT INTO hidden_workspaces(workspace_id, hidden_ms) VALUES (?, ?)
+        ON CONFLICT(workspace_id) DO UPDATE SET hidden_ms = excluded.hidden_ms",
+    )
+    .bind(workspace)
+    .bind(now_ms())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Offer a closed workspace again.
+pub async fn unhide_workspace(pool: &SqlitePool, workspace: &str) -> Result<()> {
+    ensure_hidden_workspaces(pool).await?;
+    sqlx::query("DELETE FROM hidden_workspaces WHERE workspace_id = ?")
+        .bind(workspace)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Workspace ids the user closed, hidden from the picker.
+pub async fn hidden_workspaces(pool: &SqlitePool) -> Result<std::collections::BTreeSet<String>> {
+    ensure_hidden_workspaces(pool).await?;
+    let rows: Vec<String> = sqlx::query_scalar("SELECT workspace_id FROM hidden_workspaces")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Session reasoning-effort metadata. `None` means the model's configured
@@ -1439,6 +1486,30 @@ mod tests {
             known_workspaces(&pool).await?,
             vec![("runtime:/two".into(), "/two".into())]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closed_workspaces_stay_hidden_until_reopened() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        assert!(hidden_workspaces(&pool).await?.is_empty());
+        hide_workspace(&pool, "tachyon").await?;
+        hide_workspace(&pool, "runtime:/one").await?;
+        assert_eq!(
+            hidden_workspaces(&pool).await?,
+            ["runtime:/one", "tachyon"]
+                .map(str::to_string)
+                .into_iter()
+                .collect()
+        );
+        unhide_workspace(&pool, "tachyon").await?;
+        assert_eq!(
+            hidden_workspaces(&pool).await?,
+            ["runtime:/one".to_string()].into_iter().collect()
+        );
+        // Recording a root for the picker offers it again.
+        remember_workspace(&pool, "runtime:/one", "/one").await?;
+        assert!(hidden_workspaces(&pool).await?.is_empty());
         Ok(())
     }
 

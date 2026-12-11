@@ -228,6 +228,50 @@ pub(super) async fn remember(
     Ok(ServerMessage::WorkspaceRemembered { id, workspace })
 }
 
+/// Close a workspace: stop offering it until it is re-opened.
+pub(super) async fn forget(
+    state: &ServerState,
+    id: Value,
+    target: Option<&str>,
+) -> Result<ServerMessage, RequestError> {
+    let target = target
+        .ok_or_else(|| RequestError::Invalid("forget_workspace requires workspace".into()))?;
+    // Configured roots stay resolvable after being closed; they are only
+    // hidden from the offered list.
+    if !state.bootstrap.workspace_roots.contains_key(target) && !target.starts_with("runtime:") {
+        return Err(RequestError::Invalid(format!(
+            "unknown workspace '{target}'"
+        )));
+    }
+    gewu_storage::forget_workspace(&state.bootstrap.pool, target)
+        .await
+        .map_err(|e| RequestError::Failed(e.to_string()))?;
+    gewu_storage::hide_workspace(&state.bootstrap.pool, target)
+        .await
+        .map_err(|e| RequestError::Failed(e.to_string()))?;
+    Ok(ServerMessage::WorkspaceForgotten {
+        id,
+        workspace: target.to_string(),
+    })
+}
+
+/// Offer a closed workspace again.
+pub(super) async fn restore(
+    state: &ServerState,
+    id: Value,
+    target: Option<&str>,
+) -> Result<ServerMessage, RequestError> {
+    let target = target
+        .ok_or_else(|| RequestError::Invalid("restore_workspace requires workspace".into()))?;
+    let workspace = state
+        .workspace(target)
+        .map_err(|e| RequestError::Invalid(e.to_string()))?;
+    persist_runtime_workspace(state, &workspace)
+        .await
+        .map_err(|e| RequestError::Failed(e.to_string()))?;
+    Ok(ServerMessage::WorkspaceRestored { id, workspace })
+}
+
 pub(super) async fn rename(
     state: &ServerState,
     id: Value,
@@ -264,6 +308,8 @@ async fn persist_runtime_workspace(
         gewu_storage::remember_workspace(&state.bootstrap.pool, &workspace.id, &workspace.path)
             .await?;
     }
+    // Opening a closed workspace offers it again.
+    gewu_storage::unhide_workspace(&state.bootstrap.pool, &workspace.id).await?;
     Ok(())
 }
 
@@ -316,5 +362,11 @@ pub(super) async fn available(
             });
         }
     }
+    // A closed workspace stays out of the list, including ones with a stored
+    // label, until the user opens it again.
+    let hidden = gewu_storage::hidden_workspaces(&state.bootstrap.pool)
+        .await
+        .map_err(|e| RequestError::Failed(e.to_string()))?;
+    workspaces.retain(|workspace| !hidden.contains(&workspace.id));
     Ok(workspaces)
 }
