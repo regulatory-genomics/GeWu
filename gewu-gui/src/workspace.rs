@@ -53,6 +53,9 @@ pub struct Tab {
     /// A model, effort, or mode switch accepted during the running turn and
     /// applied when it ends.
     pub pending_selection: bool,
+    /// A turn finished while another view was active. The sidebar shows a
+    /// static "finished" dot until the session is opened.
+    pub completed: bool,
     /// Context usage `(used tokens, context limit)`.
     pub context: Option<(u64, u64)>,
     /// Whether `context.0` is anchored to a provider-reported prompt size
@@ -123,6 +126,7 @@ impl Tab {
             model_selector: None,
             reasoning_effort: None,
             pending_selection: false,
+            completed: false,
             context: None,
             measured: false,
             cache: None,
@@ -460,6 +464,7 @@ impl Tab {
             child_available: self.child_available(),
             task_profile: self.parent_session_id.as_ref().map(|_| self.agent.clone()),
             running_jobs: self.running_jobs(),
+            completed: self.completed,
             updated_at_ms: self.updated_at_ms,
         }
     }
@@ -584,6 +589,9 @@ impl Workspace {
     pub fn switch_to_id(&mut self, id: u64) -> bool {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
             self.active = pos;
+            // Opening the session acknowledges a completion the reader has
+            // now seen.
+            self.tabs[pos].completed = false;
             true
         } else {
             false

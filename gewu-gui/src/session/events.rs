@@ -489,6 +489,10 @@ pub(super) fn apply_tab_event(
                 tab.model.set_session(Some(session_id));
                 effects.terminal = true;
                 effects.update = TabUpdate::Full;
+                // A turn that ends while the reader is elsewhere leaves a
+                // static done marker on its row until the session is opened.
+                // The active view already shows the answer arrive.
+                tab.completed = !active;
             }
             Some(Ok(ServerMessage::Error { error, .. })) => {
                 effects.alert = Some(AlertEffect {
@@ -1042,5 +1046,57 @@ mod tests {
         let history = workspace.tab(tab_id).unwrap().child.as_ref().unwrap();
         assert!(!conn.observing && !history.connecting && history.error.is_some());
         assert!(effects.status_updated && effects.sidebar_updated && !effects.terminal);
+    }
+
+    #[test]
+    fn finished_turns_mark_inactive_rows_until_opened() {
+        let mut workspace = Workspace::new();
+        let other = workspace.open_blank();
+        let active = workspace.open_blank();
+        assert_eq!(workspace.active_id(), active);
+
+        let apply = |workspace: &mut Workspace, tab_id: u64, frame: ServerMessage| {
+            apply_tab_event(
+                workspace,
+                None,
+                &[],
+                None,
+                TabEvent {
+                    tab_id,
+                    frame: Some(Ok(frame)),
+                    source: TabSource::Observer,
+                },
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let result = |session_id: &str| ServerMessage::Result {
+            id: serde_json::Value::Null,
+            request_id: "request".into(),
+            session_id: session_id.into(),
+            response: "done".into(),
+        };
+
+        apply(&mut workspace, other, result("other"));
+        assert!(workspace.tab(other).unwrap().completed);
+        // The visible tab already shows the answer arrive.
+        apply(&mut workspace, active, result("active"));
+        assert!(!workspace.tab(active).unwrap().completed);
+
+        // Opening the session acknowledges the completion.
+        workspace.switch_to_id(other);
+        assert!(!workspace.tab(other).unwrap().completed);
+
+        // A failure is surfaced as an alert, not a done marker.
+        workspace.switch_to_id(active);
+        apply(
+            &mut workspace,
+            other,
+            ServerMessage::Error {
+                id: None,
+                error: "provider down".into(),
+            },
+        );
+        assert!(!workspace.tab(other).unwrap().completed);
     }
 }

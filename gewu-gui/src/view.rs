@@ -1436,6 +1436,19 @@ pub fn session_sidebar_html_with_update(
             } else {
                 String::new()
             };
+            // A finished turn the reader has not opened yet. Only when the
+            // row is otherwise quiet, so one row never carries two markers.
+            let completed =
+                if tab.completed && tab.id != active && !tab.busy && tab.running_jobs == 0 {
+                    " completed"
+                } else {
+                    ""
+                };
+            let done = if completed.is_empty() {
+                String::new()
+            } else {
+                "<span class=\"session-done\" role=\"img\" aria-label=\"finished\" title=\"Finished since you last opened this session\"></span>".to_string()
+            };
             let has_children =
                 tab.session_id.is_some() && (tab.has_children || !tab.children.is_empty());
             let children_id = format!("session-children-{}", tab.id);
@@ -1450,11 +1463,10 @@ pub fn session_sidebar_html_with_update(
             };
             let _ = write!(
                 out,
-                "<div class=\"session-row{active_class}{busy}{waiting}\">{children_toggle}<button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{}</button><button type=\"button\" class=\"session-menu-trigger\" data-session-menu=\"{}\" aria-haspopup=\"menu\" aria-controls=\"session-menu\" aria-expanded=\"false\" aria-label=\"Actions for {}\">⋯</button></div>",
+                "<div class=\"session-row{active_class}{busy}{waiting}{completed}\">{children_toggle}<button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{spinner}{done}</button><button type=\"button\" class=\"session-menu-trigger\" data-session-menu=\"{}\" aria-haspopup=\"menu\" aria-controls=\"session-menu\" aria-expanded=\"false\" aria-label=\"Actions for {}\">⋯</button></div>",
                 tab.id,
                 escape(&tab.label),
                 escape(&tab.label),
-                spinner,
                 tab.id,
                 escape(&tab.label),
             );
@@ -2413,6 +2425,88 @@ mod tests {
             3,
             "{html}"
         );
+    }
+
+    #[test]
+    fn completed_rows_mark_only_quiet_unopened_sessions() {
+        let html = session_sidebar_html_with_update(
+            &[
+                TabInfo {
+                    id: 1,
+                    label: "unopened".into(),
+                    session_id: Some("session-1".into()),
+                    workspace: "cwd".into(),
+                    completed: true,
+                    ..Default::default()
+                },
+                TabInfo {
+                    id: 2,
+                    label: "active".into(),
+                    session_id: Some("session-2".into()),
+                    workspace: "cwd".into(),
+                    completed: true,
+                    ..Default::default()
+                },
+                TabInfo {
+                    id: 3,
+                    label: "busy".into(),
+                    session_id: Some("session-3".into()),
+                    workspace: "cwd".into(),
+                    completed: true,
+                    busy: true,
+                    ..Default::default()
+                },
+                TabInfo {
+                    id: 4,
+                    label: "jobs".into(),
+                    session_id: Some("session-4".into()),
+                    workspace: "cwd".into(),
+                    completed: true,
+                    running_jobs: 1,
+                    ..Default::default()
+                },
+            ],
+            &[],
+            2,
+            "test",
+            None,
+        );
+        // Only the quiet row nobody is looking at carries the done dot.
+        assert_eq!(
+            html.matches("<span class=\"session-done\"").count(),
+            1,
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "class=\"session-row completed\"><button type=\"button\" class=\"session-select\" data-session-tab=\"1\""
+            ),
+            "{html}"
+        );
+        assert!(html.contains("aria-label=\"finished\""), "{html}");
+        assert!(
+            !html.contains("class=\"session-row active completed\""),
+            "{html}"
+        );
+        assert!(
+            !html.contains("class=\"session-row completed busy\""),
+            "{html}"
+        );
+
+        // Without the flag an idle row stays unmarked.
+        let html = session_sidebar_html_with_update(
+            &[TabInfo {
+                id: 5,
+                label: "seen".into(),
+                workspace: "cwd".into(),
+                ..Default::default()
+            }],
+            &[],
+            5,
+            "test",
+            None,
+        );
+        assert!(!html.contains("session-done"), "{html}");
     }
 
     #[test]

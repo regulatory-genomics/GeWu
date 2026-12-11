@@ -38,6 +38,10 @@ pub struct TabInfo {
     /// Background Bash jobs of this session that are still running.
     #[serde(default)]
     pub running_jobs: u32,
+    /// A turn finished while another view was active and this row has not
+    /// been opened since; the sidebar shows a static "finished" dot.
+    #[serde(default)]
+    pub completed: bool,
     #[serde(default)]
     pub updated_at_ms: i64,
 }

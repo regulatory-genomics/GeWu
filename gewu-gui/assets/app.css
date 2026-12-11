@@ -3277,6 +3277,16 @@ body {
   animation: pulse 2s ease-in-out infinite;
 }
 
+/* A finished turn the reader has not opened: flat green, no glow, so it
+   stays distinct from the running pulse even when motion is reduced. */
+.session-done {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--green);
+}
+
 .sidebar-head {
   display: flex;
   align-items: stretch;
