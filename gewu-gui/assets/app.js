@@ -27,6 +27,7 @@ import {mountChat} from '/chat-ui/chat.js';
     retry: document.getElementById("retry"),
     interrupt: document.getElementById("interrupt"),
     transcript: document.getElementById("transcript"),
+    scrollBottom: document.getElementById("scroll-bottom"),
     status: document.getElementById("status"),
     composer: document.getElementById("composer"),
     prompt: document.getElementById("prompt"),
@@ -1193,6 +1194,10 @@ import {mountChat} from '/chat-ui/chat.js';
     el.transcript.scrollTop = el.transcript.scrollHeight;
   }
 
+  function syncScrollCue() {
+    el.scrollBottom.hidden = nearBottom();
+  }
+
   // Stick-to-bottom: follow new content until the user scrolls away, and
   // resume when they return. Only real scroll events move the flag, so
   // content that grows without a scroll (tool output, late images) never
@@ -1201,11 +1206,21 @@ import {mountChat} from '/chat-ui/chat.js';
   el.transcript.addEventListener("scroll", () => {
     const wasStuck = state.stuck;
     state.stuck = nearBottom();
+    syncScrollCue();
     if (state.transcriptTab != null) {
       state.scrollTops.set(state.transcriptTab, el.transcript.scrollTop);
     }
     if (wasStuck !== state.stuck) syncFollow();
     maybeLoadEarlier();
+  });
+
+  el.scrollBottom.addEventListener("click", () => {
+    scrollToBottom();
+    state.stuck = true;
+    if (state.transcriptTab != null) {
+      state.scrollTops.set(state.transcriptTab, el.transcript.scrollTop);
+    }
+    syncFollow();
   });
 
   function setTranscript(html, forceScroll) {
@@ -1265,6 +1280,7 @@ import {mountChat} from '/chat-ui/chat.js';
 
   // Tell the server whether new output should evict old rendered blocks.
   function syncFollow() {
+    syncScrollCue();
     if (!state.connected || !state.ready) return;
     if (state.transcriptTab !== state.active) return;
     const following = state.stuck;
