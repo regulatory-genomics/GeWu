@@ -76,6 +76,12 @@ pub struct Tab {
     /// Steered messages displayed at submit time and not yet confirmed by
     /// the agent's `steered` event: `(text, block index)` in submit order.
     pub pending_steers: Vec<(String, usize)>,
+    /// The next authoritative snapshot may omit a prompt the server dropped
+    /// (interrupt or failed turn); recover it into the composer once.
+    pub recovery_expected: bool,
+    /// Block indices of pending steers already restored from the terminal
+    /// event, so the following snapshot does not restore them twice.
+    pub recovered_steer_blocks: Vec<usize>,
     /// Latest live workflow-run state pushed by the server, keyed by run_id.
     /// Survives transcript rebuilds so cards keep their graphs.
     pub workflows: BTreeMap<String, WfSnapshot>,
@@ -135,6 +141,8 @@ impl Tab {
             expanded_outputs: HashSet::new(),
             expanded_thoughts: HashSet::new(),
             pending_steers: Vec::new(),
+            recovery_expected: false,
+            recovered_steer_blocks: Vec::new(),
             workflows: BTreeMap::new(),
             bash_jobs: BTreeMap::new(),
             transcript_start: 0,

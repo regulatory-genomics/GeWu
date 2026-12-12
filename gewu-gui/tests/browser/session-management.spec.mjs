@@ -399,16 +399,58 @@ test('reverting a prompt that carries an attachment keeps the earlier turns', as
       ]},
     ]);
     await page.goto(fixture.url);
-    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    const prompt = page.getByRole('textbox', {name:'Message', exact:true});
+    await expect(prompt).toBeEnabled();
     await expect(page.locator('.block.user')).toHaveCount(2);
 
+    // Reverting must keep any draft the composer already holds, below the
+    // message it hands back for editing.
+    await prompt.fill('Keep my draft');
     await page.locator('.block.user .message-menu-trigger').nth(1).click();
     await page.getByRole('menuitem', {name:'Revert chat', exact:true}).click();
 
     await expect(page.locator('.block.user')).toHaveCount(1);
     await expect(page.locator('#transcript')).toContainText('Keep the opening prompt');
     await expect(page.locator('#transcript')).not.toContainText('Drop the attached figure');
+    await expect(prompt).toHaveValue('Drop the attached figure\n\nKeep my draft');
   } finally { await fixture.close(); }
+});
+
+test('stopping before any output returns the prompt and queued messages to the composer', async ({page}) => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let turns = 0;
+  const fixture = await startFixture({disabled:true, async respond(_turn, res) {
+    turns++;
+    if (turns === 1) {
+      await gate;
+      // The interrupted ask may already have been aborted; do not write to
+      // a destroyed response from the fixture proxy.
+      if (!res.destroyed && !res.writableEnded) reply(res, 'Answer after release');
+      return;
+    }
+    reply(res, 'Follow-up answer');
+  }});
+  try {
+    await page.goto(fixture.url);
+    const prompt = page.getByRole('textbox', {name:'Message', exact:true});
+    await expect(page.locator('#transcript')).toContainText('connected');
+
+    await prompt.fill('Canceled prompt');
+    await prompt.press('Enter');
+    await expect(page.locator('.block.user')).toContainText('Canceled prompt');
+
+    // A second submit while the turn runs is queued until ingestion.
+    await prompt.fill('Queued prompt');
+    await prompt.press('Enter');
+    await expect(page.locator('.queue-status')).toBeVisible();
+
+    await page.getByRole('button', {name:'Interrupt', exact:true}).click();
+
+    // Both prompts come back above the empty draft, in transcript order.
+    await expect(prompt).toHaveValue('Canceled prompt\n\nQueued prompt');
+    await expect(page.locator('.block.user')).toHaveCount(0);
+  } finally { release(); await fixture.close(); }
 });
 
 test('large remembered view sets survive reload without putting state in the socket URL', async ({page}) => {

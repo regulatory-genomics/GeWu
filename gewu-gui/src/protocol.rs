@@ -408,6 +408,12 @@ pub enum ServerMsg {
     Status {
         html: String,
     },
+    /// Prepend text to a tab's composer draft: a prompt the user cancelled
+    /// (interrupt or failed turn) or reverted and may want to edit and resend.
+    ComposerDraft {
+        tab: u64,
+        text: String,
+    },
     /// An error to surface in the floating alert box. `key` makes repeats
     /// of the same failure update one entry in place instead of stacking;
     /// connection-level rejections before a session exists are unkeyed.
@@ -714,6 +720,15 @@ mod tests {
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["type"], "transcript_prepend");
         assert_eq!(json["html"], "<div class=\"block\"></div>");
+
+        let msg = ServerMsg::ComposerDraft {
+            tab: 3,
+            text: "retry this".to_string(),
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["type"], "composer_draft");
+        assert_eq!(json["tab"], 3);
+        assert_eq!(json["text"], "retry this");
 
         // Keyed errors carry their dedup key; unkeyed ones omit the field.
         let msg = ServerMsg::Error {

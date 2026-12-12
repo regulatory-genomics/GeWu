@@ -1090,6 +1090,9 @@ import {mountChat} from '/chat-ui/chat.js';
       case "close_workflow_zoom":
         hideWorkflowZoom();
         break;
+      case "composer_draft":
+        restoreComposerDraft(message.tab, message.text);
+        break;
       default:
         break;
     }
@@ -1546,6 +1549,29 @@ import {mountChat} from '/chat-ui/chat.js';
   function autosize() {
     el.prompt.style.height = "auto";
     el.prompt.style.height = `${Math.min(el.prompt.scrollHeight, 220)}px`;
+  }
+
+  // Put a canceled or reverted prompt back above whatever draft remains:
+  // the restored text is the next thing to edit, so it goes first.
+  function restoreComposerDraft(tab, text) {
+    const value = String(text ?? "").replace(/\s+$/, "");
+    if (!value) return;
+    if (tab === state.active) {
+      el.prompt.value = el.prompt.value ? `${value}\n\n${el.prompt.value}` : value;
+      state.revisions.set(tab, (state.revisions.get(tab) || 0) + 1);
+      autosize();
+      el.prompt.focus();
+      el.prompt.setSelectionRange(value.length, value.length);
+      return;
+    }
+    const draft = state.drafts.get(tab) || {
+      text: "", start: 0, end: 0, attachments: [],
+      revision: state.revisions.get(tab) || 0,
+    };
+    draft.text = draft.text ? `${value}\n\n${draft.text}` : value;
+    draft.start = draft.end = value.length;
+    draft.revision = (draft.revision || 0) + 1;
+    state.drafts.set(tab, draft);
   }
 
   function submitPrompt(text) {

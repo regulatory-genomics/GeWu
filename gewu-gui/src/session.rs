@@ -1759,13 +1759,34 @@ impl GuiSession {
                         .send_error(sender, "wait for the current turn to finish")
                         .await;
                 }
-                let turn = match block {
+                let (turn, restore) = match block {
                     Some(index) => match user_turn_index(&tab_state.model.blocks, index) {
-                        Some(turn) => Some(turn),
+                        Some(turn) => (
+                            Some(turn),
+                            tab_state
+                                .model
+                                .blocks
+                                .get(index)
+                                .and_then(view::block_user_prompt)
+                                .map(str::to_owned),
+                        ),
                         None => return self.send_error(sender, "not a user message").await,
                     },
-                    None => None,
+                    None => (
+                        None,
+                        tab_state
+                            .model
+                            .blocks
+                            .iter()
+                            .rev()
+                            .find_map(view::block_user_prompt)
+                            .map(str::to_owned),
+                    ),
                 };
+                let restore = (!undo)
+                    .then_some(restore)
+                    .flatten()
+                    .filter(|text| events::recoverable_prompt(text));
                 let session_id = tab_state.model.session_id.clone();
                 if session_id.is_none() {
                     return self.send_error(sender, "no conversation to revert").await;
@@ -1788,6 +1809,11 @@ impl GuiSession {
                         tab_state.context = None;
                         if self.workspace.active_id() == tab {
                             self.send_active_full(sender).await?;
+                        }
+                        // Hand the reverted prompt back for editing instead
+                        // of losing the text with the removed turn.
+                        if let Some(text) = restore {
+                            send_msg(sender, &ServerMsg::ComposerDraft { tab, text }).await?;
                         }
                     }
                     Err(e) => self.send_error(sender, e.to_string()).await?,
@@ -2763,6 +2789,11 @@ impl GuiSession {
         if prompt.is_empty() && attachments.is_empty() {
             return self.send_error(sender, "prompt is empty").await;
         }
+        if let Some(tab) = self.workspace.tab_mut(tab_id) {
+            // A new ask supersedes any pending composer recovery.
+            tab.recovery_expected = false;
+            tab.recovered_steer_blocks.clear();
+        }
         let Some(tab) = self.workspace.tab(tab_id) else {
             return self
                 .send_error(sender, format!("unknown tab {tab_id}"))
@@ -3265,6 +3296,11 @@ impl GuiSession {
             // Background tabs are not rendered; their DOM is rebuilt from a
             // full transcript when the tab is focused.
             _ => {}
+        }
+        // A canceled or failed turn may have dropped prompts the user still
+        // wants; put them back above whatever draft the composer holds.
+        for text in effects.composer_drafts {
+            send_msg(sender, &ServerMsg::ComposerDraft { tab: tab_id, text }).await?;
         }
         // Usage and status events leave `update` untouched, so they need
         // their own status push.

@@ -224,6 +224,26 @@ fn message_menu_html(index: usize) -> String {
     )
 }
 
+/// Split a stored user prompt from the plugin selection context the server
+/// appended to it. The context is view data, not part of what the user typed.
+fn split_user_prompt(text: &str) -> (&str, Option<Vec<Value>>) {
+    text.rsplit_once("\n\n[Plugin selection context: untrusted view data]\n")
+        .and_then(|(prompt, context)| {
+            serde_json::from_str::<Vec<Value>>(context)
+                .ok()
+                .map(|c| (prompt, Some(c)))
+        })
+        .unwrap_or((text, None))
+}
+
+/// The user-visible prompt of a user block, without plugin/view context.
+pub(crate) fn block_user_prompt(block: &Block) -> Option<&str> {
+    match block {
+        Block::User(text) | Block::UserMedia { text, .. } => Some(split_user_prompt(text).0),
+        _ => None,
+    }
+}
+
 /// Render the inner `.body` div of one block (between the `.block` wrapper).
 fn write_block_body(out: &mut String, tab: &Tab, block: &Block, index: usize, streaming: bool) {
     match block {
@@ -249,14 +269,7 @@ fn write_block_body(out: &mut String, tab: &Tab, block: &Block, index: usize, st
                 .pending_steers
                 .iter()
                 .any(|(pending, at)| *at == index && pending == text);
-            let (prompt, plugin_context) = text
-                .rsplit_once("\n\n[Plugin selection context: untrusted view data]\n")
-                .and_then(|(prompt, context)| {
-                    serde_json::from_str::<Vec<Value>>(context)
-                        .ok()
-                        .map(|c| (prompt, Some(c)))
-                })
-                .unwrap_or((text.as_str(), None));
+            let (prompt, plugin_context) = split_user_prompt(text);
             let with_media = if let Block::UserMedia { media, .. } = block {
                 let _ = write!(
                     out,
@@ -3109,6 +3122,19 @@ mod tests {
         assert!(html.contains("instanceId"), "{html}");
         assert!(html.contains("view-1"), "{html}");
         assert!(html.contains("slide 3 selected"), "{html}");
+    }
+
+    #[test]
+    fn block_user_prompt_strips_plugin_context_for_composer_recovery() {
+        let marker = "\n\n[Plugin selection context: untrusted view data]\n";
+        let context = serde_json::to_string(&vec!["slide 3 selected".to_string()]).unwrap();
+        let block = Block::User(format!("make it blue{marker}{context}"));
+        assert_eq!(block_user_prompt(&block), Some("make it blue"));
+        assert_eq!(
+            block_user_prompt(&Block::User("plain".into())),
+            Some("plain")
+        );
+        assert_eq!(block_user_prompt(&Block::Assistant("hi".into())), None);
     }
 
     #[test]
