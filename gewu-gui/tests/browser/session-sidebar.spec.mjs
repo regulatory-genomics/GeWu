@@ -65,24 +65,22 @@ test('all windows reorder an accepted request before its response finishes', asy
   const other = await context.newPage();
   const labels = browser => browser.locator('[data-session-workspace-group="cwd"] .session-label');
   try {
-    for (const browser of [page, other]) {
-      if (browser === other) {
-        // Each window starts its own views here so both exercise History.
-        const endpoint = await page.evaluate(async () => (await (await fetch('/api/config')).json()).server);
-        await page.evaluate(key => localStorage.removeItem(key), `gewu-last-views.v2:${endpoint}`);
-      }
-      await browser.goto(fixture.url);
-      await expect(browser.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
-      await browser.getByRole('button', {name:'Session history', exact:true}).click();
-      const dialog = browser.getByRole('dialog', {name:'Session history', exact:true});
-      await expect(dialog).toBeVisible();
-      await expect(dialog.locator('[data-session-reopen="older"]')).toHaveCount(1);
-      await expect(dialog.locator('[data-session-reopen="newer"]')).toHaveCount(0);
-      await expect(dialog.locator('[data-session-reopen="older"]')).toContainText('cwd');
-      await browser.locator('[data-session-reopen="older"]').click();
-      await expect(labels(browser)).toHaveText(['newer', 'older']);
-      await expect(browser.locator('.session-row.busy')).toHaveCount(0);
-    }
+    await page.goto(fixture.url);
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await page.getByRole('button', {name:'Session history', exact:true}).click();
+    const dialog = page.getByRole('dialog', {name:'Session history', exact:true});
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator('[data-session-reopen="older"]')).toHaveCount(1);
+    await expect(dialog.locator('[data-session-reopen="newer"]')).toHaveCount(0);
+    await expect(dialog.locator('[data-session-reopen="older"]')).toContainText('cwd');
+    await page.locator('[data-session-reopen="older"]').click();
+    await expect(labels(page)).toHaveText(['newer', 'older']);
+    await expect(page.locator('.session-row.busy')).toHaveCount(0);
+
+    // The other window adopts the shared views instead of opening its own.
+    await other.goto(fixture.url);
+    await expect(other.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await expect(labels(other)).toHaveText(['newer', 'older']);
     await page.locator('.session-select').filter({hasText:'older'}).click();
     await expect(page.locator('.session-row.active .session-label')).toHaveText('older');
     const prompt = page.getByRole('textbox', {name:'Message', exact:true});

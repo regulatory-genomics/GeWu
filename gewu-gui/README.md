@@ -91,10 +91,15 @@ On startup the GUI opens **every stored session** in the left sidebar, grouped
 by workspace, and focuses the newest. Titles come from the first user prompt,
 falling back to the short session id or `new`. Each session has its own
 upstream connection, so an ask can keep streaming while you work in another.
-Open tabs and their workspaces are remembered: a reload restores the same
-window, and a new browser tab or window reopens the last set any window left
-behind. Windows keep independent live views; the last change wins for the
-snapshot used on the next launch.
+Open tabs and their workspaces are shared live: opening or closing a view in
+one window updates every other window connected to the same GUI, and closing a
+view everywhere also stops its running turn. Only the set is shared; each
+window keeps its own focused tab, draft, and scroll position. A view with no
+conversation yet (a `new` tab) is a draft in the window that opened it, and
+joins the shared set with its first message. The set is remembered across
+reloads and GUI restarts in `~/.gewu/gui-views.json` (per upstream server), so
+a fresh window reopens the same views. A first run with no remembered set
+adopts the views the connecting window had open.
 **Open workspace** at the top of the left sidebar opens the workspace picker;
 choosing a directory starts a fresh session there and remembers the folder, so
 the picker offers it again after a restart. A remembered folder whose

@@ -1210,6 +1210,7 @@ dependencies = [
  "axum",
  "base64",
  "clap",
+ "dirs",
  "futures",
  "gewu-chat-ui",
  "gewu-client",

@@ -28,7 +28,8 @@ use tracing::{info, warn};
 use crate::cli::Endpoint;
 use crate::download::DownloadTickets;
 use crate::protocol::{ClientMsg, OpenViews, ServerMsg};
-use crate::session::GuiSession;
+use crate::session::{GuiSession, SessionServices};
+use crate::shared_views::SharedViews;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
@@ -90,6 +91,8 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     /// Short-lived download tickets minted by browser sessions.
     pub downloads: Arc<DownloadTickets>,
+    /// Open views every browser shares, and where they are persisted.
+    pub views: Arc<SharedViews>,
 }
 
 /// Serve the GUI until the listener fails.
@@ -379,10 +382,13 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     match GuiSession::new(
         &state.endpoint,
         state.server_token.as_deref(),
-        &state.version,
-        state.updates.clone(),
-        state.downloads.clone(),
-        state.apps.clone(),
+        SessionServices {
+            version: state.version.clone(),
+            updates: state.updates.clone(),
+            downloads: state.downloads.clone(),
+            apps: state.apps.clone(),
+            shared: state.views.clone(),
+        },
         views,
     )
     .await
@@ -509,6 +515,7 @@ mod tests {
             server_http: "http://127.0.0.1:8422".to_string(),
             http_client: reqwest::Client::new(),
             downloads: Arc::new(DownloadTickets::default()),
+            views: Arc::new(SharedViews::ephemeral("127.0.0.1:8421")),
         }
     }
 
@@ -1619,6 +1626,251 @@ mod tests {
         })
         .await
         .expect("workspace close must not use the forbidden delete_session operation");
+    }
+
+    /// A fake upstream that keeps `sess-1` in its store, so another browser
+    /// can open the view by id.
+    async fn spawn_saved_upstream() -> (
+        std::net::SocketAddr,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let (ops, rx) = tokio::sync::mpsc::unbounded_channel();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let history = Arc::new(std::sync::Mutex::new(None));
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_fake_connection(
+                    stream,
+                    ops.clone(),
+                    None,
+                    true,
+                    history.clone(),
+                ));
+            }
+        });
+        (addr, rx)
+    }
+
+    /// Poll the shared set until `done` accepts it.
+    async fn settled_views(
+        shared: &SharedViews,
+        done: impl Fn(&[crate::protocol::OpenView]) -> bool,
+    ) -> Vec<crate::protocol::OpenView> {
+        for _ in 0..200 {
+            let (_, views) = shared.snapshot();
+            if done(&views) {
+                return views;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("shared views did not settle: {:?}", shared.snapshot().1);
+    }
+
+    #[tokio::test]
+    async fn open_views_are_shared_and_closed_everywhere() {
+        timeout(Duration::from_secs(10), async {
+            let (upstream, mut ops) = spawn_saved_upstream().await;
+            let state = AppState {
+                endpoint: Endpoint::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: upstream.port(),
+                },
+                ..test_state(None)
+            };
+            let shared = Arc::clone(&state.views);
+            let addr = spawn_gui(state).await;
+
+            // The first window opens a session; its blank draft stays local.
+            let mut first = connect_gui(addr, json!({"tabs":[],"active":0})).await;
+            let snapshot = next_json(&mut first).await;
+            assert_eq!(snapshot["type"], "snapshot");
+
+            // A blank draft is not shared until it holds a conversation.
+            first
+                .send(WsMessage::text(
+                    json!({"op":"create_tab","workspace":"tfseq","path":"/alias/TFSeq"})
+                        .to_string(),
+                ))
+                .await
+                .unwrap();
+            let tab = loop {
+                let value = next_json(&mut first).await;
+                if value["type"] == "tabs" {
+                    break value["active"].as_u64().unwrap();
+                }
+            };
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                shared.snapshot().1.is_empty(),
+                "a blank draft stays in its window"
+            );
+
+            first
+                .send(WsMessage::text(
+                    json!({"op":"ask","tab":tab,"prompt":"hello"}).to_string(),
+                ))
+                .await
+                .unwrap();
+            settled_views(&shared, |views| {
+                views.len() == 1 && views[0].session_id.as_deref() == Some("sess-1")
+            })
+            .await;
+
+            // A second window adopts the shared view and keeps its own focus.
+            let mut second = connect_gui(addr, Value::Null).await;
+            let snapshot = next_json(&mut second).await;
+            assert_eq!(snapshot["type"], "snapshot");
+            let tabs = snapshot["tabs"].as_array().unwrap();
+            assert_eq!(tabs.len(), 1, "{snapshot}");
+            assert_eq!(tabs[0]["session_id"], "sess-1");
+            assert_eq!(snapshot["active"], tabs[0]["id"]);
+
+            // Closing in the first window closes the view in the second and
+            // stops the session exactly once.
+            first
+                .send(WsMessage::text(
+                    json!({"op":"close_tab","tab":tab}).to_string(),
+                ))
+                .await
+                .unwrap();
+            settled_views(&shared, |views| views.is_empty()).await;
+            // Startup frames may still be in flight, so wait for the update
+            // instead of reading exactly one. The replacement is a draft: the
+            // file tree refresh gives it a session, but it stays local.
+            loop {
+                let value = next_json(&mut second).await;
+                if value["type"] == "tabs"
+                    && value["tabs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|tab| tab["local"] == true)
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(shared.snapshot().1.is_empty(), "a closed view stays closed");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut stops = 0;
+            while let Ok(op) = ops.try_recv() {
+                if op == "close_session" {
+                    stops += 1;
+                }
+            }
+            assert_eq!(stops, 1, "only the closing window stops the session");
+            first.close(None).await.unwrap();
+            second.close(None).await.unwrap();
+        })
+        .await
+        .expect("shared views must reach both windows");
+    }
+
+    #[tokio::test]
+    async fn a_shared_view_this_window_cannot_open_is_not_dropped() {
+        timeout(Duration::from_secs(10), async {
+            let upstream = spawn_fake_upstream().await;
+            let shared = Arc::new(SharedViews::ephemeral("test-endpoint"));
+            shared.publish(vec![crate::protocol::OpenView {
+                session_id: Some("gone".into()),
+                workspace: "cwd".into(),
+                parent_session_id: None,
+                local: false,
+            }]);
+            let state = AppState {
+                endpoint: Endpoint::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: upstream.port(),
+                },
+                views: Arc::clone(&shared),
+                ..test_state(None)
+            };
+            let addr = spawn_gui(state).await;
+            let mut socket = connect_gui(addr, Value::Null).await;
+            let snapshot = next_json(&mut socket).await;
+            assert_eq!(snapshot["type"], "snapshot");
+            // The session is gone, so this window shows a blank view instead.
+            assert_eq!(snapshot["tabs"].as_array().unwrap().len(), 1);
+            assert!(snapshot["tabs"][0]["session_id"].is_null());
+
+            // A local change must not close the view for the other windows.
+            socket
+                .send(WsMessage::text(
+                    json!({"op":"create_tab","workspace":"cwd","path":"/tmp/fake"}).to_string(),
+                ))
+                .await
+                .unwrap();
+            loop {
+                let value = next_json(&mut socket).await;
+                if value["type"] == "tabs" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                shared
+                    .snapshot()
+                    .1
+                    .iter()
+                    .any(|view| view.session_id.as_deref() == Some("gone")),
+                "a view this window cannot open must stay shared"
+            );
+            socket.close(None).await.unwrap();
+        })
+        .await
+        .expect("an unopenable shared view must survive");
+    }
+
+    #[tokio::test]
+    async fn shared_views_survive_a_gui_restart() {
+        timeout(Duration::from_secs(10), async {
+            let (upstream, _ops) = spawn_saved_upstream().await;
+            let endpoint = Endpoint::Tcp {
+                host: "127.0.0.1".into(),
+                port: upstream.port(),
+            };
+            let path = std::env::temp_dir()
+                .join(format!("gewu-gui-views-{}", uuid::Uuid::new_v4()))
+                .join("gui-views.json");
+            let views = Arc::new(SharedViews::at(Some(path.clone()), "test-endpoint"));
+            let addr = spawn_gui(AppState {
+                endpoint: endpoint.clone(),
+                views: Arc::clone(&views),
+                ..test_state(None)
+            })
+            .await;
+            let mut first = connect_gui(addr, json!({"tabs":[],"active":0})).await;
+            let snapshot = next_json(&mut first).await;
+            let tab = snapshot["active"].as_u64().unwrap();
+            first
+                .send(WsMessage::text(
+                    json!({"op":"ask","tab":tab,"prompt":"remember me"}).to_string(),
+                ))
+                .await
+                .unwrap();
+            settled_views(&views, |views| !views.is_empty()).await;
+            first.close(None).await.unwrap();
+
+            // A fresh GUI reads the same file: the view is back even though
+            // this browser remembers nothing.
+            let reopened = Arc::new(SharedViews::at(Some(path), "test-endpoint"));
+            let addr = spawn_gui(AppState {
+                endpoint,
+                views: Arc::clone(&reopened),
+                ..test_state(None)
+            })
+            .await;
+            let mut second = connect_gui(addr, Value::Null).await;
+            let snapshot = next_json(&mut second).await;
+            assert_eq!(snapshot["type"], "snapshot");
+            let tabs = snapshot["tabs"].as_array().unwrap();
+            assert_eq!(tabs.len(), 1, "{snapshot}");
+            assert_eq!(tabs[0]["session_id"], "sess-1");
+            second.close(None).await.unwrap();
+        })
+        .await
+        .expect("a restart must restore the shared views");
     }
 
     #[tokio::test]

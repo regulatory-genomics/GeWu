@@ -198,6 +198,47 @@ test('reload restores the active view and a new browser tab keeps it', async ({p
   } finally { await fixture.close(); }
 });
 
+test('open views are shared live between windows', async ({page, context}) => {
+  const fixture = await startFixture({disabled:true, titleModel:'off', respond:(_turn,res) => reply(res,'Normal answer')});
+  try {
+    await page.goto(fixture.url);
+    await ask(page, 'Shared conversation');
+    const id = saved(fixture.home).at(-1).session_id;
+    const other = await context.newPage();
+    try {
+      // A window that remembers nothing adopts the shared view.
+      await other.goto(fixture.url);
+      await expect(other.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+      await expect(other.locator('#transcript')).toContainText('Shared conversation');
+
+      // Closing it here closes it in the first window too.
+      await closeSession(other, '.session-row.active');
+      await expect(other.locator('#transcript')).not.toContainText('Shared conversation');
+      await expect(page.locator('#transcript')).not.toContainText('Shared conversation');
+
+      // Reopening from History in either window reopens it in both.
+      await expect(other.getByRole('button', {name:'Session history', exact:true})).toBeEnabled();
+      await expect(page.getByRole('button', {name:'Session history', exact:true})).toBeEnabled();
+      await other.getByRole('button', {name:'Session history', exact:true}).click();
+      await other.locator(`[data-session-reopen="${id}"]`).click();
+      await expect(other.locator('#transcript')).toContainText('Shared conversation');
+      await expect(page.locator('#transcript')).toContainText('Shared conversation');
+
+      // A blank draft belongs to one window, is not shared, and survives that
+      // window's reload even though the shared set is in charge.
+      await page.locator('[data-session-new-workspace="other"]').click();
+      await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+      await expect(other.locator('[data-session-workspace-group="other"] .session-row')).toHaveCount(0);
+      await page.reload();
+      await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+      await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+      await expect(page.locator('#transcript')).not.toContainText('Shared conversation');
+      // The shared session view plus this window's two drafts.
+      await expect(page.locator('[data-session-tab]')).toHaveCount(3);
+    } finally { await other.close(); }
+  } finally { await fixture.close(); }
+});
+
 test('closing an unread restored view still stops its running turn', async ({page}) => {
   let release;
   const fixture = await startFixture({disabled:true, titleModel:'off', respond(turn,res) {

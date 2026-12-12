@@ -446,7 +446,8 @@ import {mountChat} from '/chat-ui/chat.js';
         && Number.isSafeInteger(saved.active) && saved.active >= 0
         && saved.tabs.every(tab => tab && typeof tab.workspace === "string"
           && (tab.session_id === null || typeof tab.session_id === "string")
-          && (tab.parent_session_id == null || typeof tab.parent_session_id === "string"))) return saved;
+          && (tab.parent_session_id == null || typeof tab.parent_session_id === "string")
+          && (tab.local == null || typeof tab.local === "boolean"))) return saved;
     return null;
   }
 
@@ -755,6 +756,8 @@ import {mountChat} from '/chat-ui/chat.js';
         session_id: tab.session_id,
         workspace: tab.workspace,
         parent_session_id: tab.parent_session_id ?? null,
+        // A draft stays in this window; the server never shares it.
+        local: Boolean(tab.local),
       })),
       active: tabs.findIndex(tab => tab.id === active),
     };

@@ -18,6 +18,7 @@ mod plugins;
 mod protocol;
 mod server;
 mod session;
+mod shared_views;
 mod view;
 mod workflow;
 mod workspace;
@@ -39,6 +40,7 @@ use tracing_subscriber::filter::LevelFilter;
 use crate::cli::Endpoint;
 use crate::download::DownloadTickets;
 use crate::server::AppState;
+use crate::shared_views::SharedViews;
 
 /// Validate options, bind the listener, and serve until shutdown.
 ///
@@ -172,6 +174,9 @@ pub async fn run_with_updates(
         .build()
         .context("failed to build the download HTTP client")?;
 
+    // Views are persisted per upstream, so two GUIs on this machine do not
+    // overwrite each other's open set.
+    let views = Arc::new(SharedViews::load(endpoint.display()));
     let state = AppState {
         apps: Arc::new(apps),
         endpoint,
@@ -187,6 +192,7 @@ pub async fn run_with_updates(
         server_http: cli.server_http.clone(),
         http_client,
         downloads: Arc::new(DownloadTickets::default()),
+        views,
     };
     server::serve(listener, state).await
 }

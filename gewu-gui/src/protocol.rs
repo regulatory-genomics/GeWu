@@ -44,6 +44,9 @@ pub struct TabInfo {
     pub completed: bool,
     #[serde(default)]
     pub updated_at_ms: i64,
+    /// A draft view the browser keeps in this window only.
+    #[serde(default)]
+    pub local: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -52,12 +55,26 @@ pub struct OpenViews {
     pub active: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenView {
     pub session_id: Option<String>,
     pub workspace: String,
     #[serde(default)]
     pub parent_session_id: Option<String>,
+    /// A draft this window keeps to itself: no conversation yet, so other
+    /// windows do not open it.
+    #[serde(default)]
+    pub local: bool,
+}
+
+impl OpenView {
+    /// Whether two browsers mean the same view. A child view is distinct from
+    /// its parent's view, and one session can be open in two workspaces.
+    pub fn matches(&self, other: &OpenView) -> bool {
+        self.session_id == other.session_id
+            && self.workspace == other.workspace
+            && self.parent_session_id == other.parent_session_id
+    }
 }
 
 /// Browser -> GUI commands.

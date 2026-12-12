@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use gewu_client::session::{Block, Phase, SessionModel};
 use gewu_protocol::{ChildSnapshot, Message, ServerMessage, SubagentSummary, TokenUsage};
 
-use crate::protocol::TabInfo;
+use crate::protocol::{OpenView, TabInfo};
 use crate::workflow::WfSnapshot;
 
 /// Safety cap for tab labels sent to the GUI. The sidebar ellipsizes labels
@@ -95,6 +95,8 @@ pub struct Tab {
     pub title: Option<String>,
     pub pending_prompt: Option<String>,
     pub pending_history: bool,
+    /// A draft: no conversation yet, so other browsers do not open it.
+    pub local: bool,
 }
 
 /// Storage cursors and public replay for one view, not a second conversation model.
@@ -151,6 +153,7 @@ impl Tab {
             title: None,
             pending_prompt: None,
             pending_history: false,
+            local: false,
         }
     }
 
@@ -415,6 +418,21 @@ impl Tab {
         );
     }
 
+    /// This tab as other browsers see it. A tab without a session yet is a
+    /// draft in this window only, so it has no shared identity.
+    pub fn open_view(&self) -> Option<OpenView> {
+        if self.local {
+            return None;
+        }
+        let session_id = self.model.session_id.clone()?;
+        Some(OpenView {
+            session_id: Some(session_id),
+            workspace: self.workspace.clone(),
+            parent_session_id: self.parent_session_id.clone(),
+            local: false,
+        })
+    }
+
     /// Move the rendered window back one page. Returns the newly revealed
     /// range `(new_start, old_start)`.
     pub fn load_earlier(&mut self) -> Option<(usize, usize)> {
@@ -474,6 +492,7 @@ impl Tab {
             running_jobs: self.running_jobs(),
             completed: self.completed,
             updated_at_ms: self.updated_at_ms,
+            local: self.local,
         }
     }
 }
@@ -521,7 +540,10 @@ impl Workspace {
     /// Append an empty tab and focus it.
     pub fn open_blank(&mut self) -> u64 {
         let id = self.alloc_id();
-        self.tabs.push(Tab::new(id));
+        let mut tab = Tab::new(id);
+        // A blank view has nothing to share until the user writes a prompt.
+        tab.local = true;
+        self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         id
     }
@@ -537,6 +559,8 @@ impl Workspace {
     pub fn open_pending(&mut self, summary: &gewu_protocol::SessionSummary) -> u64 {
         let id = self.open_blank_in_workspace(summary.workspace.as_deref().unwrap_or("cwd"));
         let tab = self.tab_mut(id).expect("just added");
+        // A stored session is a view other windows may open too.
+        tab.local = false;
         tab.model.set_session(Some(summary.session_id.clone()));
         tab.agent = summary.agent.clone();
         tab.model_selector = summary.model.clone();
@@ -610,6 +634,43 @@ impl Workspace {
         self.tabs.iter().map(Tab::info).collect()
     }
 
+    /// The open views other browsers should see, in tab order.
+    pub fn open_views(&self) -> Vec<OpenView> {
+        self.tabs.iter().filter_map(Tab::open_view).collect()
+    }
+
+    /// Order this window's shared views the way the server lists them. Local
+    /// views keep the slots they already occupy. The focused tab stays
+    /// focused.
+    pub fn align_views(&mut self, order: &[OpenView]) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let active = self.active_id();
+        let mut slots: Vec<Option<Tab>> = (0..self.tabs.len()).map(|_| None).collect();
+        let mut shared: Vec<(usize, usize, Tab)> = Vec::new();
+        for (slot, tab) in std::mem::take(&mut self.tabs).into_iter().enumerate() {
+            match tab
+                .open_view()
+                .and_then(|view| order.iter().position(|other| other.matches(&view)))
+            {
+                Some(rank) => shared.push((rank, slot, tab)),
+                None => slots[slot] = Some(tab),
+            }
+        }
+        let free: Vec<usize> = (0..slots.len())
+            .filter(|slot| slots[*slot].is_none())
+            .collect();
+        shared.sort_by_key(|(rank, _, _)| *rank);
+        for ((_, _, tab), slot) in shared.into_iter().zip(free) {
+            slots[slot] = Some(tab);
+        }
+        self.tabs = slots.into_iter().flatten().collect();
+        if let Some(position) = self.tabs.iter().position(|tab| tab.id == active) {
+            self.active = position;
+        }
+    }
+
     fn alloc_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
@@ -671,6 +732,38 @@ pub fn short_id(session_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_views_skip_drafts_and_align_to_the_shared_order() {
+        let mut workspace = Workspace::new();
+        let draft = workspace.open_blank_in_workspace("cwd");
+        let first = workspace.open_blank_in_workspace("cwd");
+        let second = workspace.open_blank_in_workspace("other");
+        for (id, session) in [(draft, "draft"), (first, "a"), (second, "b")] {
+            let tab = workspace.tab_mut(id).expect("open");
+            tab.model.set_session(Some(session.into()));
+        }
+        // The draft has a session too, but it stays in this window.
+        workspace.tab_mut(draft).expect("draft").local = true;
+        for id in [first, second] {
+            workspace.tab_mut(id).expect("open").local = false;
+        }
+
+        let views = workspace.open_views();
+        assert_eq!(views.len(), 2, "a draft has no shared identity");
+        assert_eq!(views[0].session_id.as_deref(), Some("a"));
+        assert_eq!(views[1].workspace, "other");
+
+        workspace.switch_to_id(first);
+        let shared = vec![views[1].clone(), views[0].clone()];
+        workspace.align_views(&shared);
+        assert_eq!(
+            workspace.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            vec![draft, second, first],
+            "shared views follow the server order in their own slots"
+        );
+        assert_eq!(workspace.active_id(), first, "focus survives reordering");
+    }
 
     fn child_snapshot(
         ids: Vec<i64>,
