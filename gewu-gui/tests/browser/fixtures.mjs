@@ -15,9 +15,26 @@ const timing = (label, from) => {
   if (process.env.GEWU_TEST_TIMING) console.log(`[gewu-fixture] ${label}: ${Date.now() - from}ms`);
 };
 
+// Fixtures take ports from a per-worker block below the OS ephemeral range:
+// asking the kernel for a free port and releasing it before the child binds
+// races with other workers, whose probes or outbound sockets can claim the
+// freed port first and fail the fixture with "could not bind the GUI".
+const portBlock=512, portWindow=12288;
+const portBase=Number(process.env.GEWU_TEST_PORT_BASE ?? 20000)+((Number(process.env.TEST_PARALLEL_INDEX)||0)*portBlock)%portWindow;
+let portCursor=0;
+
+const bindable=(candidate)=>new Promise(resolve=>{
+  const server=createTcp();
+  server.once('error',()=>resolve(false));
+  server.listen(candidate,'127.0.0.1',()=>server.close(()=>resolve(true)));
+});
+
 export async function port() {
-  const server=createTcp(); server.listen(0,'127.0.0.1'); await once(server,'listening');
-  const {port}=server.address(); server.close(); await once(server,'close'); return port;
+  for (let attempt=0;attempt<portBlock;attempt++) {
+    const candidate=portBase+(portCursor++%portBlock);
+    if (await bindable(candidate)) return candidate;
+  }
+  throw Error(`no free test port in ${portBase}-${portBase+portBlock-1}`);
 }
 
 export async function startFixture({packagePath, settings = {}, useDemo = !packagePath, disabled = false, marketplace, appOrigins = false, respond, installed, contextProvider = false, titleModel = 'off', extraModels = {}} = {}) {
