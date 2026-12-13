@@ -35,6 +35,12 @@ pub struct WorkflowDefinition {
     pub loops: Vec<WorkflowLoop>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, SourceSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub definitions: BTreeMap<String, WorkflowDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exports: BTreeMap<String, LoopOutput>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -70,8 +76,16 @@ fn default_steps() -> usize {
 #[serde(deny_unknown_fields)]
 pub struct WorkflowNode {
     pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub uses: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subgraph: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settle_failure: bool,
     #[serde(rename = "with")]
+    #[serde(default)]
     pub parameters: Value,
     #[serde(default)]
     pub inputs: BTreeMap<String, InputBinding>,
@@ -159,24 +173,30 @@ fn default_file_limit() -> u64 {
 
 impl WorkflowDefinition {
     pub fn parse(source: &str) -> Result<Self, PlanError> {
-        if source.len() > 256 * 1024 {
-            return Err(diagnostic(
-                "SOURCE_LIMIT",
-                "definition",
-                "Source exceeds 256 KiB",
-            ));
-        }
-        let mut remaining = 20_000;
-        let mut expanded = 0;
-        let value = StrictValue {
-            remaining: &mut remaining,
-            expanded: &mut expanded,
-            depth: 0,
-        }
-        .deserialize(yaml_serde::Deserializer::from_str(source))
-        .map_err(|e| diagnostic("PARSE_ERROR", "definition", e))?;
-        serde_json::from_value(value).map_err(|e| diagnostic("PARSE_ERROR", "definition", e))
+        serde_json::from_value(parse_yaml_value(source)?)
+            .map_err(|e| diagnostic("PARSE_ERROR", "definition", e))
     }
+}
+
+/// Shared bounded parser for workflow and portable content YAML.
+pub fn parse_yaml_value(source: &str) -> Result<Value, PlanError> {
+    if source.len() > 256 * 1024 {
+        return Err(diagnostic(
+            "SOURCE_LIMIT",
+            "definition",
+            "Source exceeds 256 KiB",
+        ));
+    }
+    let mut remaining = 20_000;
+    let mut expanded = 0;
+    let value = StrictValue {
+        remaining: &mut remaining,
+        expanded: &mut expanded,
+        depth: 0,
+    }
+    .deserialize(yaml_serde::Deserializer::from_str(source))
+    .map_err(|e| diagnostic("PARSE_ERROR", "definition", e))?;
+    Ok(value)
 }
 
 /// Aliases copy their anchored value, so the source-byte cap alone cannot bound

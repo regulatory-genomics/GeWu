@@ -110,6 +110,8 @@ const DEFAULT_CONTEXT_LIMIT: usize = 256_000;
 
 /// Everything needed to build agents, resolved from CLI args + config + env.
 pub struct Bootstrap {
+    pub expert_config: crate::experts::ExpertConfig,
+    pub bash_jobs: Arc<gewu_tools::bash_jobs::BashJobs>,
     pub provider: Arc<dyn LlmProvider>,
     pub pool: SqlitePool,
     /// Stable identity of the session store, minted once per database.
@@ -131,6 +133,7 @@ pub struct Bootstrap {
     pub image_limits: gewu_tools::ImageLimits,
     /// Host-wide workflow execution admission limit.
     pub workflow_max_concurrency: usize,
+    pub workflow_resources: crate::workflows::resources::ResourceRegistry,
     /// Model context window (tokens) forwarded to agents for compaction;
     /// `None` keeps the agent's built-in default.
     pub context_limit: Option<usize>,
@@ -666,7 +669,30 @@ pub async fn bootstrap_with_host_version(args: &CommonArgs, version: &str) -> Re
         found
     };
 
+    // Cross the bin/lib module boundary as JSON: `main.rs` compiles its own copy
+    // of the workflow types, so a typed call would see two `ResourceRegistry`s.
+    let mut expert_config = file_config.experts.clone();
+    let mut grants = crate::workflows::resources::ResourceRegistry {
+        environments: loaded_config.config.workflows.environments.clone(),
+        resources: loaded_config.config.workflows.resources.clone(),
+    };
+    let mut grants_value = serde_json::to_value(&grants)?;
+    expert_config.provision_catalog(
+        attachment_store.parent().unwrap().join("expert-content"),
+        &mut grants_value,
+    )?;
+    grants = serde_json::from_value(grants_value)?;
+    let workflow_resources: crate::workflows::resources::ResourceRegistry = serde_json::from_value(
+        crate::experts::expand_workflow_resources(
+            &serde_json::to_value(grants)?,
+            &serde_json::to_value(&expert_config)?,
+        )
+        .await?,
+    )?;
+
     Ok(Bootstrap {
+        expert_config,
+        bash_jobs: Arc::default(),
         provider,
         pool: pool.clone(),
         store_id,
@@ -681,6 +707,7 @@ pub async fn bootstrap_with_host_version(args: &CommonArgs, version: &str) -> Re
         enforcement: loaded_config.config.sandbox,
         image_limits: (&loaded_config.config.attachment.image).into(),
         workflow_max_concurrency: loaded_config.config.workflows.max_concurrency,
+        workflow_resources,
         context_limit,
         models,
         model_selector,

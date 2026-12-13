@@ -1,0 +1,7 @@
+{
+  "id": "gewu-expert-beta",
+  "index_url": "https://experts.regulogen.cn/index.v1.json",
+  "signature_url": "https://experts.regulogen.cn/index.v1.json.sig",
+  "key_id": "explorer-beta-v1",
+  "public_key_b64": "Ph+agcr4RZ6Q3hxDr91q3V9qL5X3brFF5KktkvYnPt4="
+}

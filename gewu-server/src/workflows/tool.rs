@@ -27,6 +27,12 @@ impl Tool for WorkflowTool {
         args: serde_json::Value,
         context: &ToolContext,
     ) -> Result<ToolResult, Box<dyn std::error::Error + Send + Sync>> {
+        if context.filesystem_scope.is_some() || context.process_environment.is_some() {
+            return Err(
+                "ENVIRONMENT_POLICY: native workflow delegation needs a scope-preserving adapter"
+                    .into(),
+            );
+        }
         let action: WorkflowAction = serde_json::from_value(args)?;
         let root = context.active_working_directory(&self.workspace);
         let owner = root.canonicalize()?;

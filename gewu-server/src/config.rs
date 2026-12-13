@@ -34,14 +34,16 @@ use gewu_tools::{DEFAULT_MAX_BASE64_BYTES, DEFAULT_MAX_DIMENSION, ImageLimits};
 
 /// Built-in agent profiles; config-defined agents derive from one of these
 /// and cannot shadow their names.
-pub const BUILTIN_AGENT_NAMES: &[&str] = &["build", "plan", "explore", "general"];
+pub const BUILTIN_AGENT_NAMES: &[&str] = &["agent", "build", "plan", "explore", "general"];
 
 /// A user-defined agent from the config file: a base profile plus optional
-/// overrides. Spawnable through the `task` tool (and later workflows);
-/// never selectable as the primary agent.
+/// overrides. Spawnable through the task/workflow tools, and selectable as a
+/// primary agent only when explicitly enabled.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentEntry {
+    #[serde(default)]
+    pub primary: bool,
     /// Built-in profile providing the tool set.
     pub base: String,
     /// Shown to the model in the task tool's agent list.
@@ -117,22 +119,39 @@ pub struct AttachmentConfig {
     pub image: ImageConfig,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkflowsConfig {
     /// Maximum number of workflow worker activations admitted across this host.
     pub max_concurrency: usize,
+    pub environments: BTreeMap<String, crate::workflows::resources::EnvironmentBinding>,
+    pub resources: BTreeMap<String, crate::workflows::resources::ResourceBinding>,
 }
 
 impl Default for WorkflowsConfig {
     fn default() -> Self {
-        Self { max_concurrency: 4 }
+        Self {
+            max_concurrency: 4,
+            environments: BTreeMap::new(),
+            resources: BTreeMap::new(),
+        }
+    }
+}
+
+/// An omitted `experts` section leaves the default market unspecified;
+/// the programmatic `ExpertConfig::default()` stays inert for tests.
+fn default_experts() -> crate::experts::ExpertConfig {
+    crate::experts::ExpertConfig {
+        default_market: None,
+        ..Default::default()
     }
 }
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default = "default_experts")]
+    pub experts: crate::experts::ExpertConfig,
     #[serde(default)]
     pub endpoints: BTreeMap<String, EndpointConfig>,
     pub model: Option<String>,
@@ -300,8 +319,8 @@ impl Config {
             }
             if let Some(tools) = &agent.tools {
                 anyhow::ensure!(
-                    !tools.is_empty(),
-                    "agent '{name}': tools cannot be an empty list (omit it to keep the base profile's tools)"
+                    agent.primary || !tools.is_empty(),
+                    "agent '{name}': tools cannot be an empty list for a non-primary agent (omit it to keep the base profile's tools)"
                 );
                 for tool in tools {
                     anyhow::ensure!(
@@ -753,6 +772,21 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains(needle), "unexpected error for {text}: {err}");
+        }
+    }
+
+    #[test]
+    fn only_explicit_primary_agents_can_declare_a_no_tool_decision_profile() {
+        for primary in [true, false] {
+            let config: Config = serde_json::from_value(serde_json::json!({"agents":{
+                "decision":{"base":"general","description":"structured decision only","primary":primary,"tools":[]}
+            }})).unwrap();
+            assert_eq!(
+                config.validate().is_ok(),
+                primary,
+                "no-tool profile must be an explicit primary opt-in"
+            );
+            assert_eq!(config.agents["decision"].tools, Some(vec![]));
         }
     }
 }

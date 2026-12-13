@@ -38,6 +38,8 @@ pub enum WorkflowDescribeSection {
     Components,
     Example,
     Models,
+    Resources,
+    Skills,
 }
 
 #[derive(
@@ -45,9 +47,18 @@ pub enum WorkflowDescribeSection {
 )]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkflowAction {
+    DelegateExpert {
+        run_id: String,
+        reference: String,
+        invocation: crate::expert::ExpertInvocation,
+    },
     Describe {
         #[serde(default)]
         section: Option<WorkflowDescribeSection>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
     },
     Preview {
         source: String,
@@ -56,6 +67,8 @@ pub enum WorkflowAction {
         workflow_id: String,
         source_path: String,
         expected_revision: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preparation_digest: Option<String>,
     },
     ListDefinitions {
         #[serde(default)]
@@ -103,6 +116,8 @@ pub enum WorkflowAction {
         source: String,
         #[serde(default)]
         base_dir: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_package_digest: Option<String>,
     },
     List {
         #[serde(default)]

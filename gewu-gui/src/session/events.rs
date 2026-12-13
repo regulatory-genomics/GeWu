@@ -224,6 +224,7 @@ pub(super) fn apply_tab_event(
                 busy,
                 model: snapshot_model,
                 reasoning_effort: snapshot_effort,
+                profile: snapshot_profile,
                 ..
             })) => {
                 effects.bash_jobs = Some(BashJobsEffect {
@@ -309,6 +310,11 @@ pub(super) fn apply_tab_event(
                     tab.model_label = Some(label_for(models, &selector).unwrap_or(selector));
                 }
                 tab.reasoning_effort = snapshot_effort;
+                if let Some(profile) = snapshot_profile {
+                    tab.agent = profile.agent.clone();
+                    tab.profile_revision = Some(profile.revision);
+                    tab.profile = Some(profile);
+                }
                 effects.terminal = !busy;
                 effects.update = if changed || workflows_changed {
                     TabUpdate::Full
@@ -1021,6 +1027,8 @@ mod tests {
                 .unwrap(),
             }],
             busy: true,
+            profile: None,
+            profile_error: None,
             seq: 1,
             model: Some("provider/model".into()),
             reasoning_effort: None,
@@ -1178,6 +1186,7 @@ mod tests {
             ServerMessage::Error {
                 id: None,
                 error: "provider down".into(),
+                details: None,
             },
         );
         assert!(!workspace.tab(other).unwrap().completed);
@@ -1225,6 +1234,8 @@ mod tests {
             seq: 1,
             model: None,
             reasoning_effort: None,
+            profile: None,
+            profile_error: None,
         }
     }
 

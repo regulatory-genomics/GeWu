@@ -1,6 +1,7 @@
 pub mod bootstrap;
 pub mod cli;
 pub mod config;
+pub use gewu_server::{experts, packages};
 pub mod mcp_loader;
 pub use gewu_server::plugins;
 mod memory_view;

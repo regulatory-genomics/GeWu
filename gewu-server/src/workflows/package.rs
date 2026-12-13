@@ -20,6 +20,12 @@ pub struct ExecutionPackage {
     pub plan: GraphPlan,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, FrozenSourceBundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authoring: Option<WorkflowDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation: Option<super::experts::ExpertPreparation>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub experts: BTreeMap<String, gewu_protocol::expert::FrozenExpert>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +60,9 @@ impl ExecutionPackage {
             definition,
             plan,
             sources,
+            authoring: None,
+            preparation: None,
+            experts: BTreeMap::new(),
         };
         package.digest = package.content_digest()?;
         for node in &mut package.plan.nodes {
@@ -73,13 +82,38 @@ impl ExecutionPackage {
                 .context("Invalid saved node configuration")?
                 .remove("package_digest");
         }
-        Ok(sha256(&serde_json::to_vec(
-            &json!({"schema_version":self.schema_version,"build":self.build,"source":self.source,"definition":self.definition,"plan":plan,"sources":self.sources}),
-        )?))
+        let mut value = json!({"schema_version":self.schema_version,"build":self.build,"source":self.source,"definition":self.definition,"plan":plan,"sources":self.sources});
+        if self.schema_version == 2 {
+            value["authoring"] = serde_json::to_value(&self.authoring)?;
+            value["preparation"] = serde_json::to_value(&self.preparation)?;
+            value["experts"] = serde_json::to_value(&self.experts)?;
+        }
+        Ok(sha256(&serde_json::to_vec(&value)?))
     }
+    pub(super) fn attach_experts(
+        mut self,
+        authoring: WorkflowDefinition,
+        preparation: super::experts::ExpertPreparation,
+        experts: BTreeMap<String, gewu_protocol::expert::FrozenExpert>,
+    ) -> Result<Self> {
+        self.schema_version = 2;
+        self.authoring = Some(authoring);
+        self.preparation = Some(preparation);
+        self.experts = experts;
+        self.digest = self.content_digest()?;
+        for node in &mut self.plan.nodes {
+            node.config["package_digest"] = json!(self.digest);
+        }
+        ensure!(
+            serde_json::to_vec(&self)?.len() <= 16 * 1024 * 1024,
+            "Execution package exceeds 16 MiB"
+        );
+        Ok(self)
+    }
+
     pub fn verify(&self, build: &str) -> Result<()> {
         ensure!(
-            self.schema_version == 1 && self.build == build,
+            matches!(self.schema_version, 1 | 2) && self.build == build,
             "Package schema/executable build mismatch; resume requires the original build"
         );
         ensure!(

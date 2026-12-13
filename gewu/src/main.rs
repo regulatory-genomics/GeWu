@@ -13,6 +13,7 @@
 //! command: `gewu` starts the agent server on a free loopback port, waits
 //! for it to accept connections, then serves the web GUI pointed at it.
 
+mod expert;
 mod plugin;
 mod up;
 mod workflow;
@@ -92,6 +93,11 @@ enum Command {
         #[command(flatten)]
         args: workflow::Args,
     },
+    /// Browse, install and inspect versioned domain Experts.
+    Expert {
+        #[command(flatten)]
+        args: expert::Args,
+    },
     /// Install and validate local application plugins
     Plugin {
         #[command(subcommand)]
@@ -126,6 +132,7 @@ async fn main() -> Result<()> {
     let no_update_check = cli.no_update_check;
     match cli.command {
         Some(Command::Workflow { args }) => workflow::run(args).await,
+        Some(Command::Expert { args }) => expert::run(args).await,
         Some(Command::Plugin { action }) => plugin::run(action).await,
         Some(Command::Serve { args }) => {
             gewu_server::cli::serve_with_host_version(args, env!("CARGO_PKG_VERSION")).await

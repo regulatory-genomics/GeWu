@@ -318,6 +318,16 @@ impl MarketplaceClient {
         Self::verify(&index, &signature, &self.repository)
     }
 
+    /// Read the verified cache, or fetch one snapshot when the cache is cold.
+    /// A client marked `offline` never makes a network request.
+    pub async fn load_or_refresh(&self) -> Result<MarketplaceIndex, MarketplaceError> {
+        match self.load_cached() {
+            Ok(index) => Ok(index),
+            Err(error) if self.offline => Err(error),
+            Err(_) => self.refresh().await,
+        }
+    }
+
     pub async fn refresh(&self) -> Result<MarketplaceIndex, MarketplaceError> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -873,7 +883,7 @@ async fn fetch_chunk(
     Ok(())
 }
 
-async fn fetch_bounded(
+pub(crate) async fn fetch_bounded(
     client: &reqwest::Client,
     url: &str,
     limit: usize,
@@ -915,7 +925,7 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, MarketplaceError> 
     Ok(bytes)
 }
 
-fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), MarketplaceError> {
+pub(crate) fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), MarketplaceError> {
     let parent = path
         .parent()
         .ok_or_else(|| MarketplaceError::Cache("cache path has no parent".into()))?;

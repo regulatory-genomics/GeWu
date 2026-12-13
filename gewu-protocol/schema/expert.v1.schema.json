@@ -1,0 +1,213 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "BaselineTools": {
+      "enum": [
+        "baseline-v1"
+      ],
+      "type": "string"
+    },
+    "DatasetSlot": {
+      "additionalProperties": false,
+      "properties": {
+        "default": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata_schema": {
+          "default": null
+        },
+        "required": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "NativeTools": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "$ref": "#/definitions/BaselineTools"
+        }
+      ],
+      "description": "Exact legacy lists, or an explicit versioned host-baseline request."
+    },
+    "SkillSlot": {
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "required": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "type": "object"
+    },
+    "ToolInterface": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "executables": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "enum": [
+                "cli"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "executables",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "model_tools"
+              ],
+              "type": "string"
+            },
+            "schemas": {
+              "additionalProperties": true,
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "schemas"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ToolSlot": {
+      "additionalProperties": false,
+      "properties": {
+        "interface": {
+          "$ref": "#/definitions/ToolInterface"
+        },
+        "ref": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "interface"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "base": {
+      "type": "string"
+    },
+    "datasets": {
+      "additionalProperties": {
+        "$ref": "#/definitions/DatasetSlot"
+      },
+      "default": {},
+      "type": "object"
+    },
+    "description": {
+      "type": "string"
+    },
+    "effort": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "id": {
+      "type": "string"
+    },
+    "instructions": {
+      "type": "string"
+    },
+    "model": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "native_tools": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/NativeTools"
+        }
+      ],
+      "default": []
+    },
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "skills": {
+      "additionalProperties": {
+        "$ref": "#/definitions/SkillSlot"
+      },
+      "default": {},
+      "type": "object"
+    },
+    "tools": {
+      "additionalProperties": {
+        "$ref": "#/definitions/ToolSlot"
+      },
+      "default": {},
+      "type": "object"
+    },
+    "version": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "base",
+    "description",
+    "id",
+    "instructions",
+    "schema_version",
+    "version"
+  ],
+  "title": "ExpertManifest",
+  "type": "object"
+}

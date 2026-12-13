@@ -714,6 +714,14 @@ import {mountChat} from '/chat-ui/chat.js';
       if (!available) setCanvasFocus(false);
     },
     onMaximize: () => setCanvasFocus(!el.app.classList.contains('canvas-focus')),
+    onExpert: (expert, tab) => expertRequest(expert, tab),
+    onExpertInstalled: (tab) => send({op: 'list_profiles', tab}),
+    onSelectExpert: (reference, tab) => {
+      // The prepared reference is host-issued and validated by the server; the
+      // panel refreshes profiles so the status picker shows it as selected.
+      send({op: 'switch_agent', tab, agent: reference});
+      send({op: 'list_profiles', tab});
+    },
     onShow: () => {
       setSidebarOpen(true, false);
       setSidebarTab("preview");
@@ -914,6 +922,9 @@ import {mountChat} from '/chat-ui/chat.js';
       }
       case 'workflow':
         coreWorkflowReply(message);
+        break;
+      case 'expert':
+        expertReply(message);
         break;
       case "bash_detached":
         pendingDetach.delete(`${message.tab}:${message.invocation_id}`);
@@ -1740,6 +1751,24 @@ import {mountChat} from '/chat-ui/chat.js';
     else pending.resolve(message);
     return true;
   }
+  let expertId=1000000000;
+  const expertPending=new Map();
+  /// Expert browse/ensure runs on the host: a middle selection downloads and
+  /// verifies archives, so the wait is longer than an ordinary op.
+  function expertRequest(expert,tab=state.active) {
+    return new Promise((resolve,reject)=>{
+      const request=expertId++;
+      const timer=setTimeout(()=>{expertPending.delete(request);reject(Error('Expert request timed out; the host may still be finishing the install'));},180000);
+      expertPending.set(request,{resolve,reject,timer});
+      if(!send({op:'expert',tab,request,expert})) {clearTimeout(timer);expertPending.delete(request);reject(Error('Disconnected'));}
+    });
+  }
+  function expertReply(message) {
+    const pending=expertPending.get(message.request);if(!pending)return;
+    expertPending.delete(message.request);clearTimeout(pending.timer);
+    if(message.error || !message.result?.ok) pending.reject(Error(message.error??message.result?.error?.message??'Expert operation failed'));
+    else pending.resolve(message.result);
+  }
   const workflowCompletionSeen=new Set();
   const pendingDetach = new Set();
   const bashJobs = new Map();
@@ -2028,9 +2057,11 @@ import {mountChat} from '/chat-ui/chat.js';
   el.status.addEventListener("click", (event) => {
     const button = event.target.closest("[data-mode]");
     if (button) send({ op: "switch_agent", tab: state.active, agent: button.dataset.mode });
-    if (!event.target.closest("[data-model-picker]") && !event.target.closest("[data-effort-picker]") && !event.target.closest("#jobs-chip")) el.prompt.focus();
+    if (!event.target.closest("[data-model-picker]") && !event.target.closest("[data-effort-picker]") && !event.target.closest("[data-agent-picker]") && !event.target.closest("#jobs-chip")) el.prompt.focus();
   });
   el.status.addEventListener("change", (event) => {
+    const agent = event.target.closest("[data-agent-picker]");
+    if (agent) send({op:"switch_agent", tab:Number(agent.dataset.tab), agent:agent.value});
     const picker = event.target.closest("[data-model-picker]");
     if (picker) send({ op: "switch_model", tab: Number(picker.dataset.tab), model: picker.value });
     const effort = event.target.closest("[data-effort-picker]");

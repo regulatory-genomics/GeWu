@@ -23,6 +23,10 @@ enum Action {
     Describe {
         #[arg(long, value_enum)]
         section: Option<DescribeSection>,
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
     },
     /// Inspect structure without reading host resources or executing anything
     Preview { file: PathBuf },
@@ -33,6 +37,8 @@ enum Action {
         workflow_id: String,
         #[arg(long)]
         expected_revision: u32,
+        #[arg(long)]
+        expected_preparation_digest: Option<String>,
     },
     /// Page saved definitions in the selected workspace
     Definitions {
@@ -82,6 +88,8 @@ enum Action {
         file: PathBuf,
         #[arg(long)]
         run_id: String,
+        #[arg(long)]
+        expected_package_digest: Option<String>,
     },
     /// Page workspace-owned runs
     List {
@@ -182,6 +190,8 @@ enum DescribeSection {
     Components,
     Example,
     Models,
+    Resources,
+    Skills,
 }
 
 impl From<DescribeSection> for WorkflowDescribeSection {
@@ -192,11 +202,13 @@ impl From<DescribeSection> for WorkflowDescribeSection {
             DescribeSection::Components => Self::Components,
             DescribeSection::Example => Self::Example,
             DescribeSection::Models => Self::Models,
+            DescribeSection::Resources => Self::Resources,
+            DescribeSection::Skills => Self::Skills,
         }
     }
 }
 
-fn source(file: &PathBuf, base: Option<String>) -> Result<(String, Option<String>)> {
+pub(crate) fn source(file: &PathBuf, base: Option<String>) -> Result<(String, Option<String>)> {
     let mut bytes = Vec::new();
     let base = if file.as_os_str() == "-" {
         std::io::stdin()
@@ -221,8 +233,14 @@ fn source(file: &PathBuf, base: Option<String>) -> Result<(String, Option<String
 
 pub async fn run(args: Args) -> Result<()> {
     let action = match args.action {
-        Action::Describe { section } => WorkflowAction::Describe {
+        Action::Describe {
+            section,
+            cursor,
+            limit,
+        } => WorkflowAction::Describe {
             section: section.map(Into::into),
+            cursor,
+            limit,
         },
         Action::Preview { file } => WorkflowAction::Preview {
             source: source(&file, None)?.0,
@@ -231,10 +249,12 @@ pub async fn run(args: Args) -> Result<()> {
             source_path,
             workflow_id,
             expected_revision,
+            expected_preparation_digest,
         } => WorkflowAction::Apply {
             source_path,
             workflow_id,
             expected_revision,
+            expected_preparation_digest,
         },
         Action::Definitions { before, limit } => WorkflowAction::ListDefinitions { before, limit },
         Action::Definition {
@@ -279,12 +299,17 @@ pub async fn run(args: Args) -> Result<()> {
             let (source, base_dir) = source(&file, args.base_dir)?;
             WorkflowAction::Check { source, base_dir }
         }
-        Action::Submit { file, run_id } => {
+        Action::Submit {
+            file,
+            run_id,
+            expected_package_digest,
+        } => {
             let (source, base_dir) = source(&file, args.base_dir)?;
             WorkflowAction::Submit {
                 run_id,
                 source,
                 base_dir,
+                expected_package_digest,
             }
         }
         Action::List { before, limit } => WorkflowAction::List {

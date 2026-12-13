@@ -82,9 +82,9 @@ fn rejects_ambiguous_or_unsupported_authoring_before_execution() {
             "UNKNOWN_COMPONENT",
         ),
         (YAML.replace("@script", "@evaluation"), "UNKNOWN_COMPONENT"),
-        (YAML.replace("@script", "@script@1"), "UNKNOWN_COMPONENT"),
+        (YAML.replace("@script", "@script@2"), "UNKNOWN_COMPONENT"),
         (
-            YAML.replace("@basic_agent\"", "@basic_agent@1\""),
+            YAML.replace("@basic_agent\"", "@basic_agent@0\""),
             "UNKNOWN_COMPONENT",
         ),
         (YAML.replace("id: score", "id: write"), "DUPLICATE_NODE"),
@@ -103,7 +103,7 @@ fn rejects_ambiguous_or_unsupported_authoring_before_execution() {
         (
             YAML.replace(
                 "prompt: Write report.md",
-                "prompt: Write report.md\n      environment: local",
+                "prompt: Write report.md\n      environment: [local]",
             ),
             "INVALID_PARAMETERS",
         ),
@@ -160,7 +160,7 @@ fn component_help_uses_the_executable_parameter_schema() {
     let agent = entries.iter().find(|c| c.id == "@basic_agent").unwrap();
     assert!(agent.parameters["properties"]["prompt"].is_object());
     assert_eq!(agent.parameters["additionalProperties"], false);
-    assert!(agent.parameters["properties"].get("environment").is_none());
+    assert!(agent.parameters["properties"].get("environment").is_some());
     let script = entries.iter().find(|c| c.id == "@script").unwrap();
     let description = serde_json::to_value(script).unwrap();
     assert_eq!(description["platforms"], json!(["linux"]));

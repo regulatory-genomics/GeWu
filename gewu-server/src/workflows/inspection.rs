@@ -161,7 +161,9 @@ impl WorkflowService {
             } => {
                 let row = self.definition(owner, workflow_id, Some(*revision)).await?;
                 let def = WorkflowDefinition::parse(&row.source)?;
-                let policy = compile(&def)?
+                let preparation = self.saved_preparation(&row).await?;
+                let expanded = self.expand(&def, preparation.as_ref())?;
+                let policy = compile(&expanded.definition)?
                     .nodes
                     .into_iter()
                     .find(|n| n.id == node)
@@ -233,9 +235,22 @@ impl WorkflowService {
         let mut scope = json!({"kind":"attempt_work_directory","note":"File tools can only read this attempt's staged inputs and work directory. Host scripts are not sandboxed."});
         let mut actual = Value::Null;
         let mut selected_round = Value::Null;
+        let mut expert = node
+            .expert
+            .as_ref()
+            .map(|reference| json!({"declared":reference,"configuration_status":"not_checked"}))
+            .unwrap_or(Value::Null);
         if let WorkflowTarget::Run { run_id } = target {
             let mapping = self.owned(owner, run_id).await?;
             let package = self.saved_package(&mapping.package_digest).await?;
+            if let Some(frozen) = package.experts.get(&format!("nodes.{node_id}")) {
+                let invocations: Vec<(String,i64)> = sqlx::query_as("SELECT json_extract(record_json,'$.data.tool'),count(*) FROM gg_events WHERE instance_id=? AND json_extract(record_json,'$.node')=? AND json_extract(record_json,'$.data.type')='tool_start' GROUP BY json_extract(record_json,'$.data.tool') ORDER BY json_extract(record_json,'$.data.tool') LIMIT 101").bind(run_id).bind(node_id).fetch_all(&self.pool).await?;
+                ensure!(
+                    invocations.len() <= 100,
+                    "Invocation summary exceeds 100 tool names; use paginated events"
+                );
+                expert = json!({"resolved":frozen,"recorded_tool_invocations":invocations.into_iter().map(|(tool,count)|json!({"tool":tool,"count":count})).collect::<Vec<_>>(),"invocation_scope":"all_recorded_attempts_for_node","note":"Interrupted traces may be incomplete; inspect paginated events for details."});
+            }
             control_only = package
                 .plan
                 .edges
@@ -425,7 +440,10 @@ impl WorkflowService {
             .find(|component| component.id == node.uses)
             .map(|component| component.platforms)
             .unwrap_or_default();
-        let view = json!({"node_id":node_id,"component":node.uses,"platforms":platforms,"sources":source_view,"configuration_source":if frozen{"frozen_run"}else{"declared_revision"},"purpose":preview(&redact_text(prompt),1024),"settings":settings,"inputs":inputs,"control_only_predecessors":control_only,"outputs":node.outputs,"policy":policy,"validation":node.validation.map(|s|json!({"script":s.script,"interpreter":s.interpreter,"args":s.args})),"execution":attempts,"selected_round":selected_round,"selected_attempt":actual,"access_scope":scope,"prompt_fields":["role_prompt","system_prompt","submitted_prompt"]});
+        let mut view = json!({"node_id":node_id,"component":node.uses,"platforms":platforms,"sources":source_view,"configuration_source":if frozen{"frozen_run"}else{"declared_revision"},"purpose":preview(&redact_text(prompt),1024),"settings":settings,"inputs":inputs,"control_only_predecessors":control_only,"outputs":node.outputs,"policy":policy,"validation":node.validation.map(|s|json!({"script":s.script,"interpreter":s.interpreter,"args":s.args})),"execution":attempts,"selected_round":selected_round,"selected_attempt":actual,"access_scope":scope,"prompt_fields":["role_prompt","system_prompt","submitted_prompt"]});
+        if !expert.is_null() {
+            view["expert"] = expert;
+        }
         ensure!(
             serde_json::to_vec(&view)?.len() <= 128 * 1024,
             "Node inspection too large; use prompt/output readers"

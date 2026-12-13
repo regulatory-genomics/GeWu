@@ -19,7 +19,7 @@ use gewu_tools::workflow::{
     compiler::node_contracts,
     components::AgentParameters,
     definition::{OutputSpec, WorkflowNode},
-    script::{ResolvedScript, read_bounded, recover_scripts, run_script, sha256},
+    evaluation::{ResolvedScript, read_bounded, recover_scripts, sha256},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,6 +34,23 @@ use std::{
     },
 };
 use tokio::sync::Mutex;
+
+async fn run_script(
+    script: &ResolvedScript,
+    input: &Value,
+    context: &NodeContext,
+) -> Result<Value, NodeError> {
+    let environment = super::environment::from_context(context)
+        .map_err(|error| NodeError::new("ENVIRONMENT_UNAVAILABLE", error.to_string(), false))?;
+    gewu_tools::workflow::evaluation::run_script_in_environment(
+        script,
+        input,
+        context,
+        environment.as_ref().map(|env| env.process.as_ref()),
+        environment.as_ref().map(|env| env.scope.as_ref()),
+    )
+    .await
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkflowState {
@@ -184,7 +201,10 @@ async fn execute(
             let mut drained = receipt;
             drained["drained"] = json!(true);
             write_receipt(&root.join(".workflow-agent.json"), &drained)?;
-            Value::String(output?)
+            let output = output?;
+            host.verify(&resource)
+                .map_err(|e| error("AGENT_RESOURCE", e, false))?;
+            Value::String(output)
         }
         Some("@script@1") => {
             let script: ResolvedScript = serde_json::from_value(ctx.config["resolved"].clone())
@@ -193,6 +213,14 @@ async fn execute(
         }
         _ => return Err(error("UNKNOWN_COMPONENT", "Unknown saved component", false)),
     };
+    if !ctx.config["environment"].is_null() {
+        let environment = serde_json::from_value(ctx.config["environment"].clone())
+            .map_err(|e| error("INVALID_PACKAGE", e, false))?;
+        let tools =
+            serde_json::from_value(ctx.config["resolved"]["cli_tools"].clone()).unwrap_or_default();
+        host.verify_environment_with_cli(&environment, &tools)
+            .map_err(|e| error("ENVIRONMENT_CHANGED", e, false))?;
+    }
     let mut outputs = BTreeMap::new();
     for (name, spec) in &node.outputs {
         let output = match spec {

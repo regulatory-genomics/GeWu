@@ -1,0 +1,291 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "BaselineTools": {
+      "enum": [
+        "baseline-v1"
+      ],
+      "type": "string"
+    },
+    "DatasetSlotV2": {
+      "additionalProperties": false,
+      "description": "v2 slot: v1 constraints plus a binding selector and how to use the data.",
+      "properties": {
+        "binding": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SlotBinding"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default": {
+          "description": "Legacy exact fallback. Mutually exclusive with `binding`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata_schema": true,
+        "purpose": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required": {
+          "default": false,
+          "type": "boolean"
+        },
+        "requires": {
+          "default": [],
+          "description": "Provider capabilities this slot needs, e.g. `reference.intervals`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "skill": {
+          "description": "Declared skill slot that documents this data's use.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "use_when": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "DependencySource": {
+      "additionalProperties": false,
+      "properties": {
+        "market": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "InstructionsFile": {
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "file"
+      ],
+      "type": "object"
+    },
+    "NativeTools": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "$ref": "#/definitions/BaselineTools"
+        }
+      ],
+      "description": "Exact legacy lists, or an explicit versioned host-baseline request."
+    },
+    "SlotBinding": {
+      "additionalProperties": false,
+      "description": "Either one exact reference or a deterministic selector.",
+      "properties": {
+        "ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "select": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SlotSelector"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SlotSelector": {
+      "additionalProperties": false,
+      "description": "Exact metadata match. No paths, globs or ranking: zero matches is unavailable and several matches is ambiguous.",
+      "properties": {
+        "assembly": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "category": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "collection": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resource": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "taxon_id": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SourceDependency": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/definitions/DependencySource"
+        }
+      ]
+    },
+    "SourceInstructions": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/definitions/InstructionsFile"
+        }
+      ]
+    }
+  },
+  "properties": {
+    "base": {
+      "default": "build",
+      "type": "string"
+    },
+    "catalog": {
+      "additionalProperties": true,
+      "default": {},
+      "type": "object"
+    },
+    "datasets": {
+      "additionalProperties": {
+        "$ref": "#/definitions/DatasetSlotV2"
+      },
+      "default": {},
+      "type": "object"
+    },
+    "description": {
+      "type": "string"
+    },
+    "effort": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "id": {
+      "type": "string"
+    },
+    "instructions": {
+      "$ref": "#/definitions/SourceInstructions"
+    },
+    "model": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "native_tools": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/NativeTools"
+        }
+      ],
+      "default": []
+    },
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "skills": {
+      "additionalProperties": {
+        "$ref": "#/definitions/SourceDependency"
+      },
+      "default": {},
+      "type": "object"
+    },
+    "tools": {
+      "additionalProperties": {
+        "$ref": "#/definitions/SourceDependency"
+      },
+      "default": {},
+      "type": "object"
+    },
+    "version": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "description",
+    "id",
+    "instructions",
+    "schema_version",
+    "version"
+  ],
+  "title": "ExpertSource",
+  "type": "object"
+}

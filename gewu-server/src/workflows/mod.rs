@@ -1,16 +1,23 @@
 //! Workspace-owned YAML workflows. Chat, CLI and GUI call this one service.
 
 mod definitions;
+mod delegation;
+mod environment;
 mod execution;
-mod host;
+mod expert_api;
+mod expert_bindings;
+pub mod experts;
+pub(crate) mod host;
 mod inspection;
 mod loops;
 mod output;
+pub mod resources;
 mod tool;
 mod trace;
 pub use tool::WorkflowTool;
 pub mod package;
 pub use host::WorkflowHost;
+pub use host::{FrozenFile, FrozenSkill, ResolvedAgent};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -24,7 +31,7 @@ use gewu_tools::workflow::{
     compiler::compile,
     components::{AgentParameters, ScriptParameters},
     definition::{WorkflowDefinition, diagnostic, identifier},
-    script::ResolvedScript,
+    evaluation::ResolvedScript,
 };
 use package::ExecutionPackage;
 use serde::Serialize;
@@ -89,6 +96,9 @@ pub struct WorkflowService {
 }
 
 impl WorkflowService {
+    pub fn host(&self) -> &Arc<WorkflowHost> {
+        &self.host
+    }
     pub async fn new(
         pool: SqlitePool,
         root: PathBuf,
@@ -249,15 +259,49 @@ impl WorkflowService {
             )
             .into());
         }
-        let definition = WorkflowDefinition::parse(source)?;
+        self.check_prepared(source, base, self.preparation(source, base)?)
+    }
+
+    fn check_prepared(
+        &self,
+        source: &str,
+        base: &Path,
+        preparation: Option<experts::ExpertPreparation>,
+    ) -> Result<ExecutionPackage> {
+        let authoring = WorkflowDefinition::parse(source)?;
+        if let Some(preparation) = &preparation {
+            ensure!(
+                preparation.source_digest
+                    == gewu_tools::workflow::evaluation::sha256(source.as_bytes()),
+                "PREPARATION_CHANGED: source differs from prepared content"
+            );
+        }
+        let materialized = self.expand(&authoring, preparation.as_ref())?;
+        let definition = materialized.definition.clone();
         let mut plan = compile(&definition)?;
+        let mut experts = BTreeMap::new();
+        self.attach_expert_resources(&mut plan, &materialized, "", &mut experts)?;
         let mut frozen_bytes = 0;
         for (index, node) in plan.nodes.iter_mut().enumerate() {
             if node.config["component"] == "@workflow_control@1" {
                 continue;
             }
             let parameters = node.config["parameters"].clone();
+            let selected_cli = serde_json::from_value(node.config["resolved"]["cli_tools"].clone())
+                .unwrap_or_default();
+            let environment = if node.config["component"] == "@basic_agent@1" {
+                serde_json::from_value::<AgentParameters>(parameters.clone())?.environment
+            } else {
+                serde_json::from_value::<ScriptParameters>(parameters.clone())?.environment
+            };
+            node.config["environment"] = serde_json::to_value(
+                self.host
+                    .resolve_environment_with_cli(&environment, &selected_cli)?,
+            )?;
             node.config["resolved"] = match node.config["component"].as_str() {
+                Some("@basic_agent@1") if node.config["expert"].is_object() => {
+                    node.config["resolved"].clone()
+                }
                 Some("@basic_agent@1") => serde_json::to_value(
                     self.host
                         .resolve(
@@ -290,6 +334,20 @@ impl WorkflowService {
                 )?,
                 _ => unreachable!(),
             };
+            if !node.config["environment"].is_null() {
+                let saved: resources::ResolvedEnvironment =
+                    serde_json::from_value(node.config["environment"].clone())?;
+                if let Some(interpreter) = node.config["resolved"]["interpreter"].as_str()
+                    && !saved.grants_runtime(Path::new(interpreter))
+                {
+                    return Err(diagnostic(
+                        "RESOURCE_UNAVAILABLE",
+                        format!("nodes[{index}].with.interpreter"),
+                        "Interpreter is outside the selected environment's runtime roots",
+                    )
+                    .into());
+                }
+            }
             if let Some(validation) = &definition
                 .nodes
                 .iter()
@@ -297,6 +355,19 @@ impl WorkflowService {
                 .unwrap()
                 .validation
             {
+                if matches!(
+                    validation.environment,
+                    gewu_tools::workflow::components::Environment::Bound(_)
+                ) {
+                    let selected = serde_json::to_value(
+                        self.host
+                            .resolve_environment_with_cli(&validation.environment, &selected_cli)?,
+                    )?;
+                    if selected != node.config["environment"] {
+                        return Err(diagnostic("RESOURCE_UNAVAILABLE", format!("nodes[{index}].validation.environment"),
+                            "Validation inherits the producing node's environment; select the same binding/resources in with.environment").into());
+                    }
+                }
                 node.config["delivery"] = serde_json::to_value(
                     ResolvedScript::capture(validation, base).map_err(|e| {
                         diagnostic(
@@ -313,6 +384,16 @@ impl WorkflowService {
                         )
                     })?,
                 )?;
+                if !node.config["environment"].is_null() {
+                    let saved: resources::ResolvedEnvironment =
+                        serde_json::from_value(node.config["environment"].clone())?;
+                    let script: ResolvedScript =
+                        serde_json::from_value(node.config["delivery"].clone())?;
+                    ensure!(
+                        saved.grants_runtime(&script.interpreter),
+                        "Validation interpreter is outside selected environment runtime roots"
+                    );
+                }
             }
             frozen_bytes += serde_json::to_vec(&node.config)?.len();
             ensure!(
@@ -321,7 +402,11 @@ impl WorkflowService {
             );
         }
         let sources = freeze_sources(&definition, base)?;
-        let package = ExecutionPackage::seal(source, definition, plan, sources, &self.build)?;
+        self.finalize_expert_environments(&mut plan, &materialized, "", &mut experts)?;
+        let mut package = ExecutionPackage::seal(source, definition, plan, sources, &self.build)?;
+        if let Some(preparation) = preparation {
+            package = package.attach_experts(authoring, preparation, experts)?;
+        }
         package.plan.validate_and_bind(&execution::registry(
             &package,
             self.host.clone(),
@@ -333,6 +418,13 @@ impl WorkflowService {
     fn verified_runtime(&self, package: &ExecutionPackage) -> Result<GraphRuntime<WorkflowState>> {
         let runtime = self.bound_runtime(package)?;
         for node in &package.plan.nodes {
+            if !node.config["environment"].is_null() {
+                let environment = serde_json::from_value(node.config["environment"].clone())?;
+                let tools = serde_json::from_value(node.config["resolved"]["cli_tools"].clone())
+                    .unwrap_or_default();
+                self.host
+                    .verify_environment_with_cli(&environment, &tools)?;
+            }
             if node.config["component"] == "@workflow_control@1" {
                 continue;
             } else if node.config["component"] == "@basic_agent@1" {
@@ -380,8 +472,10 @@ impl WorkflowService {
         self.submit_in(
             owner,
             workspace,
+            workspace,
             run_id,
             source,
+            None,
             InvocationContext::default(),
         )
         .await
@@ -391,8 +485,10 @@ impl WorkflowService {
         self: &Arc<Self>,
         owner: &str,
         workspace: &Path,
+        source_base: &Path,
         run_id: &str,
         source: &str,
+        expected_package_digest: Option<&str>,
         invocation: InvocationContext,
     ) -> Result<RunView> {
         ensure!(
@@ -401,20 +497,36 @@ impl WorkflowService {
         );
         ensure!(!owner.is_empty(), "Workflow owner required");
         let _guard = self.submissions.lock().await;
-        let root = workspace.canonicalize()?;
+        let root = source_base.canonicalize()?;
         if let Some(existing) = storage::get(&self.pool, run_id).await? {
             ensure!(
                 existing.owner == owner && existing.workspace == root.to_string_lossy(),
                 "Run belongs to another workspace/owner"
             );
             let package = self.saved_package(&existing.package_digest).await?;
+            if expected_package_digest.is_some_and(|expected| expected != package.digest) {
+                return Err(diagnostic(
+                    "PACKAGE_CHANGED",
+                    "expected_package_digest",
+                    "Run ID already names another package",
+                )
+                .into());
+            }
             ensure!(
                 package.source == source,
                 "Idempotency conflict: run_id already names different YAML"
             );
             return self.get(owner, run_id).await;
         }
-        let package = self.check(source, &root)?;
+        let package = self.check_prepared(source, &root, self.preparation(source, workspace)?)?;
+        if expected_package_digest.is_some_and(|expected| expected != package.digest) {
+            return Err(diagnostic(
+                "PACKAGE_CHANGED",
+                "expected_package_digest",
+                "Dependencies changed after preflight; check again before submitting",
+            )
+            .into());
+        }
         self.submit_package(owner, &root, run_id, package, invocation, None)
             .await
     }
@@ -675,7 +787,26 @@ impl WorkflowService {
         use gewu_protocol::workflow::WorkflowAction as Action;
         let operation = async {
             Ok::<_, anyhow::Error>(match action {
-                Action::Describe { section } => match section {
+                Action::DelegateExpert {
+                    run_id,
+                    reference,
+                    invocation: expert_invocation,
+                } => {
+                    self.delegate_expert(
+                        owner,
+                        workspace,
+                        &run_id,
+                        &reference,
+                        expert_invocation,
+                        invocation.clone(),
+                    )
+                    .await?
+                }
+                Action::Describe {
+                    section,
+                    cursor,
+                    limit,
+                } => match section {
                     None => json!({
                         "capabilities": [
                             "workspace-owned, revisioned YAML workflows",
@@ -684,7 +815,7 @@ impl WorkflowService {
                             "attempt retries handle delivery failures; max_rounds handles semantic review",
                             "@script runs trusted host code on Linux only; scripts are not sandboxed",
                         ],
-                        "schema_versions": [1],
+                        "schema_versions": [1, 4],
                         "limits": {"max_nodes": 128, "max_source_bytes": 262144, "default_max_steps": 1000, "default_timeout_ms": 1800000, "loop_body_nodes": [2, 8], "max_loop_rounds": 8, "host_worker_slots": self.worker_capacity, "reviewer_default_attempts": 3},
                         "rules": authoring_rules(),
                         "details": ["actions", "definition", "components", "example", "models"],
@@ -715,10 +846,18 @@ impl WorkflowService {
                     Some(gewu_protocol::workflow::WorkflowDescribeSection::Models) => {
                         json!({"section":"models","value":self.host.model_catalog_summary()})
                     }
+                    Some(
+                        section @ (gewu_protocol::workflow::WorkflowDescribeSection::Resources
+                        | gewu_protocol::workflow::WorkflowDescribeSection::Skills),
+                    ) => self
+                        .host
+                        .resource_catalog(section, cursor.as_deref(), limit)?,
                 },
                 Action::Preview { source } => {
                     let definition = WorkflowDefinition::parse(&source)?;
-                    let plan = compile(&definition)?;
+                    let prepared = self.preparation(&source, workspace)?;
+                    let expanded = self.expand(&definition, prepared.as_ref())?;
+                    let plan = compile(&expanded.definition)?;
                     json!({"graph":graph_view(&definition, &plan),"execution_check":"not_checked"})
                 }
                 Action::Show { target, node_id } => {
@@ -759,13 +898,14 @@ impl WorkflowService {
                     workflow_id,
                     source_path,
                     expected_revision,
+                    expected_preparation_digest,
                 } => {
                     self.apply(
                         owner,
                         workspace,
                         &workflow_id,
                         &source_path,
-                        expected_revision,
+                        (expected_revision, expected_preparation_digest.as_deref()),
                         invocation,
                     )
                     .await?
@@ -806,8 +946,8 @@ impl WorkflowService {
                         compact_run(self.get(owner, &run_id).await?)
                     } else {
                         let row = self.definition(owner, &workflow_id, Some(revision)).await?;
-                        let base = source_root(workspace, Some(row.base_dir))?;
-                        let package = self.check(&row.source, &base)?;
+                        let base = source_root(workspace, Some(row.base_dir.clone()))?;
+                        let package = self.check_revision(&row, &base).await?;
                         if package.digest != expected_package_digest {
                             return Err(diagnostic("PACKAGE_CHANGED","expected_package_digest","Resources changed after check; check this revision again before running").into());
                         }
@@ -858,18 +998,22 @@ impl WorkflowService {
                     json!({"bytes":bytes.len(),"sha256":row.source_digest,"cursor":cursor,"next_cursor":if end<bytes.len(){Some(end)}else{None},"content_base64":BASE64.encode(&bytes[cursor as usize..end])})
                 }
                 Action::Check { source, base_dir } => {
-                    json!({"package":public_package(self.check(&source,&source_root(workspace,base_dir)?)?)})
+                    let preparation = self.preparation(&source, workspace)?;
+                    json!({"package":public_package(self.check_prepared(&source,&source_root(workspace,base_dir)?,preparation)?)})
                 }
                 Action::Submit {
                     run_id,
                     source,
                     base_dir,
+                    expected_package_digest,
                 } => compact_run(
                     self.submit_in(
                         owner,
+                        workspace,
                         &source_root(workspace, base_dir)?,
                         &run_id,
                         &source,
+                        expected_package_digest.as_deref(),
                         invocation,
                     )
                     .await?,
@@ -1154,6 +1298,9 @@ impl WorkflowService {
 }
 
 fn error_view(error: &anyhow::Error) -> Value {
+    if let Some(error) = error.downcast_ref::<gewu_protocol::expert::ExpertError>() {
+        return serde_json::to_value(error).expect("Expert error serialization");
+    }
     let diagnostic = error.downcast_ref::<gewu_graph::graph::plan::PlanError>();
     let conflict = error.downcast_ref::<storage::RevisionConflict>();
     let code = if conflict.is_some() {

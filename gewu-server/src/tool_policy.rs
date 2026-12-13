@@ -10,6 +10,32 @@ use std::sync::Arc;
 use gewu_core::agent::ToolPolicy;
 use gewu_core::traits::Tool;
 
+/// Admission shared by scoped Chat and Workflow; unknown adapters fail closed.
+pub fn check_scoped_tool(name: &str, network: bool) -> anyhow::Result<()> {
+    let local = [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "apply_patch",
+        "glob",
+        "grep",
+        "bash",
+        "bash_output",
+        "bash_kill",
+        "skill",
+        "question",
+        "todowrite",
+        "resources",
+    ]
+    .contains(&name);
+    let web = network && ["webfetch", "websearch"].contains(&name);
+    anyhow::ensure!(
+        local || web,
+        "ENVIRONMENT_POLICY: Tool {name} is not permitted in this bound environment (network={network}); web tools require online access and delegation/external tools require a scoped adapter"
+    );
+    Ok(())
+}
+
 /// How one mode uses the shared tool set.
 pub struct ModeToolPolicy {
     /// Mode name, used for documentation and diagnostics.

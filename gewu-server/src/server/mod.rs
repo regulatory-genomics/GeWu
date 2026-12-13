@@ -381,6 +381,8 @@ async fn publish_idle_snapshot(state: &ServerState, session_id: &str, messages: 
         seq,
         model: Some(model),
         reasoning_effort,
+        profile: None,
+        profile_error: None,
     });
 }
 
@@ -739,6 +741,8 @@ struct ConnectionSession {
     inbox: Arc<SessionInbox>,
     /// The session's selected filesystem root.
     workspace: WorkspaceSummary,
+    /// Set when the stored profile could not be rebuilt at connect time.
+    profile_error: Option<gewu_protocol::expert::ExpertError>,
 }
 
 #[derive(Default)]
@@ -812,7 +816,7 @@ pub async fn serve(
     let state = Arc::new(ServerState {
         task_admission: Mutex::new(()),
         task_changes: tokio::sync::watch::channel(0).0,
-        bash_jobs: Default::default(),
+        bash_jobs: bootstrap.bash_jobs.clone(),
         workflow_service: tokio::sync::OnceCell::new(),
         bootstrap,
         token,
@@ -933,27 +937,597 @@ async fn accept_loop(
 // Sessions
 // ---------------------------------------------------------------------------
 
-impl ServerState {
-    async fn shutdown(&self) -> Result<()> {
-        let tasks = self.shutdown_tasks().await;
-        self.shutdown_turns().await;
-        let bash = self.bash_jobs.cleanup(None).await;
-        if let Some(service) = self.workflow_service.get() {
-            service.shutdown().await;
+struct PreparedChatProfile {
+    resolved: crate::experts::ResolvedProfile,
+    tools_unavailable: Vec<String>,
+    system_prompt: String,
+    tools: Vec<Arc<dyn gewu_core::traits::Tool>>,
+    tool_policy: gewu_core::agent::ToolPolicy,
+    reminder: gewu_core::agent::Reminder,
+    scope: Option<Arc<gewu_core::filesystem::FilesystemScope>>,
+    process: Option<Arc<gewu_core::types::ProcessEnvironment>>,
+    lock: gewu_protocol::expert::ProfileSelectionLock,
+}
+
+impl PreparedChatProfile {
+    /// `session_agents` stores the shell used to rebuild a session before the
+    /// stored selection is reapplied: the builtin base for Expert content, the
+    /// exact configured name otherwise.
+    fn agent_record(&self) -> &str {
+        match self.resolved.source_kind {
+            gewu_protocol::ProfileSourceKind::Expert => &self.resolved.base,
+            _ => &self.resolved.agent,
         }
-        let plugins = self.bootstrap.plugins.close_all().await;
-        let errors: Vec<_> = [tasks, bash, plugins]
-            .into_iter()
-            .filter_map(|result| result.err().map(|error| error.to_string()))
-            .collect();
-        anyhow::ensure!(errors.is_empty(), "shutdown cleanup: {}", errors.join("; "));
+    }
+
+    fn truncation(&self, workspace: &Path) -> gewu_core::middleware::TruncationService {
+        let service = gewu_core::middleware::TruncationService::new()
+            .with_dir(workspace.join(".gewu-truncation"));
+        match &self.scope {
+            Some(scope) => service.with_filesystem_scope(scope.clone()),
+            None => service,
+        }
+    }
+
+    /// The complete runtime replacement this preparation installs.
+    fn execution_profile(&self, workspace: &Path) -> gewu_core::agent::ExecutionProfile {
+        gewu_core::agent::ExecutionProfile {
+            system_prompt: self.system_prompt.clone(),
+            tools: self.tools.clone(),
+            reminder: self.reminder.clone(),
+            tool_policy: self.tool_policy.clone(),
+            working_directory: Some(workspace.to_path_buf()),
+            filesystem_scope: self.scope.clone(),
+            process_environment: self.process.clone(),
+            truncation: self.truncation(workspace),
+        }
+    }
+}
+
+/// The pre-staging identity of the workspace's registered chat runtime.
+///
+/// Staging paths and the persisted configuration digest both key on this value,
+/// so a changed manifest, launcher or network policy cannot reuse old bytes.
+fn chat_runtime_identity(
+    binding: Option<&(String, crate::workflows::resources::EnvironmentBinding)>,
+) -> Result<(serde_json::Value, Option<String>)> {
+    use gewu_tools::workflow::evaluation::{read_bounded, sha256};
+    let Some((name, binding)) = binding else {
+        return Ok((serde_json::Value::Null, None));
+    };
+    let manifest = read_bounded(&binding.runtime_manifest, 1024 * 1024).with_context(|| {
+        format!(
+            "ENVIRONMENT_REQUIRED: reading runtime manifest {}",
+            binding.runtime_manifest.display()
+        )
+    })?;
+    let manifest_sha256 = sha256(&manifest);
+    let launcher = read_bounded(Path::new("/usr/bin/bwrap"), 16 * 1024 * 1024)
+        .context("ENVIRONMENT_REQUIRED: reading the scoped-process launcher")?;
+    Ok((
+        serde_json::json!({
+            "binding": name,
+            "roots": binding.runtime_roots.iter()
+                .map(|path| path.to_string_lossy().to_string())
+                .collect::<Vec<_>>(),
+            "manifest": binding.runtime_manifest.to_string_lossy().to_string(),
+            "manifest_sha256": manifest_sha256,
+            "launcher_sha256": sha256(&launcher),
+            "network": binding.network,
+        }),
+        Some(manifest_sha256),
+    ))
+}
+
+async fn stored_profile_identity(
+    pool: &sqlx::SqlitePool,
+    session_id: &str,
+) -> Option<gewu_protocol::ProfileIdentity> {
+    let stored = gewu_storage::session_profile_state(pool, session_id)
+        .await
+        .ok()?;
+    let lock = stored.selection?;
+    Some(gewu_protocol::ProfileIdentity {
+        agent: lock.agent,
+        source_kind: lock.source_kind,
+        reference: lock.reference,
+        version: None,
+        revision: lock.revision,
+        configuration_digest: Some(lock.configuration_digest),
+    })
+}
+
+impl ServerState {
+    fn resource_artifacts(&self) -> crate::plugins::artifacts::ArtifactStore {
+        crate::plugins::artifacts::ArtifactStore::new(
+            self.bootstrap
+                .attachment_store
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join("resource-invocations"),
+        )
+    }
+
+    /// Resolve and stage one chat profile without touching durable state.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_chat_profile(
+        &self,
+        session_id: &str,
+        workspace: &WorkspaceSummary,
+        target: &str,
+        options: &crate::experts::ProfileOptions,
+        provider: Arc<dyn gewu_core::traits::LlmProvider>,
+        context_limit: usize,
+        expected_revision: u64,
+        previous_agent: Option<&str>,
+    ) -> Result<PreparedChatProfile> {
+        let workspace_path = PathBuf::from(&workspace.path);
+        let service = self.workflow_service().await?;
+        let host = service.host();
+        let catalog = host.expert_catalog();
+        let configured_agents = self
+            .bootstrap
+            .agents
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    crate::experts::ConfiguredProfile {
+                        primary: entry.primary,
+                        base: entry.base.clone(),
+                        instructions: entry.instructions.clone(),
+                        tools: entry.tools.clone(),
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut resolved = crate::experts::resolve_profile(
+            catalog.as_deref(),
+            &configured_agents,
+            &workspace_path,
+            target,
+            options,
+        )
+        .context("resolving the chat profile")?;
+        let is_expert = resolved.source_kind == gewu_protocol::ProfileSourceKind::Expert;
+        let mut configured = host
+            .chat_environment_binding(&workspace.id)
+            .filter(|(_, binding)| is_expert || binding.schema_version == 2);
+        let scoped = is_expert || configured.is_some();
+        if let Some((_, binding)) = &mut configured
+            && let Some(catalog) = &catalog
+        {
+            binding
+                .runtime_roots
+                .extend(catalog.package_runtime_roots(&resolved.tools)?);
+        }
+        let configured = configured
+            .map(|(name, binding)| anyhow::Ok((name, binding.with_network_support()?)))
+            .transpose()?;
+        if let Some(explicit) = &resolved.environment {
+            anyhow::ensure!(
+                configured
+                    .as_ref()
+                    .is_some_and(|(name, _)| explicit.binding == *name),
+                "ENVIRONMENT_REQUIRED: explicit environment does not match the workspace chat runtime"
+            );
+        }
+        let (mut runtime_identity, runtime_manifest_sha256) = if scoped {
+            chat_runtime_identity(configured.as_ref())?
+        } else {
+            (serde_json::Value::Null, None)
+        };
+        // Activation resolves the Expert's declared slots against this workspace
+        // before staging, so the profile directory and the snapshot agree.
+        let mut dynamic_catalog = None;
+        let chat_sources = if is_expert {
+            let mut sources = host.resource_sources(&workspace.id, None)?;
+            if resolved.data_requirements.is_empty()
+                && resolved.resource_slots.is_empty()
+                && !resolved.has_fixed_data
+                && let Some(config) = catalog.as_ref().and_then(|c| c.resource_catalog())
+                && let crate::experts::InstructionsMode::Append(text) = &mut resolved.instructions
+            {
+                let executables = crate::experts::selected_executables(&resolved.tools)?;
+                if executables.contains_key(&config.inspector) {
+                    let view = sources
+                        .activate_catalog(config, &workspace_path, &resolved.agent, &executables)
+                        .await?;
+                    if view["candidates"]
+                        .as_object()
+                        .is_some_and(|c| !c.is_empty())
+                    {
+                        catalog.as_ref().unwrap().check_inspector(&executables)?;
+                    }
+                    text.push_str(&config.chat_instructions(&view, &executables)?);
+                    dynamic_catalog = Some(view);
+                }
+            }
+            Some(Arc::new(sources))
+        } else {
+            None
+        };
+        let slot_resolution = match &chat_sources {
+            Some(sources) if is_expert => Some(Arc::new(
+                crate::experts::resolve_tool_slots(
+                    sources,
+                    &resolved.resource_slots,
+                    &resolved.tools,
+                )
+                .await?,
+            )),
+            _ => None,
+        };
+        let (grants, scope, process, skill_infos) = if scoped {
+            let requires_process = resolved.native_tools.as_ref().is_none_or(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| matches!(tool.as_str(), "bash" | "bash_output" | "bash_kill"))
+            });
+            let configured_binding = configured.as_ref().map(|(_, binding)| binding);
+            let mut staging_identity = serde_json::json!({
+                "agent": resolved.agent,
+                "reference": resolved.reference,
+                "bindings": resolved.bindings,
+                "environment": resolved.environment,
+                "runtime": runtime_identity,
+            });
+            if let Some(view) = dynamic_catalog {
+                staging_identity["dataset_catalog"] = view;
+            }
+            if !resolved.tools.is_empty() {
+                staging_identity["cli_contract_sha256"] =
+                    serde_json::json!(gewu_tools::workflow::evaluation::sha256(
+                        &crate::experts::cli_contract(&resolved.tools)?
+                    ));
+            }
+            if let Some(resolution) = &slot_resolution {
+                staging_identity["resource_catalog_revision"] =
+                    serde_json::json!(resolution.catalog_revision);
+                staging_identity["slot_references"] = serde_json::json!(resolution.callable());
+            }
+            let provisional = gewu_protocol::expert::canonical_digest(&staging_identity)?;
+            let environment =
+                crate::experts::prepare_chat_environment(crate::experts::ChatEnvironmentRequest {
+                    workspace: &workspace_path,
+                    session_id,
+                    host_state: self
+                        .bootstrap
+                        .attachment_store
+                        .parent()
+                        .unwrap_or(Path::new(".")),
+                    configuration_digest: &provisional,
+                    runtime_roots: configured_binding
+                        .map(|binding| binding.runtime_roots.as_slice())
+                        .unwrap_or(&[]),
+                    runtime_manifest: configured_binding
+                        .map(|binding| binding.runtime_manifest.as_path()),
+                    runtime_manifest_sha256: runtime_manifest_sha256.as_deref(),
+                    network: configured_binding.is_some_and(|binding| binding.network),
+                    requires_process,
+                    cli_tools: &resolved.tools,
+                })?;
+            let skill_infos =
+                crate::experts::stage_skills(&environment.profile_dir, &resolved.skills)
+                    .context("staging the selected skills")?;
+            if let Some(resolution) = &slot_resolution {
+                crate::experts::write_activation(&environment.profile_dir, resolution)?;
+            }
+            (
+                environment.grants,
+                Some(environment.scope),
+                environment.process,
+                skill_infos,
+            )
+        } else {
+            // Builtin/config profiles keep the host's legacy unscoped shell;
+            // no Expert grant is inherited from the previous selection.
+            (Vec::new(), None, None, Vec::new())
+        };
+
+        let mut extra_tools = self
+            .workflow_tools(&workspace_path)
+            .await
+            .context("loading workspace tools")?;
+        let resource_calls = if let Some(sources) = chat_sources {
+            let mut resources_tool = crate::experts::ResourcesTool::from_sources(sources.clone());
+            if let Some(resolution) = &slot_resolution {
+                resources_tool = resources_tool.with_slots(resolution.clone());
+            }
+            extra_tools.push(Arc::new(resources_tool));
+            let artifacts = self.resource_artifacts();
+            Some(Arc::new(crate::experts::ResourceCalls {
+                sources,
+                pool: self.bootstrap.pool.clone(),
+                staging: artifacts.root().join("live"),
+                artifacts,
+                requirements: resolved.data_requirements.clone(),
+                fixed: resolved.fixed_data.clone(),
+                slots: slot_resolution
+                    .as_ref()
+                    .map(|resolution| resolution.callable())
+                    .unwrap_or_default(),
+            }))
+        } else {
+            None
+        };
+        if let Some(resolution) = &slot_resolution
+            && let crate::experts::InstructionsMode::Append(text) = &mut resolved.instructions
+        {
+            text.push_str(&resolution.prompt_summary());
+        }
+        let (tools, mut system_prompt, _registry) = registry::chat_profile_bundle(
+            registry::ProfileInputs {
+                bash_jobs: Some(self.bootstrap.bash_jobs.clone()),
+                model_catalog: Some(registry::ModelCatalog {
+                    entries: Arc::new(self.bootstrap.models.clone()),
+                    default: self.bootstrap.model_selector.clone(),
+                }),
+                name: &resolved.base,
+                provider,
+                pool: self.bootstrap.pool.clone(),
+                working_directory: workspace_path.clone(),
+                additional_tools: extra_tools.clone(),
+                skills: if scoped {
+                    Vec::new()
+                } else {
+                    self.bootstrap.skills.clone()
+                },
+                enforcement: self.bootstrap.enforcement,
+                image_limits: self.bootstrap.image_limits,
+                context_limit: Some(context_limit),
+                agents: self.bootstrap.agents.clone(),
+                workflow_progress: Some(self.workflow_progress.clone()),
+                question_broker: Some(self.questions.clone()),
+                // Chat/expert profiles are built from `&self`; only the
+                // session-creation path has the `Arc<ServerState>` needed to
+                // hand out a live task host.
+                task_host: None,
+                session_id,
+            },
+            registry::ChatBundleRequest {
+                base: &resolved.base,
+                native_tools: resolved.native_tools.as_deref(),
+                instructions: &resolved.instructions,
+                skill_infos,
+                extra_tools,
+                scope_network: scoped.then(|| {
+                    configured
+                        .as_ref()
+                        .map(|(_, binding)| binding.network)
+                        .unwrap_or(true)
+                }),
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("building the chat tool bundle: {error:#}"))?;
+        let tools = if is_expert && !resolved.tools.is_empty() {
+            let manifest = configured
+                .as_ref()
+                .context("ENVIRONMENT_REQUIRED: CLI runtime is missing")?
+                .1
+                .runtime_manifest
+                .clone();
+            let hash = runtime_manifest_sha256
+                .as_ref()
+                .context("ENVIRONMENT_REQUIRED: CLI runtime identity is missing")?;
+            tools
+                .into_iter()
+                .map(|tool| {
+                    if tool.name() == "bash" {
+                        crate::experts::guard_cli(
+                            tool,
+                            resolved.tools.clone(),
+                            manifest.clone(),
+                            hash.clone(),
+                        )
+                    } else {
+                        tool
+                    }
+                })
+                .collect()
+        } else {
+            tools
+        };
+        let tools = if let Some(calls) = resource_calls {
+            tools.into_iter().map(|tool| calls.wrap(tool)).collect()
+        } else {
+            tools
+        };
+        let (tools, tools_unavailable) =
+            match gewu_storage::session_tools(&self.bootstrap.pool, session_id).await? {
+                Some(declared) => narrow_tools(&tools, &declared),
+                None => (tools, Vec::new()),
+            };
+        let tool_policy = registry::profile_tool_policy(
+            &resolved.base,
+            &self.bootstrap.agents,
+            &self.bootstrap.mcp_tools,
+        );
+        if scoped
+            && (resolved.native_tools.is_none()
+                || configured
+                    .as_ref()
+                    .is_some_and(|(_, binding)| binding.schema_version == 2))
+        {
+            let network = configured
+                .as_ref()
+                .map(|(_, binding)| binding.network)
+                .unwrap_or(true);
+            let mut unavailable_tools = BTreeMap::new();
+            for name in [
+                "webfetch",
+                "websearch",
+                "task",
+                "workflow_start",
+                "workflow_status",
+                "workflow_cancel",
+                "workflow",
+            ] {
+                if !tools.iter().any(|tool| tool.name() == name) {
+                    let reason = crate::tool_policy::check_scoped_tool(name, network)
+                        .err()
+                        .map(|error| error.to_string())
+                        .unwrap_or_else(|| "Not selected by this profile's exact tool list".into());
+                    unavailable_tools.insert(name.into(), reason);
+                }
+            }
+            let context = gewu_protocol::expert::ExecutionContext {
+                schema_version: 1,
+                network,
+                environment: configured.as_ref().map(|(name, _)| name.clone()),
+                filesystem_scoped: true,
+                tools: tools.iter().map(|tool| tool.name().to_string()).collect(),
+                unavailable_tools,
+            };
+            let context = serde_json::to_value(context)?;
+            system_prompt.push_str(
+                "\n\nEffective host execution context (authority, not a domain request):\n",
+            );
+            system_prompt.push_str(&serde_json::to_string(&context)?);
+            runtime_identity["execution_context"] = context;
+        }
+        let root_digest = crate::experts::workspace_root_digest(&workspace_path)?;
+        let scope_digest = crate::experts::scope_digest(&grants)?;
+        let lock = resolved.selection_lock(
+            expected_revision.saturating_add(1),
+            &workspace.id,
+            &root_digest,
+            &scope_digest,
+            scoped.then_some(&runtime_identity),
+        )?;
+        Ok(PreparedChatProfile {
+            tools_unavailable,
+            reminder: registry::profile_reminder(previous_agent, target),
+            resolved,
+            system_prompt,
+            tools,
+            tool_policy,
+            scope,
+            process,
+            lock,
+        })
+    }
+
+    /// A profile or workspace transition must not strand owned background work
+    /// in the previous scope.
+    pub(super) fn ensure_no_active_jobs(&self, session_id: &str) -> Result<()> {
+        let active = self.bootstrap.bash_jobs.active_owned(session_id);
+        anyhow::ensure!(
+            active.is_empty(),
+            "BACKGROUND_JOBS_ACTIVE: owned jobs still running: {}",
+            active.join(", ")
+        );
         Ok(())
+    }
+
+    /// Move a session to another workspace. A stored selection is re-resolved
+    /// and committed with the new workspace atomically, so the visible
+    /// workspace, the persisted identity and the installed grants cannot drift
+    /// apart. Legacy sessions without a selection keep the old behavior.
+    pub(super) async fn apply_session_workspace(
+        &self,
+        current: &ConnectionSession,
+        workspace: &WorkspaceSummary,
+        expected: Option<u64>,
+    ) -> Result<ConnectionSession> {
+        let stored =
+            gewu_storage::session_profile_state(&self.bootstrap.pool, &current.session_id).await?;
+        if let Some(expected) = expected
+            && expected != stored.revision
+        {
+            anyhow::bail!(
+                "PROFILE_CONFLICT: expected revision {expected}; current revision is {}",
+                stored.revision
+            );
+        }
+        let versioned_workspace = self
+            .workflow_service()
+            .await?
+            .host()
+            .chat_environment_binding(&workspace.id)
+            .is_some_and(|(_, binding)| binding.schema_version == 2);
+        if stored.selection.is_none() && !versioned_workspace {
+            gewu_storage::set_session_workspace(
+                &self.bootstrap.pool,
+                &current.session_id,
+                &workspace.id,
+            )
+            .await?;
+            current
+                .agent
+                .lock()
+                .await
+                .set_working_directory(PathBuf::from(&workspace.path));
+            return Ok(ConnectionSession {
+                workspace: workspace.clone(),
+                ..current.clone()
+            });
+        }
+        let (target, options) = match &stored.selection {
+            Some(lock) => (
+                lock.reference.clone(),
+                crate::experts::ProfileOptions {
+                    bindings: lock.bindings.clone(),
+                    environment: lock.environment.clone(),
+                },
+            ),
+            None => (current.agent_name.clone(), Default::default()),
+        };
+        let prepared = self
+            .prepare_chat_profile(
+                &current.session_id,
+                workspace,
+                &target,
+                &options,
+                current.provider.clone(),
+                current.context_limit,
+                stored.revision,
+                Some(&current.agent_name),
+            )
+            .await?;
+        let reminder = serde_json::to_string(&prepared.reminder)?;
+        match gewu_storage::commit_session_profile(
+            &self.bootstrap.pool,
+            &current.session_id,
+            stored.revision,
+            &prepared.lock,
+            prepared.agent_record(),
+            &reminder,
+            Some(&workspace.id),
+        )
+        .await?
+        {
+            gewu_storage::ProfileCommit::Committed => {}
+            gewu_storage::ProfileCommit::Conflict { expected, current } => anyhow::bail!(
+                "PROFILE_CONFLICT: expected revision {expected}; current revision is {current}"
+            ),
+        }
+        let workspace_path = PathBuf::from(&workspace.path);
+        let mut agent = current.agent.lock().await;
+        agent.install_profile(prepared.execution_profile(&workspace_path))?;
+        let tools = agent.list_tools();
+        drop(agent);
+        Ok(ConnectionSession {
+            workspace: workspace.clone(),
+            agent_name: prepared.resolved.agent.clone(),
+            tools,
+            profile_error: None,
+            ..current.clone()
+        })
     }
 
     async fn workflow_service(&self) -> Result<Arc<crate::workflows::WorkflowService>> {
         Ok(self
             .workflow_service
             .get_or_try_init(|| async {
+                let catalog = Arc::new(crate::experts::ExpertCatalog::new(
+                    self.bootstrap
+                        .attachment_store
+                        .parent()
+                        .unwrap_or(Path::new("."))
+                        .join("expert-content"),
+                    self.bootstrap.expert_config.clone(),
+                )?);
                 let host = crate::workflows::WorkflowHost::new(
                     self.bootstrap.pool.clone(),
                     registry::ModelCatalog {
@@ -963,7 +1537,10 @@ impl ServerState {
                     self.bootstrap.skills.clone(),
                     self.bootstrap.agents.clone(),
                     self.bootstrap.image_limits,
-                );
+                )
+                .with_experts(catalog)
+                .with_resources(self.bootstrap.workflow_resources.clone())
+                .with_workspace_roots(self.bootstrap.workspace_roots.clone());
                 let service = crate::workflows::WorkflowService::new_with_worker_capacity(
                     self.bootstrap.pool.clone(),
                     self.bootstrap
@@ -1096,7 +1673,10 @@ impl ServerState {
             Some(name) => name,
             None => gewu_storage::session_agent(&self.bootstrap.pool, &session_id).await?,
         };
-        if !registry::list_agent_names().contains(&agent_name) {
+        if !registry::list_primary_agents(&self.bootstrap.agents)
+            .iter()
+            .any(|agent| agent.name == agent_name)
+        {
             anyhow::bail!("Unknown agent profile: {}", agent_name);
         }
 
@@ -1116,17 +1696,36 @@ impl ServerState {
         } else {
             stored_id.clone().unwrap_or_else(|| "cwd".into())
         };
+        let stored_profile =
+            gewu_storage::session_profile_state(&self.bootstrap.pool, &session_id).await?;
+        let mut workspace_unavailable = None;
         let workspace = if use_requested_workspace {
             self.workspace(&workspace_id)?
         } else {
-            self.workspace(&workspace_id).unwrap_or_else(|error| {
-                warn!(
-                    "session {} has invalid workspace '{}': {}; using cwd",
-                    session_id, workspace_id, error
-                );
-                self.workspace("cwd")
-                    .expect("cwd workspace is always configured")
-            })
+            match self.workspace(&workspace_id) {
+                Ok(workspace) => workspace,
+                // A selected domain profile keeps its history readable even
+                // when its saved workspace disappeared. The shell runs nothing
+                // until an explicit switch rebinds workspace and profile.
+                Err(error) if stored_profile.selection.is_some() => {
+                    warn!(
+                        "session {} saved workspace '{}' is unavailable: {}; \
+                         loading a blocked shell",
+                        session_id, workspace_id, error
+                    );
+                    workspace_unavailable = Some(error.to_string());
+                    self.workspace("cwd")
+                        .expect("cwd workspace is always configured")
+                }
+                Err(error) => {
+                    warn!(
+                        "session {} has invalid workspace '{}': {}; using cwd",
+                        session_id, workspace_id, error
+                    );
+                    self.workspace("cwd")
+                        .expect("cwd workspace is always configured")
+                }
+            }
         };
         workspaces::remember_runtime_workspace(self, &workspace).await;
         let workspace_path = std::path::PathBuf::from(&workspace.path);
@@ -1171,6 +1770,7 @@ impl ServerState {
 
         let (agent, _registry) = create_agent(
             registry::ProfileInputs {
+                bash_jobs: Some(self.bootstrap.bash_jobs.clone()),
                 model_catalog: Some(registry::ModelCatalog {
                     entries: Arc::new(self.bootstrap.models.clone()),
                     default: self.bootstrap.model_selector.clone(),
@@ -1187,13 +1787,15 @@ impl ServerState {
                 agents: self.bootstrap.agents.clone(),
                 workflow_progress: Some(self.workflow_progress.clone()),
                 question_broker: Some(self.questions.clone()),
-                bash_jobs: Some(self.bash_jobs.clone()),
                 task_host: Some(self.task_host()),
                 session_id: &session_id,
             },
             self.bootstrap.log_writer.clone(),
         )
         .await?;
+        let session_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM session_agents WHERE session_id = ? UNION ALL SELECT 1 FROM memory_messages WHERE session_id = ?)"
+        ).bind(&session_id).bind(&session_id).fetch_one(&self.bootstrap.pool).await?;
         info!(
             "Created session {} (agent: {}, model: {}, effort: {})",
             session_id,
@@ -1220,6 +1822,126 @@ impl ServerState {
             let mut agent = agent.lock().await;
             patch_dangling_tool_calls(&mut agent).await;
         }
+        // A stored domain selection is reapplied before the session is
+        // published; the creation row stays on the builtin base so a later
+        // reconnect can rebuild the shell and restore the exact profile.
+        let mut active_name = agent_name.clone();
+        let mut profile_error = None;
+        if let Some(error) = workspace_unavailable {
+            // Keep the persisted workspace untouched; only an explicit
+            // workspace/agent switch may commit a new one.
+            let mut expert_error = gewu_protocol::expert::ExpertError::new(
+                "PROFILE_RESTORE_FAILED",
+                "workspace",
+                format!(
+                    "PROFILE_RESTORE_FAILED: the saved workspace '{}' is unavailable: {error}; \
+                     select a workspace to continue",
+                    workspace_id
+                ),
+            );
+            expert_error.retryable = true;
+            expert_error.suggested_fix =
+                "Select an available workspace, then select an agent if prompted.".into();
+            profile_error = Some(expert_error);
+        } else if let Some(lock) = &stored_profile.selection {
+            // Restore the exact frozen preparation, not "whatever currently
+            // carries this id": installing a newer version must not brick the
+            // conversation. A failure keeps the shell usable for an explicit
+            // recovery switch but blocks questions until then.
+            let restored = match self
+                .prepare_chat_profile(
+                    &session_id,
+                    &workspace,
+                    &lock.reference,
+                    &crate::experts::ProfileOptions {
+                        bindings: lock.bindings.clone(),
+                        environment: lock.environment.clone(),
+                    },
+                    provider.clone(),
+                    entry.context_limit,
+                    lock.revision.saturating_sub(1),
+                    None,
+                )
+                .await
+            {
+                Ok(prepared)
+                    if prepared.lock.configuration_digest == lock.configuration_digest
+                        && prepared.lock.execution_context == lock.execution_context =>
+                {
+                    Ok(prepared)
+                }
+                Ok(_) => Err(anyhow::anyhow!(
+                    "saved profile configuration changed; select the agent again"
+                )),
+                Err(error) => Err(error),
+            };
+            match restored {
+                Ok(prepared) => {
+                    let mut agent = agent.lock().await;
+                    agent.install_profile(prepared.execution_profile(&workspace_path))?;
+                    active_name = lock.agent.clone();
+                }
+                Err(error) => {
+                    warn!(
+                        "session {} could not restore profile '{}': {error}",
+                        session_id, lock.agent
+                    );
+                    let mut expert_error = gewu_protocol::expert::ExpertError::new(
+                        "PROFILE_RESTORE_FAILED",
+                        "profile",
+                        format!(
+                            "PROFILE_RESTORE_FAILED: could not restore '{}': {error}",
+                            lock.agent
+                        ),
+                    );
+                    expert_error.retryable = true;
+                    expert_error.suggested_fix =
+                        "Select an available agent to continue this conversation.".into();
+                    profile_error = Some(expert_error);
+                }
+            }
+        } else if !session_exists
+            && self
+                .workflow_service()
+                .await?
+                .host()
+                .chat_environment_binding(&workspace.id)
+                .is_some_and(|(_, binding)| binding.schema_version == 2)
+        {
+            let prepared = self
+                .prepare_chat_profile(
+                    &session_id,
+                    &workspace,
+                    &agent_name,
+                    &Default::default(),
+                    provider.clone(),
+                    entry.context_limit,
+                    stored_profile.revision,
+                    None,
+                )
+                .await?;
+            let reminder = serde_json::to_string(&prepared.reminder)?;
+            anyhow::ensure!(
+                matches!(
+                    gewu_storage::commit_session_profile(
+                        &self.bootstrap.pool,
+                        &session_id,
+                        stored_profile.revision,
+                        &prepared.lock,
+                        prepared.agent_record(),
+                        &reminder,
+                        Some(&workspace.id),
+                    )
+                    .await?,
+                    gewu_storage::ProfileCommit::Committed
+                ),
+                "PROFILE_CONFLICT: session changed during context installation"
+            );
+            agent
+                .lock()
+                .await
+                .install_profile(prepared.execution_profile(&workspace_path))?;
+        }
         if use_requested_workspace {
             gewu_storage::set_session_workspace(&self.bootstrap.pool, &session_id, &workspace_id)
                 .await?;
@@ -1239,7 +1961,7 @@ impl ServerState {
         let entry = ConnectionSession {
             agent,
             session_id,
-            agent_name,
+            agent_name: active_name,
             model,
             provider,
             reasoning_effort,
@@ -1248,6 +1970,7 @@ impl ServerState {
             tools_unavailable,
             inbox: Arc::new(SessionInbox::default()),
             workspace,
+            profile_error,
         };
         entry.inbox.steering.enable_durable();
         *current = Some(entry.clone());
@@ -1326,6 +2049,22 @@ impl ServerState {
             notified.await;
         }
         Some(request_id)
+    }
+
+    async fn shutdown(&self) -> Result<()> {
+        let tasks = self.shutdown_tasks().await;
+        self.shutdown_turns().await;
+        let bash = self.bash_jobs.cleanup(None).await;
+        if let Some(service) = self.workflow_service.get() {
+            service.shutdown().await;
+        }
+        let plugins = self.bootstrap.plugins.close_all().await;
+        let errors: Vec<_> = [tasks, bash, plugins]
+            .into_iter()
+            .filter_map(|result| result.err().map(|error| error.to_string()))
+            .collect();
+        anyhow::ensure!(errors.is_empty(), "shutdown cleanup: {}", errors.join("; "));
+        Ok(())
     }
 
     async fn shutdown_turns(&self) {
@@ -1939,6 +2678,7 @@ async fn queue_agent_switch(
         session_id: current.session_id.clone(),
         agent: target.to_string(),
         tools: current.tools.clone(),
+        profile: None,
         pending: true,
     }))
 }
@@ -1986,6 +2726,30 @@ async fn handle_request(
             .map_err(|e| RequestError::Failed(e.to_string()))?;
     }
     match request.op {
+        Op::Expert(action) => {
+            let workspace = if session.is_some() || request.session_id.is_some() {
+                state
+                    .get_or_create_session(session, request.session_id, request.agent)
+                    .await
+                    .map_err(|e| RequestError::Failed(e.to_string()))?
+                    .workspace
+            } else {
+                state
+                    .workspace(request.workspace.as_deref().unwrap_or("cwd"))
+                    .map_err(|e| RequestError::Failed(e.to_string()))?
+            };
+            let root = PathBuf::from(&workspace.path)
+                .canonicalize()
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
+            let service = state
+                .workflow_service()
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
+            Ok(Handled::Reply(ServerMessage::Expert {
+                id: request.id,
+                result: service.handle_expert(&root, action).await,
+            }))
+        }
         Op::Task(action) => {
             let owner = request
                 .session_id
@@ -2017,6 +2781,30 @@ async fn handle_request(
         }
         Op::Observe(query) if !matches!(query, protocol::Observation::Bash { .. }) => {
             subagents::observe(state, request.id, request.session_id, query).await
+        }
+        Op::Observe(protocol::Observation::ResourceUse {
+            invocation_id,
+            cursor,
+            limit,
+        }) => {
+            let owner = request
+                .session_id
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| RequestError::Invalid("session_id is required".into()))?;
+            let result = crate::experts::read_resource_use(
+                &state.bootstrap.pool,
+                &state.resource_artifacts(),
+                &owner,
+                &invocation_id,
+                cursor.as_deref(),
+                limit,
+            )
+            .await
+            .map_err(|e| RequestError::Failed(e.to_string()))?;
+            Ok(Handled::Reply(ServerMessage::Observation {
+                id: request.id,
+                result,
+            }))
         }
         op @ (Op::BashDetach { .. } | Op::Observe(_) | Op::ListBashJobs) => {
             bash_jobs::handle(state, session.as_ref(), request.id, request.session_id, op).await
@@ -2282,18 +3070,28 @@ async fn handle_request(
                 })
         }
         Op::SwitchAgent { agent: target } => {
-            if !["build", "plan"].contains(&target.as_str()) {
-                return Err(RequestError::Invalid(
-                    "switch_agent supports build or plan".into(),
-                ));
-            }
+            let request_id = request.id.clone();
+            // One code path for builtin, configured and packaged profiles:
+            // resolve, stage, CAS-commit and swap the complete execution profile.
             let current = state
                 .get_or_create_session(session, request.session_id, None)
                 .await
-                .map_err(|e| RequestError::Failed(e.to_string()))?;
+                .map_err(|e| {
+                    tracing::error!("switch_agent could not open the session: {e:#}");
+                    RequestError::Failed(e.to_string())
+                })?;
             if running
                 .as_ref()
                 .is_some_and(|active| active.session_id == current.session_id)
+                && matches!(target.as_str(), "build" | "plan")
+                && request.expected_profile_revision.is_none()
+                && request.profile_bindings.is_none()
+                && request.profile_environment.is_none()
+                && gewu_storage::session_profile_state(&state.bootstrap.pool, &current.session_id)
+                    .await
+                    .map_err(|e| RequestError::Failed(e.to_string()))?
+                    .selection
+                    .is_none()
                 && let Some(reply) =
                     queue_agent_switch(state, &current, &request.id, &target).await?
             {
@@ -2301,35 +3099,151 @@ async fn handle_request(
             }
             if !state.claim_session(&current.session_id).await {
                 return Err(RequestError::Failed(
-                    "session is busy on another connection".into(),
+                    "SESSION_BUSY: session is busy on another connection".into(),
                 ));
             }
-            let mut current = claimed_session(state, current).await;
-            let session_id = current.session_id.clone();
-            let agent_arc = current.agent.clone();
-            let result = {
-                let mut agent = agent_arc.lock().await;
-                apply_agent_switch(state, &mut current, &mut agent, &target).await
-            };
-            let result = match result {
-                Ok((tools, _)) => {
-                    state
-                        .sessions
-                        .lock()
+            let result = async {
+                state
+                    .ensure_no_active_jobs(&current.session_id)
+                    .map_err(|e| RequestError::Failed(e.to_string()))?;
+                let before =
+                    gewu_storage::session_profile_state(&state.bootstrap.pool, &current.session_id)
                         .await
-                        .insert(session_id.clone(), current.clone());
-                    *session = Some(current);
-                    Ok(Handled::Reply(ServerMessage::AgentSwitched {
-                        id: request.id,
-                        session_id: session_id.clone(),
-                        agent: target,
-                        tools,
-                        pending: false,
-                    }))
+                        .map_err(|e| RequestError::Failed(e.to_string()))?;
+                let expected = request.expected_profile_revision.unwrap_or(before.revision);
+                if expected != before.revision {
+                    return Ok(Handled::Reply(ServerMessage::Error {
+                        id: Some(request_id.clone()),
+                        error: "The active agent changed; refresh the selection before sending."
+                            .into(),
+                        details: Some(crate::experts::conflict_error(
+                            "expected_profile_revision",
+                            format!(
+                                "Expected revision {expected}; current revision is {}.",
+                                before.revision
+                            ),
+                        )),
+                    }));
                 }
-                Err(error) => Err(error),
-            };
-            state.release_session(&session_id).await;
+                let options = crate::experts::ProfileOptions {
+                    bindings: request.profile_bindings.clone().unwrap_or_default(),
+                    environment: request.profile_environment.clone().flatten(),
+                };
+                // Only explicit selection can fetch a release. Restores use the stored lock.
+                let target = if gewu_protocol::expert::exact_reference(&target)
+                    && !state.bootstrap.agents.contains_key(&target)
+                {
+                    state
+                        .workflow_service()
+                        .await
+                        .map_err(|e| RequestError::Failed(e.to_string()))?
+                        .ensure_expert(
+                            Path::new(&current.workspace.path),
+                            Some(&target),
+                            None,
+                            &options.bindings,
+                        )
+                        .await
+                        .map_err(|e| RequestError::Failed(e.to_string()))?
+                        .reference
+                } else {
+                    target
+                };
+                let prepared = state
+                    .prepare_chat_profile(
+                        &current.session_id,
+                        &current.workspace,
+                        &target,
+                        &options,
+                        current.provider.clone(),
+                        current.context_limit,
+                        expected,
+                        Some(&current.agent_name),
+                    )
+                    .await
+                    .map_err(|e| {
+                        tracing::error!("switch_agent could not prepare the profile: {e:#}");
+                        RequestError::Failed(e.to_string())
+                    })?;
+                // The same effective configuration is a no-op only when that
+                // profile is actually installed here: a shell left by a failed
+                // restore must be replaced, not acknowledged.
+                if let Some(lock) = &before.selection
+                    && current.profile_error.is_none()
+                    && current.agent_name == prepared.resolved.agent
+                    && lock.configuration_digest == prepared.lock.configuration_digest
+                {
+                    return Ok(Handled::Reply(ServerMessage::AgentSwitched {
+                        id: request_id,
+                        session_id: current.session_id.clone(),
+                        agent: prepared.resolved.agent.clone(),
+                        tools: current.tools.clone(),
+                        profile: Some(
+                            prepared
+                                .resolved
+                                .identity(before.revision, Some(lock.configuration_digest.clone())),
+                        ),
+                        pending: false,
+                    }));
+                }
+                let reminder = serde_json::to_string(&prepared.reminder)
+                    .map_err(|e| RequestError::Failed(e.to_string()))?;
+                let commit = gewu_storage::commit_session_profile(
+                    &state.bootstrap.pool,
+                    &current.session_id,
+                    expected,
+                    &prepared.lock,
+                    prepared.agent_record(),
+                    &reminder,
+                    Some(&current.workspace.id),
+                )
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
+                if let gewu_storage::ProfileCommit::Conflict { expected, current } = commit {
+                    return Ok(Handled::Reply(ServerMessage::Error {
+                        id: Some(request_id),
+                        error: "The active agent changed; refresh the selection before sending."
+                            .into(),
+                        details: Some(crate::experts::conflict_error(
+                            "expected_profile_revision",
+                            format!("Expected revision {expected}; current revision is {current}."),
+                        )),
+                    }));
+                }
+                let workspace_path = PathBuf::from(&current.workspace.path);
+                let mut agent = current.agent.lock().await;
+                agent
+                    .install_profile(prepared.execution_profile(&workspace_path))
+                    .map_err(|e| RequestError::Failed(e.to_string()))?;
+                let tools = agent.list_tools();
+                drop(agent);
+                let replacement = ConnectionSession {
+                    agent_name: prepared.resolved.agent.clone(),
+                    tools_unavailable: prepared.tools_unavailable.clone(),
+                    tools: tools.clone(),
+                    profile_error: None,
+                    ..current.clone()
+                };
+                *session = Some(replacement.clone());
+                state
+                    .sessions
+                    .lock()
+                    .await
+                    .insert(current.session_id.clone(), replacement);
+                Ok(Handled::Reply(ServerMessage::AgentSwitched {
+                    id: request_id,
+                    session_id: current.session_id.clone(),
+                    agent: prepared.resolved.agent.clone(),
+                    tools,
+                    profile: Some(prepared.resolved.identity(
+                        prepared.lock.revision,
+                        Some(prepared.lock.configuration_digest.clone()),
+                    )),
+                    pending: false,
+                }))
+            }
+            .await;
+            state.release_session(&current.session_id).await;
             result
         }
         Op::SwitchWorkspace { workspace } => workspaces::activate(
@@ -2338,6 +3252,7 @@ async fn handle_request(
             running.is_some(),
             request.id,
             request.session_id,
+            request.expected_profile_revision,
             workspaces::Activation::Switch(workspace),
         )
         .await
@@ -2348,6 +3263,7 @@ async fn handle_request(
             running.is_some(),
             request.id,
             request.session_id,
+            request.expected_profile_revision,
             workspaces::Activation::Add(path),
         )
         .await
@@ -2568,13 +3484,117 @@ async fn handle_request(
         }
 
         Op::ListAgents => {
-            let agents = registry::list_available_agents()
-                .into_iter()
-                .map(|a| a.name)
-                .collect();
+            let primary = registry::list_primary_agents(&state.bootstrap.agents);
+            let agents = primary.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+            let mut profiles = primary
+                .iter()
+                .map(|agent| gewu_protocol::ProfileSummary {
+                    id: agent.name.clone(),
+                    label: agent.name.clone(),
+                    source_kind: if ["build", "plan", "explore", "general"]
+                        .contains(&agent.name.as_str())
+                    {
+                        gewu_protocol::ProfileSourceKind::Builtin
+                    } else {
+                        gewu_protocol::ProfileSourceKind::Config
+                    },
+                    reference: agent.name.clone(),
+                    version: None,
+                    selectable: true,
+                    reason: None,
+                })
+                .collect::<Vec<_>>();
+            let active_workspace = match session.as_ref() {
+                Some(current) => Some(current.workspace.clone()),
+                None => state.workspace("cwd").ok(),
+            };
+            if let Some(workspace) = &active_workspace
+                && let Ok(service) = state.workflow_service().await
+                && let Some(catalog) = service.host().expert_catalog()
+            {
+                // Local only: a signed market browse costs ~0.5 s and clients
+                // time this reply out at 250 ms, which empties the picker.
+                let mut cursor: Option<String> = None;
+                loop {
+                    let Ok(local) = catalog.list(
+                        Path::new(&workspace.path),
+                        None,
+                        cursor.as_deref(),
+                        Some(100),
+                    ) else {
+                        break;
+                    };
+                    for item in local["items"].as_array().into_iter().flatten() {
+                        if item["content_ready"] != true && item["installed"] != true {
+                            continue;
+                        }
+                        let reference = item["reference"].as_str().unwrap_or_default().to_string();
+                        let id = item["id"].as_str().unwrap_or_default().to_string();
+                        let version = item["version"].as_str().map(str::to_string);
+                        let label = id.rsplit('/').next().unwrap_or(&id);
+                        profiles.push(gewu_protocol::ProfileSummary {
+                            label: label.to_string(),
+                            id,
+                            source_kind: gewu_protocol::ProfileSourceKind::Expert,
+                            reference,
+                            version,
+                            selectable: true,
+                            reason: None,
+                        });
+                    }
+                    cursor = local["next_cursor"].as_str().map(str::to_string);
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+            }
+            let (profile_revision, active_profile) = match request.session_id.as_deref() {
+                Some(session_id) => {
+                    let stored =
+                        gewu_storage::session_profile_state(&state.bootstrap.pool, session_id)
+                            .await
+                            .ok();
+                    match stored {
+                        Some(stored) => {
+                            let identity = stored.selection.as_ref().map_or_else(
+                                || gewu_protocol::ProfileIdentity {
+                                    agent: stored.agent.clone(),
+                                    source_kind: if ["build", "plan", "explore", "general"]
+                                        .contains(&stored.agent.as_str())
+                                    {
+                                        gewu_protocol::ProfileSourceKind::Builtin
+                                    } else {
+                                        gewu_protocol::ProfileSourceKind::Config
+                                    },
+                                    reference: stored.agent.clone(),
+                                    version: None,
+                                    revision: stored.revision,
+                                    configuration_digest: None,
+                                },
+                                |lock| gewu_protocol::ProfileIdentity {
+                                    agent: lock.agent.clone(),
+                                    source_kind: lock.source_kind,
+                                    reference: lock.reference.clone(),
+                                    version: None,
+                                    revision: lock.revision,
+                                    configuration_digest: Some(lock.configuration_digest.clone()),
+                                },
+                            );
+                            (Some(stored.revision), Some(identity))
+                        }
+                        None => (Some(0), None),
+                    }
+                }
+                None => (Some(0), None),
+            };
             Ok(Handled::Reply(ServerMessage::Agents {
                 id: request.id,
                 agents,
+                profiles,
+                profile_selection_version: Some(1),
+                profile_revision,
+                active_profile,
+                next_cursor: None,
             }))
         }
 
@@ -2589,6 +3609,14 @@ async fn handle_request(
             Ok(Handled::Reply(ServerMessage::Tools {
                 id: request.id,
                 tools: session.tools,
+                execution_context: gewu_storage::session_profile_state(
+                    &state.bootstrap.pool,
+                    &session.session_id,
+                )
+                .await
+                .map_err(|error| RequestError::Failed(error.to_string()))?
+                .selection
+                .and_then(|lock| lock.execution_context),
                 unavailable: (!session.tools_unavailable.is_empty())
                     .then(|| session.tools_unavailable.clone()),
             }))
@@ -3060,6 +4088,11 @@ async fn handle_request(
                 )
                 .await
                 .map_err(|e| RequestError::Failed(e.to_string()))?;
+            // A blocked restore may expose history, but no prompt reaches the
+            // model or its tools until an explicit switch succeeds.
+            if let Some(error) = &current.profile_error {
+                return Err(RequestError::Failed(error.message.clone()));
+            }
             // Resolve attachments before claiming the session so a bad
             // attachment cannot strand a claim.
             let root = current.workspace.path.clone();
@@ -3085,14 +4118,53 @@ async fn handle_request(
             *session = Some(current.clone());
             // Recheck under the claim: a switch on another connection could
             // have completed between session validation and claim acquisition.
-            match gewu_storage::session_agent(&state.bootstrap.pool, &current.session_id).await {
-                Ok(agent) if agent == current.agent_name => {}
-                result => {
+            let profile_state =
+                gewu_storage::session_profile_state(&state.bootstrap.pool, &current.session_id)
+                    .await;
+            let canonical_agent = profile_state.as_ref().ok().map(|state| {
+                state
+                    .selection
+                    .as_ref()
+                    .map(|lock| lock.agent.clone())
+                    .unwrap_or_else(|| state.agent.clone())
+            });
+            match (canonical_agent, profile_state) {
+                (Some(agent), Ok(stored)) if agent == current.agent_name => {
+                    if let Some(expected) = request.expected_profile_revision
+                        && expected != stored.revision
+                    {
+                        state.release_session(&current.session_id).await;
+                        return Ok(Handled::Reply(ServerMessage::Error {
+                            id: Some(request.id),
+                            error:
+                                "The active agent changed; refresh the selection before sending."
+                                    .into(),
+                            details: Some(crate::experts::conflict_error(
+                                "expected_profile_revision",
+                                format!(
+                                    "Expected revision {expected}; current revision is {}.",
+                                    stored.revision
+                                ),
+                            )),
+                        }));
+                    }
+                }
+                (_, result) => {
                     state.release_session(&current.session_id).await;
-                    return Err(RequestError::Failed(match result {
-                        Err(e) => e.to_string(),
-                        _ => "session agent changed; reconnect before continuing".into(),
-                    }));
+                    return Err(RequestError::Failed(
+                        match (&current.profile_error, result) {
+                            (Some(error), _) => error.message.clone(),
+                            (None, Err(e)) => e.to_string(),
+                            (None, Ok(stored)) if stored.selection.is_some() => format!(
+                                "PROFILE_RESTORE_FAILED: restored agent '{}' does not match the session; \
+                             select an agent to continue",
+                                current.agent_name
+                            ),
+                            (None, Ok(_)) => {
+                                "session agent changed; reconnect before continuing".into()
+                            }
+                        },
+                    ));
                 }
             }
             let request_id = crate::bootstrap::new_session_id();
@@ -3174,6 +4246,7 @@ async fn execute_ask<E, Fut>(
                     ServerMessage::Error {
                         id: None,
                         error: e.to_string(),
+                        details: None,
                     }
                 }
             };
@@ -3203,6 +4276,7 @@ async fn execute_ask<E, Fut>(
         let _ = emit(ServerMessage::Error {
             id: None,
             error: "ask ended without a final response".to_string(),
+            details: None,
         })
         .await;
     }
@@ -3499,7 +4573,11 @@ async fn start_session_turn(
                 );
             }
             let terminal = failure
-                .map(|error| ServerMessage::Error { id: None, error })
+                .map(|error| ServerMessage::Error {
+                    id: None,
+                    error,
+                    details: None,
+                })
                 .or_else(|| live.terminal.take());
             state
                 .settle_task_period(&session, &live.request_id, terminal.as_ref())
@@ -3546,6 +4624,8 @@ async fn start_session_turn(
                         seq,
                         model: Some(model),
                         reasoning_effort,
+                        profile: None,
+                        profile_error: None,
                     });
                 }
             }
@@ -3773,7 +4853,7 @@ async fn drive_connection(
                         // Echo the client's id when it can be extracted so
                         // the client can correlate the failure.
                         let id = protocol::extract_id(trimmed);
-                        out.send(ServerMessage::Error { id, error: msg }.to_line())
+                        out.send(ServerMessage::Error { id, error: msg, details: None }.to_line())
                             .await?;
                         continue;
                     }
@@ -3808,6 +4888,7 @@ async fn drive_connection(
                                     id: Some(request_id_value),
                                     error: "authentication required: send {\"op\":\"auth\",\"token\":\"...\"} first"
                                         .to_string(),
+                                    details: None,
                                 }
                                 .to_line(),
                             )
@@ -3820,7 +4901,7 @@ async fn drive_connection(
                 // Installs and call waits must not hold the connection loop
                 // or the global lifecycle lock while waiting on plugin work.
                 if child_watch.is_some() && matches!(&request.op, Op::Ask { .. } | Op::AdmitPrompt { .. } | Op::SubscribeSession) {
-                    out.send(ServerMessage::Error { id:Some(request.id), error:"one child observer connection cannot watch another session".into() }.to_line()).await?;
+                    out.send(ServerMessage::Error { details: None, id:Some(request.id), error:"one child observer connection cannot watch another session".into() }.to_line()).await?;
                     continue;
                 }
                 if let Op::Task(protocol::TaskAction::Subscribe { task_id }) = &request.op {
@@ -3830,7 +4911,7 @@ async fn drive_connection(
                     if !owned || session.as_ref().is_some_and(|s| s.session_id != owner)
                         || child_watch.as_ref().is_some_and(|pair| pair != &(owner.clone(),task_id.clone()))
                     {
-                        out.send(ServerMessage::Error { id:Some(request.id), error:"task_not_found: no child in this observer scope".into() }.to_line()).await?;
+                        out.send(ServerMessage::Error { details: None, id:Some(request.id), error:"task_not_found: no child in this observer scope".into() }.to_line()).await?;
                         continue;
                     }
                     child_watch = Some((owner, task_id.clone()));
@@ -3838,7 +4919,7 @@ async fn drive_connection(
                 if matches!(&request.op, Op::Task(protocol::TaskAction::Wait { .. } | protocol::TaskAction::Subscribe { .. } | protocol::TaskAction::Cancel { .. })) {
                     if task_waits.len() >= 32 {
                         out.send(ServerMessage::Error {
-                            id: Some(request.id), error: "wait_capacity: at most 32 waits per connection".into(),
+                            details: None, id: Some(request.id), error: "wait_capacity: at most 32 waits per connection".into(),
                         }.to_line()).await?;
                         continue;
                     }
@@ -3857,10 +4938,10 @@ async fn drive_connection(
                                     out:out.clone(), failed, persistent:true, child:None,
                                 }).await {
                                     Ok(()) => return,
-                                    Err(error) => ServerMessage::Error { id:Some(error_id),error:error.to_string() },
+                                    Err(error) => ServerMessage::Error { details: None, id:Some(error_id),error:error.to_string() },
                                 }
                             }
-                            Err(error) => ServerMessage::Error { id: Some(id), error: error.to_string() },
+                            Err(error) => ServerMessage::Error { details: None, id: Some(id), error: error.to_string() },
                             _ => return,
                         };
                         let _ = out.send(message.to_line()).await;
@@ -3869,10 +4950,11 @@ async fn drive_connection(
                 }
                 if matches!(
                     &request.op,
-                    Op::Plugin(
-                        gewu_protocol::plugin::HostAction::MarketplaceInstall { .. }
-                        | gewu_protocol::plugin::HostAction::WaitCall { .. }
-                    )
+                    Op::Plugin(gewu_protocol::plugin::HostAction::MarketplaceInstall { .. })
+                        | Op::Plugin(gewu_protocol::plugin::HostAction::WaitCall { .. })
+                        | Op::Expert(gewu_protocol::expert::ExpertAction::Ensure { .. })
+                        | Op::Expert(gewu_protocol::expert::ExpertAction::Browse { .. })
+                        | Op::Workflow(gewu_protocol::workflow::WorkflowAction::DelegateExpert { .. })
                 ) {
                     let state = state.clone();
                     let out = out.clone();
@@ -3889,6 +4971,7 @@ async fn drive_connection(
                             | Err(RequestError::Failed(message)) => ServerMessage::Error {
                                 id: Some(request_id),
                                 error: message,
+                                details: None,
                             },
                         };
                         let _ = out.send(message.to_line()).await;
@@ -3945,7 +5028,7 @@ async fn drive_connection(
                     Ok(Handled::TaskSubscribe { .. }) => unreachable!("child subscription is deferred"),
                     Err(RequestError::Invalid(msg)) | Err(RequestError::Failed(msg)) => {
                         out.send(
-                            ServerMessage::Error { id: Some(request_id_value), error: msg }
+                            ServerMessage::Error { id: Some(request_id_value), error: msg, details: None }
                                 .to_line(),
                         )
                         .await?;
@@ -4366,6 +5449,7 @@ mod tests {
                 path: "/tmp/gewu-test".into(),
                 name: None,
             },
+            profile_error: None,
         }
     }
 
@@ -4394,6 +5478,7 @@ mod tests {
                 path: "/tmp/gewu-test".into(),
                 name: None,
             },
+            profile_error: None,
         }
     }
 
@@ -5381,20 +6466,51 @@ mod tests {
             Handled::Reply(ServerMessage::Observation { .. })
         ));
         drop(agent);
-        handle_request(
+        // A profile transition must not strand owned background work in the
+        // previous scope, so the switch is refused while the job runs.
+        let refused = handle_request(
             &state,
             &mut bound,
             &mut None,
             ClientRequest::switch_agent(2, "plan"),
         )
+        .await;
+        assert!(refused.is_err());
+        state.bash_jobs.kill(&owner, &id).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state
+                .bash_jobs
+                .output(
+                    &owner,
+                    &id,
+                    gewu_tools::bash_jobs::OutputStream::Stdout,
+                    0,
+                    1,
+                )
+                .unwrap()
+                .status
+                == gewu_tools::bash_jobs::JobStatus::Running
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
         .await
         .unwrap();
+        handle_request(
+            &state,
+            &mut bound,
+            &mut None,
+            ClientRequest::switch_agent(3, "plan"),
+        )
+        .await
+        .unwrap();
+        // A settled job is retained, so the plan profile can still read it.
         let denied = handle_request(
             &state,
             &mut None,
             &mut None,
             ClientRequest::observe(
-                3,
+                4,
                 &owner,
                 protocol::Observation::Bash {
                     job_id: id.clone(),
@@ -5411,7 +6527,7 @@ mod tests {
                 &state,
                 &mut None,
                 &mut None,
-                ClientRequest::observe(4, &owner, query)
+                ClientRequest::observe(5, &owner, query)
             )
             .await
             .is_ok()
@@ -5528,13 +6644,15 @@ mod tests {
         provider: Arc<dyn gewu_core::traits::LlmProvider>,
         token: Option<&str>,
     ) -> Arc<ServerState> {
+        let bash_jobs: Arc<gewu_tools::bash_jobs::BashJobs> = Arc::default();
         Arc::new(ServerState {
             task_admission: Mutex::new(()),
             task_changes: tokio::sync::watch::channel(0).0,
-            bash_jobs: Default::default(),
+            bash_jobs: bash_jobs.clone(),
             workflow_service: tokio::sync::OnceCell::new(),
             bootstrap: Bootstrap {
-                workflow_max_concurrency: 4,
+                expert_config: Default::default(),
+                bash_jobs,
                 provider: provider.clone(),
                 pool: sqlx::sqlite::SqlitePoolOptions::new()
                     .connect_lazy("sqlite::memory:")
@@ -5553,6 +6671,8 @@ mod tests {
                 )])),
                 enforcement: PathEnforcement::None,
                 image_limits: gewu_tools::ImageLimits::default(),
+                workflow_max_concurrency: 4,
+                workflow_resources: Default::default(),
                 context_limit: None,
                 models: BTreeMap::from([
                     (
@@ -7164,6 +8284,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn switching_to_a_configured_primary_keeps_its_tools_and_rejects_subagent_templates() {
+        let mut state = server_state_with(TestLlm::plain());
+        let agents = Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().bootstrap.agents);
+        agents.insert(
+            "benchmark".into(),
+            serde_json::from_value(serde_json::json!({
+                "base":"general","description":"measured primary","primary":true,
+                "tools":["write_file","question"]
+            }))
+            .unwrap(),
+        );
+        agents.insert(
+            "helper".into(),
+            serde_json::from_value(serde_json::json!({
+                "base":"general","description":"subagent only","tools":["write_file"]
+            }))
+            .unwrap(),
+        );
+        agents.insert(
+            "decision".into(),
+            serde_json::from_value(serde_json::json!({
+                "base":"general","description":"structured decisions only","primary":true,"tools":[]
+            }))
+            .unwrap(),
+        );
+        let (tx, mut rx, handle) = spawn_connection(state.clone()).await;
+        tx.send(ClientRequest::switch_agent(1, "benchmark").to_line())
+            .await
+            .unwrap();
+        let switched = recv_json(&mut rx).await;
+        assert_eq!(switched["type"], "agent_switched", "{switched}");
+        assert_eq!(switched["agent"], "benchmark");
+        let mut tools = switched["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool.as_str().unwrap())
+            .collect::<Vec<_>>();
+        tools.sort();
+        assert_eq!(tools, ["question", "write_file"]);
+        let id = switched["session_id"].as_str().unwrap();
+        assert_eq!(
+            gewu_storage::session_agent(&state.bootstrap.pool, id)
+                .await
+                .unwrap(),
+            "benchmark"
+        );
+        for target in ["helper", "unknown"] {
+            tx.send(ClientRequest::switch_agent(2, target).to_line())
+                .await
+                .unwrap();
+            assert_eq!(recv_json(&mut rx).await["type"], "error");
+        }
+        assert_eq!(
+            gewu_storage::session_agent(&state.bootstrap.pool, id)
+                .await
+                .unwrap(),
+            "benchmark"
+        );
+        tx.send(ClientRequest::switch_agent(3, "decision").to_line())
+            .await
+            .unwrap();
+        let decision = recv_json(&mut rx).await;
+        assert_eq!(decision["type"], "agent_switched");
+        assert_eq!(decision["session_id"], id);
+        assert_eq!(
+            decision["tools"],
+            serde_json::json!([]),
+            "an explicit no-tool profile must not inherit the base tools"
+        );
+        drop(tx);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn switching_profiles_preserves_session_and_persists_mode() {
         let state = server_state_with(TestLlm::plain());
         let (tx, mut rx, handle) = spawn_connection(state.clone()).await;
@@ -7617,10 +8812,11 @@ mod tests {
         let state = Arc::new(ServerState {
             task_admission: Mutex::new(()),
             task_changes: tokio::sync::watch::channel(0).0,
-            bash_jobs: Default::default(),
+            bash_jobs: Arc::default(),
             workflow_service: tokio::sync::OnceCell::new(),
             bootstrap: Bootstrap {
-                workflow_max_concurrency: 4,
+                expert_config: Default::default(),
+                bash_jobs: Arc::default(),
                 provider: TestLlm::plain(),
                 pool,
                 store_id: "test-store".to_string(),
@@ -7637,6 +8833,8 @@ mod tests {
                 )])),
                 enforcement: PathEnforcement::None,
                 image_limits: gewu_tools::ImageLimits::default(),
+                workflow_max_concurrency: 4,
+                workflow_resources: Default::default(),
                 context_limit: None,
                 models: BTreeMap::from([(
                     "test-model".to_string(),
@@ -8315,6 +9513,7 @@ mod tests {
                 path: "/tmp/gewu-test".into(),
                 name: None,
             },
+            profile_error: None,
         };
 
         let (tx, mut rx) = mpsc::channel::<String>(256);
@@ -9197,5 +10396,558 @@ mod tests {
 
         drop(input);
         connection.await.unwrap().unwrap();
+    }
+    #[tokio::test]
+    async fn domain_profile_is_restored_after_a_connection_is_recreated() {
+        let mut state = server_state_with(TestLlm::plain());
+        let temp = tempfile::tempdir().unwrap();
+        Arc::get_mut(&mut state).unwrap().bootstrap.workspace_roots = Arc::new(BTreeMap::from([(
+            "cwd".to_string(),
+            temp.path().to_path_buf(),
+        )]));
+        let workspace = temp.path().to_path_buf();
+        let source = workspace.join("chat-fixture-evolution");
+        let _ = std::fs::remove_dir_all(&source);
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("expert.yaml"),
+            "schema_version: 1\nid: gewu/evolution\nversion: 0.4.0\ndescription: Chat restore fixture\nbase: build\ninstructions: instructions.md\nnative_tools: [read_file, glob, grep]\n",
+        )
+        .unwrap();
+        std::fs::write(source.join("instructions.md"), "Restore this profile.").unwrap();
+        let service = state.workflow_service().await.unwrap();
+        let record = service
+            .host()
+            .expert_catalog()
+            .unwrap()
+            .ensure_source(&workspace, "chat-fixture-evolution", &Default::default())
+            .unwrap();
+
+        let (tx, mut rx, handle) = spawn_connection(state.clone()).await;
+        tx.send(ClientRequest::switch_agent(1, &record.reference).to_line())
+            .await
+            .unwrap();
+        let switched = recv_json(&mut rx).await;
+        assert_eq!(switched["type"], "agent_switched", "{switched}");
+        assert_eq!(switched["profile"]["agent"], "gewu/evolution");
+        let id = switched["session_id"].as_str().unwrap().to_string();
+        drop(tx);
+        handle.await.unwrap().unwrap();
+
+        // Simulate a server restart: the in-memory session map is gone but the
+        // durable profile selection remains.
+        state.sessions.lock().await.remove(&id);
+        let (tx, mut rx, handle) = spawn_connection(state.clone()).await;
+        tx.send(ClientRequest::list_tools(2).with_session(&id).to_line())
+            .await
+            .unwrap();
+        let tools = recv_json(&mut rx).await;
+        assert_eq!(tools["type"], "tools", "{tools}");
+        let names = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"read_file"));
+        assert!(
+            !names.contains(&"bash"),
+            "restore must not fall back to build"
+        );
+        let restored = state.sessions.lock().await.get(&id).cloned().unwrap();
+        assert_eq!(restored.agent_name, "gewu/evolution");
+        drop(tx);
+        handle.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&source);
+    }
+
+    #[tokio::test]
+    async fn offline_chat_rejects_host_web_tools_before_installing_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let source = workspace.join("expert");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("expert.yaml"),
+            "schema_version: 1\nid: fixture/web\nversion: 1.0.0\ndescription: Web policy fixture\nbase: build\ninstructions: instructions.md\nnative_tools: [webfetch]\n").unwrap();
+        std::fs::write(source.join("instructions.md"), "Retrieve public knowledge.").unwrap();
+        let manifest = root.path().join("runtime.json");
+        std::fs::write(&manifest, "{}").unwrap();
+        let mut state = server_state_with(TestLlm::plain());
+        let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+        bootstrap.working_directory = workspace.to_string_lossy().into();
+        bootstrap.workspace_roots = Arc::new(BTreeMap::from([("cwd".into(), workspace.clone())]));
+        bootstrap.attachment_store = root.path().join("state/attachments");
+        bootstrap.expert_config = serde_json::from_value(serde_json::json!({
+            "chat_environments":{"cwd":"offline"}
+        }))
+        .unwrap();
+        bootstrap.workflow_resources = serde_json::from_value(serde_json::json!({
+            "environments":{"offline":{
+                "runtime_roots":["/usr","/bin","/lib","/lib64"],
+                "runtime_manifest":manifest,"resources":[],"network":false
+            }}
+        }))
+        .unwrap();
+        let service = state.workflow_service().await.unwrap();
+        let record = service
+            .host()
+            .expert_catalog()
+            .unwrap()
+            .ensure_source(&workspace, "expert", &Default::default())
+            .unwrap();
+        let (tx, mut rx, connection) = spawn_connection(state.clone()).await;
+        tx.send(ClientRequest::switch_agent(1, &record.reference).to_line())
+            .await
+            .unwrap();
+        let response = recv_json(&mut rx).await;
+        assert_eq!(response["type"], "error", "{response}");
+        assert!(response.to_string().contains("network=false"), "{response}");
+        drop(tx);
+        connection.await.unwrap().unwrap();
+    }
+
+    async fn context_chat_fixture(
+        root: &Path,
+        network: Option<bool>,
+    ) -> (Arc<ServerState>, String) {
+        let workspace = root.join("workspace");
+        let source = workspace.join("expert");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("expert.yaml"),
+            "schema_version: 2\nid: fixture/context\nversion: 1.0.0\ndescription: Context fixture\nbase: agent\ninstructions: instructions.md\nnative_tools: baseline-v1\n").unwrap();
+        std::fs::write(source.join("instructions.md"), "Use authoritative sources.").unwrap();
+        std::fs::write(root.join("runtime.json"), "{}").unwrap();
+        let mut state = server_state_with(TestLlm::plain());
+        let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+        bootstrap.working_directory = workspace.to_string_lossy().into();
+        bootstrap.workspace_roots = Arc::new(BTreeMap::from([("cwd".into(), workspace.clone())]));
+        bootstrap.attachment_store = root.join("state/attachments");
+        bootstrap.expert_config = serde_json::from_value(serde_json::json!({
+            "chat_environments":{"cwd":"normal"}
+        }))
+        .unwrap();
+        let mut binding = serde_json::json!({
+            "schema_version":2,"runtime_roots":["/usr","/bin","/lib","/lib64"],
+            "runtime_manifest":root.join("runtime.json"),"resources":[]
+        });
+        if let Some(network) = network {
+            binding["network"] = serde_json::json!(network);
+        }
+        bootstrap.workflow_resources = serde_json::from_value(serde_json::json!({
+            "environments":{"normal":binding}
+        }))
+        .unwrap();
+        let service = state.workflow_service().await.unwrap();
+        let record = service
+            .host()
+            .expert_catalog()
+            .unwrap()
+            .ensure_source(&workspace, "expert", &Default::default())
+            .unwrap();
+        (state, record.reference)
+    }
+
+    #[tokio::test]
+    async fn installed_versions_beyond_the_first_catalog_page_stay_in_the_agent_picker() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, _) = context_chat_fixture(root.path(), Some(false)).await;
+        let catalog = state
+            .workflow_service()
+            .await
+            .unwrap()
+            .host()
+            .expert_catalog()
+            .unwrap();
+        let workspace = root.path().join("workspace");
+        let source = workspace.join("many");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("instructions.md"), "Discuss this field.").unwrap();
+        for version in 0..101 {
+            std::fs::write(source.join("expert.yaml"), format!("schema_version: 1\nid: fixture/many\nversion: 0.1.{version}\ndescription: Installed version fixture\nbase: agent\ninstructions: instructions.md\nnative_tools: []\n")).unwrap();
+            catalog
+                .ensure_source(&workspace, "many", &Default::default())
+                .unwrap();
+        }
+        let (tx, mut rx, connection) = spawn_connection(state).await;
+        tx.send(ClientRequest::list_agents(1).to_line())
+            .await
+            .unwrap();
+        let reply = recv_json(&mut rx).await;
+        let versions = reply["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|profile| profile["id"] == "fixture/many")
+            .count();
+        assert_eq!(
+            versions, 101,
+            "Installed releases must not disappear at a page boundary"
+        );
+        drop(tx);
+        connection.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn execution_context_matches_tools_prompt_and_reconnect() {
+        for network in [None, Some(false)] {
+            let root = tempfile::tempdir().unwrap();
+            let (state, reference) = context_chat_fixture(root.path(), network).await;
+            let expected = network.unwrap_or(true);
+            let (tx, mut rx, connection) = spawn_connection(state.clone()).await;
+            tx.send(
+                ClientRequest::switch_agent(1, &reference)
+                    .with_session("context-session")
+                    .to_line(),
+            )
+            .await
+            .unwrap();
+            let switched = recv_json(&mut rx).await;
+            assert_eq!(switched["type"], "agent_switched", "{switched}");
+            tx.send(ClientRequest::list_tools(2).to_line())
+                .await
+                .unwrap();
+            let tools = recv_json(&mut rx).await;
+            assert_eq!(tools["execution_context"]["network"], expected, "{tools}");
+            assert_eq!(tools["execution_context"]["filesystem_scoped"], true);
+            assert_eq!(tools["execution_context"]["tools"], tools["tools"]);
+            assert_eq!(
+                tools["tools"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!("webfetch")),
+                expected
+            );
+            assert!(
+                !tools["tools"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!("task"))
+            );
+            let live = state
+                .sessions
+                .lock()
+                .await
+                .get("context-session")
+                .cloned()
+                .unwrap();
+            let agent = live.agent.lock().await;
+            assert!(agent.filesystem_scope().is_some());
+            let summary = agent
+                .system_prompt()
+                .split("Effective host execution context (authority, not a domain request):\n")
+                .nth(1)
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(summary).unwrap(),
+                tools["execution_context"]
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            // RHEL's python3 alias traverses ungranted /etc/alternatives.
+            let python = std::fs::canonicalize("/usr/bin/python3").unwrap();
+            let context = gewu_core::types::ToolContext::new("context-session", "network");
+            let result = gewu_core::traits::ToolRegistry::execute(&*agent, "bash", serde_json::json!({
+                "command":format!("{} -c \"import socket; s=socket.socket(); s.settimeout(1); s.connect(('127.0.0.1',{port})); print('CONNECTED')\"", python.display()),
+                "timeout":5000
+            }), &context).await;
+            if expected {
+                let result = result.unwrap();
+                assert!(result.output.contains("CONNECTED\n"), "{}", result.output);
+            } else {
+                let error = result.expect_err("offline socket must fail").to_string();
+                assert!(
+                    error.contains("Connection refused")
+                        || error.contains("Network is unreachable"),
+                    "offline failure must be network denial, not a missing interpreter: {error}"
+                );
+            }
+            for name in ["task", "workflow_start", "workflow"] {
+                assert!(
+                    gewu_core::traits::ToolRegistry::execute(
+                        &*agent,
+                        name,
+                        serde_json::json!({}),
+                        &context
+                    )
+                    .await
+                    .is_err(),
+                    "{name} must not spawn outside the parent scope"
+                );
+            }
+            if !expected {
+                assert!(
+                    gewu_core::traits::ToolRegistry::execute(
+                        &*agent,
+                        "webfetch",
+                        serde_json::json!({"url":"https://rest.uniprot.org/uniprotkb/Q9Y6Y1.json"}),
+                        &context
+                    )
+                    .await
+                    .is_err()
+                );
+            }
+            drop(agent);
+            drop(tx);
+            connection.await.unwrap().unwrap();
+            state.sessions.lock().await.remove("context-session");
+            let (tx, mut rx, connection) = spawn_connection(state.clone()).await;
+            tx.send(
+                ClientRequest::list_tools(3)
+                    .with_session("context-session")
+                    .to_line(),
+            )
+            .await
+            .unwrap();
+            let restored = recv_json(&mut rx).await;
+            assert_eq!(
+                restored["execution_context"], tools["execution_context"],
+                "{restored}"
+            );
+            drop(tx);
+            connection.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn versioned_workspace_context_also_restricts_builtin_chat() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, _) = context_chat_fixture(root.path(), Some(false)).await;
+        let (tx, mut rx, connection) = spawn_connection(state.clone()).await;
+        tx.send(
+            ClientRequest::list_tools(1)
+                .with_session("builtin-context")
+                .to_line(),
+        )
+        .await
+        .unwrap();
+        let response = recv_json(&mut rx).await;
+        assert_eq!(response["type"], "tools", "{response}");
+        assert!(
+            !response["tools"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("webfetch")),
+            "a fresh builtin must not bypass its offline workspace: {response}"
+        );
+        assert_eq!(
+            response["execution_context"]["network"], false,
+            "{response}"
+        );
+        drop(tx);
+        connection.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_explicit_workspace_move_installs_its_versioned_context() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut state, _) = context_chat_fixture(root.path(), Some(false)).await;
+        let legacy = root.path().join("legacy");
+        std::fs::create_dir(&legacy).unwrap();
+        let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+        Arc::make_mut(&mut bootstrap.workspace_roots).insert("legacy".into(), legacy);
+        let initial = state
+            .get_or_create_session_with_workspace(
+                &mut None,
+                Some("workspace-context".into()),
+                None,
+                Some("legacy".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(initial.tools.iter().any(|name| name == "webfetch"));
+        let mut session = Some(initial);
+        let request = ClientRequest::switch_workspace(1, "cwd").with_session("workspace-context");
+        handle_request(&state, &mut session, &mut None, request)
+            .await
+            .unwrap();
+        let moved = session.unwrap();
+        assert!(
+            !moved.tools.iter().any(|name| name == "webfetch"),
+            "workspace move must not retain the old unscoped web tool"
+        );
+        assert!(moved.agent.lock().await.filesystem_scope().is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "Explicit public-network smoke test; no model calls or live service configuration"]
+    async fn live_scoped_https_preserves_public_database_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, _) = context_chat_fixture(root.path(), None).await;
+        let session = state
+            .get_or_create_session(&mut None, Some("live-https".into()), None)
+            .await
+            .unwrap();
+        let agent = session.agent.lock().await;
+        let script = r#"import hashlib,json,urllib.request
+url='https://rest.uniprot.org/uniprotkb/Q9Y6Y1.json'
+with urllib.request.urlopen(url,timeout=30) as response:
+    raw=response.read()
+    receipt={'url':url,'status':response.status,'release':response.headers.get('X-UniProt-Release'),
+             'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}
+record=json.loads(raw)
+assert record['primaryAccession']=='Q9Y6Y1'
+open('uniprot.json','wb').write(raw)
+open('retrieval.json','w').write(json.dumps(receipt,sort_keys=True))
+print(json.dumps(receipt,sort_keys=True))
+"#;
+        let python = std::fs::canonicalize("/usr/bin/python3").unwrap();
+        let command = format!("{} - <<'PY'\n{script}\nPY", python.display());
+        let context = gewu_core::types::ToolContext::new("live-https", "retrieve");
+        let result = gewu_core::traits::ToolRegistry::execute(
+            &*agent,
+            "bash",
+            serde_json::json!({"command":command,"timeout":60000}),
+            &context,
+        )
+        .await
+        .unwrap();
+        let workspace = root.path().join("workspace");
+        let raw = std::fs::read(workspace.join("uniprot.json"))
+            .unwrap_or_else(|error| panic!("{error}: {}", result.output));
+        let record: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(record["primaryAccession"], "Q9Y6Y1");
+        let web = gewu_core::traits::ToolRegistry::execute(
+            &*agent,
+            "webfetch",
+            serde_json::json!({"url":"https://rest.uniprot.org/uniprotkb/Q9Y6Y1.json",
+                "format":"html","refresh":true}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&web.output).unwrap()["primaryAccession"],
+            "Q9Y6Y1"
+        );
+        if let Ok(output) = std::env::var("GEWU_LIVE_EVIDENCE_DIR") {
+            let output = PathBuf::from(output);
+            std::fs::create_dir(&output).unwrap();
+            std::fs::copy(
+                workspace.join("uniprot.json"),
+                output.join("sandbox-uniprot.json"),
+            )
+            .unwrap();
+            std::fs::copy(
+                workspace.join("retrieval.json"),
+                output.join("sandbox-retrieval.json"),
+            )
+            .unwrap();
+            std::fs::write(output.join("host-webfetch-uniprot.json"), &web.output).unwrap();
+            std::fs::write(
+                output.join("host-webfetch-evidence.json"),
+                serde_json::to_vec_pretty(&web.metadata).unwrap(),
+            )
+            .unwrap();
+        }
+        println!(
+            "Verified scoped HTTPS and host webfetch: {} / {} bytes",
+            raw.len(),
+            web.output.len()
+        );
+    }
+
+    #[test]
+    fn chat_runtime_identity_covers_manifest_and_network_policy() {
+        if !std::path::Path::new("/usr/bin/bwrap").exists() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = temp.path().join("runtime-lock.json");
+        std::fs::write(&manifest, b"{\"v\":1}").unwrap();
+        let mut binding = crate::workflows::resources::EnvironmentBinding {
+            schema_version: 1,
+            runtime_roots: vec!["/usr".into(), "/bin".into()],
+            runtime_manifest: manifest.clone(),
+            resources: Vec::new(),
+            connections: Vec::new(),
+            network: false,
+        };
+        let name = "host-runtime".to_string();
+        let (first, first_sha) =
+            chat_runtime_identity(Some(&(name.clone(), binding.clone()))).unwrap();
+        let (repeat, _) = chat_runtime_identity(Some(&(name.clone(), binding.clone()))).unwrap();
+        assert_eq!(first, repeat, "identity must be deterministic");
+
+        binding.network = true;
+        let (network, _) = chat_runtime_identity(Some(&(name.clone(), binding.clone()))).unwrap();
+        assert_ne!(first, network, "network policy must be fingerprinted");
+
+        std::fs::write(&manifest, b"{\"v\":2}").unwrap();
+        let (updated, updated_sha) = chat_runtime_identity(Some(&(name, binding))).unwrap();
+        assert_ne!(first, updated, "manifest bytes must be fingerprinted");
+        assert_ne!(first_sha, updated_sha);
+    }
+
+    #[tokio::test]
+    async fn unavailable_saved_workspace_loads_a_blocked_shell_then_recovers() {
+        let mut state = server_state_with(TestLlm::plain());
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        Arc::get_mut(&mut state).unwrap().bootstrap.workspace_roots =
+            Arc::new(BTreeMap::from([("cwd".to_string(), cwd)]));
+        let id = "missing-saved-workspace";
+        gewu_storage::set_session_workspace(&state.bootstrap.pool, id, "gone")
+            .await
+            .unwrap();
+        let lock = gewu_protocol::expert::ProfileSelectionLock {
+            schema_version: 1,
+            revision: 1,
+            agent: "gewu/evolution".into(),
+            source_kind: gewu_protocol::ProfileSourceKind::Expert,
+            reference: format!("prepared:{}", "a".repeat(64)),
+            definition_digest: "1".repeat(64),
+            bindings: Default::default(),
+            environment: None,
+            workspace: "gone".into(),
+            workspace_root_digest: "2".repeat(64),
+            scope_digest: "3".repeat(64),
+            configuration_digest: "4".repeat(64),
+            execution_context: None,
+        };
+        gewu_storage::commit_session_profile(
+            &state.bootstrap.pool,
+            id,
+            0,
+            &lock,
+            "build",
+            "{}",
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut slot = None;
+        let blocked = state
+            .get_or_create_session(&mut slot, Some(id.into()), None)
+            .await
+            .unwrap();
+        assert_eq!(blocked.workspace.id, "cwd", "shell uses a placeholder root");
+        assert_eq!(
+            blocked
+                .profile_error
+                .as_ref()
+                .map(|error| error.code.as_str()),
+            Some("PROFILE_RESTORE_FAILED")
+        );
+
+        // An explicit switch commits a real workspace/profile and clears the
+        // block instead of leaving the session permanently unusable.
+        let (tx, mut rx, handle) = spawn_connection(state.clone()).await;
+        tx.send(
+            ClientRequest::switch_agent(1, "build")
+                .with_session(id)
+                .to_line(),
+        )
+        .await
+        .unwrap();
+        let switched = recv_json(&mut rx).await;
+        assert_eq!(switched["type"], "agent_switched", "{switched}");
+        drop(tx);
+        handle.await.unwrap().unwrap();
+        let recovered = state.sessions.lock().await.get(id).cloned().unwrap();
+        assert!(recovered.profile_error.is_none());
+        assert_eq!(recovered.workspace.id, "cwd");
     }
 }

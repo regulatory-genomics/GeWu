@@ -55,6 +55,7 @@ async fn bash_cleanup_failure_still_stops_workflows_and_plugins() {
         format!("import time\nfrom pathlib import Path\nPath({:?}).touch()\nwhile True: time.sleep(.02)\n", ready),
     ).unwrap();
     let submitted = workflow.handle("owner", directory.path(), gewu_protocol::workflow::WorkflowAction::Submit {
+            expected_package_digest: None,
         run_id: "shutdown-run".into(),
         source: "schema_version: 1\nname: shutdown\nnodes:\n - id: wait\n   uses: \"@script\"\n   with: {interpreter: python3, script: wait.py}\n   outputs: {result: {type: json}}\n".into(),
         base_dir: None,

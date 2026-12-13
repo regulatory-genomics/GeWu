@@ -1,0 +1,33 @@
+{
+  "apiVersion": "gewu.plugin/v1",
+  "id": "gewu-expert-market",
+  "version": "0.1.0",
+  "title": "Expert Market",
+  "scope": "workspace",
+  "backend": {
+    "connector": "gewu-stdio",
+    "config": {
+      "entry": "bin/expert-market"
+    }
+  },
+  "settingsSchema": {
+    "type": "object",
+    "additionalProperties": false
+  },
+  "views": [
+    {
+      "id": "market",
+      "title": "Expert Market",
+      "kind": "webview",
+      "placement": "main",
+      "resourceTypes": [
+        "gewu.expert-market"
+      ],
+      "entry": "web/index.html",
+      "stateSchema": {
+        "type": "object",
+        "additionalProperties": false
+      }
+    }
+  ]
+}

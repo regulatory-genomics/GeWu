@@ -1143,6 +1143,18 @@ impl GuiSession {
     }
 
     /// On focusing a tab: make sure it has a connection and refresh usage.
+    /// Best-effort global profile list for a tab without a session yet.
+    async fn load_global_profiles(&mut self, tab_id: u64) {
+        if let Ok(admin) = self.admin_client().await
+            && let Ok(Ok(list)) =
+                tokio::time::timeout(Duration::from_millis(250), admin.list_profiles(None)).await
+        {
+            let tab = self.workspace.tab_mut(tab_id).expect("known tab");
+            tab.profiles = list.profiles;
+            tab.profile_revision = None;
+        }
+    }
+
     async fn activate_active(&mut self, sender: &mut Sender) -> Result<()> {
         let tab_id = self.workspace.active_id();
         if self.workspace.active_tab().parent_session_id.is_some() {
@@ -1156,6 +1168,10 @@ impl GuiSession {
             .tab(tab_id)
             .and_then(|tab| tab.model.session_id.clone())
         else {
+            // A draft tab has no session yet: list globally selectable profiles
+            // so the Expert picker is usable before the first ask. A stub or
+            // slow server must not delay activation.
+            self.load_global_profiles(tab_id).await;
             self.send_status(sender).await?;
             return Ok(());
         };
@@ -1180,6 +1196,21 @@ impl GuiSession {
                 .note(format!("could not observe session: {error}"));
         }
         let client = self.client(tab_id).expect("just ensured");
+        if let Ok(Ok(list)) = tokio::time::timeout(
+            Duration::from_millis(250),
+            client.list_profiles(Some(&session_id)),
+        )
+        .await
+        {
+            let tab = self.workspace.tab_mut(tab_id).expect("active tab");
+            tab.profiles = list.profiles;
+            tab.profile_revision = list.profile_revision;
+            if let Some(active) = list.active_profile {
+                tab.agent = active.agent.clone();
+                tab.profile_revision = Some(active.revision);
+                tab.profile = Some(active);
+            }
+        }
         match client.usage(Some(&session_id)).await {
             Ok(usage) if usage.used_tokens > 0 && usage.context_limit > 0 => {
                 let tab = self.workspace.tab_mut(tab_id).expect("active tab");
@@ -1704,6 +1735,7 @@ impl GuiSession {
             | ClientMsg::RejectQuestion { tab, .. }
             | ClientMsg::Plugin { tab, .. }
             | ClientMsg::Workflow { tab, .. }
+            | ClientMsg::Expert { tab, .. }
             | ClientMsg::LoadChildren { tab, .. }
             | ClientMsg::CollapseChildren { tab }
             | ClientMsg::BashDetach { tab, .. } => Some(*tab),
@@ -1773,6 +1805,36 @@ impl GuiSession {
                         request,
                         result,
                         graph,
+                        error,
+                    },
+                )
+                .await?;
+            }
+            ClientMsg::Expert {
+                tab,
+                request,
+                expert,
+            } => {
+                // Installs download and verify on the host, so a failure is
+                // reported to the panel instead of closing the session.
+                let workspace = self
+                    .workspace
+                    .tab(tab)
+                    .map(|t| t.workspace.clone())
+                    .unwrap_or_else(|| "cwd".into());
+                let response = match self.admin_client().await {
+                    Ok(client) => client.expert(workspace, expert).await,
+                    Err(error) => Err(error),
+                };
+                let (result, error) = match response {
+                    Ok(result) => (Some(result), None),
+                    Err(error) => (None, Some(error.to_string())),
+                };
+                send_msg(
+                    sender,
+                    &ServerMsg::Expert {
+                        request,
+                        result,
                         error,
                     },
                 )
@@ -1963,19 +2025,72 @@ impl GuiSession {
                     Err(e) => self.send_error(sender, e.to_string()).await?,
                 }
             }
+            ClientMsg::ListProfiles { tab } => {
+                if let Err(e) = self.ensure_session(tab).await {
+                    return self.send_error(sender, e.to_string()).await;
+                }
+                if let (Some(session_id), Some(client)) = (
+                    self.workspace
+                        .tab(tab)
+                        .and_then(|tab| tab.model.session_id.clone()),
+                    self.client(tab),
+                ) {
+                    match client.list_profiles(Some(&session_id)).await {
+                        Ok(list) => {
+                            let tab_state = self.workspace.tab_mut(tab).expect("known tab");
+                            tab_state.profiles = list.profiles;
+                            tab_state.profile_revision = list.profile_revision;
+                            if let Some(active) = list.active_profile {
+                                tab_state.agent = active.agent.clone();
+                                tab_state.profile_revision = Some(active.revision);
+                                tab_state.profile = Some(active);
+                            }
+                        }
+                        Err(e) => return self.send_error(sender, e.to_string()).await,
+                    }
+                }
+                if self.workspace.active_id() == tab {
+                    self.send_status(sender).await?;
+                }
+            }
             ClientMsg::SwitchAgent { tab, agent } => {
-                if !["build", "plan"].contains(&agent.as_str()) {
-                    return self.send_error(sender, "unknown mode").await;
+                // A prepared reference is host-issued and re-validated by the
+                // server; the cached list only knows the last discovery round.
+                if let Some(tab_state) = self.workspace.tab(tab)
+                    && !tab_state.profiles.is_empty()
+                    && !agent.starts_with("prepared:")
+                    && !tab_state.profiles.iter().any(|profile| {
+                        profile.selectable && (profile.reference == agent || profile.id == agent)
+                    })
+                {
+                    return self
+                        .send_error(sender, "unknown or uninstalled agent")
+                        .await;
                 }
                 if let Err(e) = self.ensure_session(tab).await {
                     return self.send_error(sender, e.to_string()).await;
                 }
                 let client = self.client(tab).expect("ensured");
-                match client.switch_agent(agent.clone()).await {
-                    Ok((id, tools, pending)) => {
+                match client.switch_agent_at(agent.clone(), None).await {
+                    Ok((id, tools, pending, profile)) => {
                         let tab_state = self.workspace.tab_mut(tab).expect("known tab");
                         tab_state.model.set_session(Some(id));
                         tab_state.agent = agent;
+                        if let Some(profile) = profile {
+                            if profile.source_kind == gewu_protocol::ProfileSourceKind::Expert
+                                && let Some(row) = tab_state
+                                    .profiles
+                                    .iter_mut()
+                                    .find(|row| row.reference == tab_state.agent)
+                            {
+                                row.reference = profile.reference.clone();
+                                row.label =
+                                    row.id.rsplit('/').next().unwrap_or(&row.id).to_string();
+                            }
+                            tab_state.agent = profile.agent.clone();
+                            tab_state.profile_revision = Some(profile.revision);
+                            tab_state.profile = Some(profile);
+                        }
                         // The reply races the turn's end on a separate
                         // observer connection: a queued switch whose turn
                         // already ended has been applied at teardown.
@@ -2002,7 +2117,10 @@ impl GuiSession {
                             }
                         }
                     }
-                    Err(e) => self.send_error(sender, e.to_string()).await?,
+                    Err(e) => {
+                        self.send_status(sender).await?;
+                        self.send_error(sender, e.to_string()).await?;
+                    }
                 }
             }
             ClientMsg::SwitchModel { tab, model } => {
@@ -2161,6 +2279,7 @@ impl GuiSession {
                 let id = self.workspace.open_blank_in_workspace(workspace);
                 self.workspace.tab_mut(id).expect("just added").model_label =
                     self.model_label.clone();
+                self.load_global_profiles(id).await;
                 self.expanded_dirs.clear();
                 self.file_cache.clear();
                 send_msg(sender, &ServerMsg::CloseWorkspaceBrowser).await?;

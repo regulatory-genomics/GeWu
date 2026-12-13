@@ -402,9 +402,9 @@ impl Inner {
                             }
                             return Ok(handle);
                         }
-                        ServerMessage::Error { id, error } => {
+                        ServerMessage::Error { id, error, details } => {
                             if id.as_ref().is_some_and(|id| id != &ask_id) {
-                                self.route(ServerMessage::Error { id, error });
+                                self.route(ServerMessage::Error { id, error, details });
                                 continue;
                             }
                             return Err(Error::Server(error));

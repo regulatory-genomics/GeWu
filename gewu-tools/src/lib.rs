@@ -58,6 +58,7 @@
 pub mod apply_patch;
 pub mod bash;
 pub mod bash_jobs;
+pub mod expert;
 pub mod fs;
 pub mod fs_utils;
 pub mod grep;
