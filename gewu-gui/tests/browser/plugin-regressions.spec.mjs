@@ -18,7 +18,7 @@ test('a missing installed runtime is shown as blocked without offering Open', as
     return {};
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await page.getByRole('textbox',{name:'Message'}).fill('Initialize blocked inventory');
     await page.getByRole('button',{name:/^Send/}).click();
     await expect(page.getByText('No plugin tool selected.',{exact:true})).toBeVisible();
@@ -35,7 +35,7 @@ for (const disabled of [false,true]) {
     const fixture=await startFixture({disabled});
     try {
       await writeFile(join(fixture.root,'preview.html'),'<h1>Workspace HTML preview</h1>');
-      await page.goto(fixture.url);
+      await fixture.openWorkspace(page);
       const prompt=page.getByRole('textbox',{name:'Message'});
       await expect(prompt).toBeEnabled();
       // Upstream defers the cwd tree until this tab owns a session.
@@ -87,7 +87,7 @@ for (const disabled of [false,true]) {
 test('ordinary workspace plugins can configure session tool profiles', async ({page}) => {
   const fixture = await startFixture();
   try {
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await page.getByRole('textbox', {name:'Message'}).fill('Initialize profile settings');
     await page.getByRole('button', {name:/^Send/}).click();
     await expect(page.getByText('No plugin tool selected.', {exact:true})).toBeVisible();

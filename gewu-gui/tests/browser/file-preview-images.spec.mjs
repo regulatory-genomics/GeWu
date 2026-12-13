@@ -13,7 +13,7 @@ test('the files sidebar renders image previews instead of rejecting or sourcing 
     await writeFile(join(fixture.root,'shots','pixel.png'),pixel);
     await writeFile(join(fixture.root,'site.html'),'<h1>hi</h1>');
     await page.setViewportSize({width:1440,height:900});
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.locator('#transcript')).toContainText('connected');
     const prompt=page.getByRole('textbox',{name:'Message',exact:true});
     await prompt.fill('Open a session before browsing files');

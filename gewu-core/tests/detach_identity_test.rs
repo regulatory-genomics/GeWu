@@ -14,6 +14,7 @@ async fn restored_interrupted_tools_repair_repeated_provider_call_slots_before_r
             Message::Assistant {
                 content: None,
                 reasoning: None,
+                reasoning_ms: None,
                 replay: None,
                 tool_calls: Some(vec![
                     ToolCall {

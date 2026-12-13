@@ -4,6 +4,7 @@ version = "0.1.1"
 edition = "2024"
 
 [dependencies]
+gewu-tools = { path = "../gewu-tools" }
 gewu-chat-ui = { path = "../gewu-chat-ui" }
 gewu-client = { path = "../gewu-client" }
 gewu-markdown = { path = "../gewu-markdown" }

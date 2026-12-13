@@ -29,6 +29,7 @@ pub const TRANSCRIPT_MAX_BLOCKS: usize = 150;
 /// One tab: a conversation plus its view state.
 #[derive(Debug)]
 pub struct Tab {
+    pub in_use_elsewhere: bool,
     pub parent_session_id: Option<String>,
     pub children: Vec<SubagentSummary>,
     pub next_child_cursor: Option<i64>,
@@ -112,6 +113,7 @@ pub struct ChildHistory {
 impl Tab {
     fn new(id: u64) -> Self {
         Self {
+            in_use_elsewhere: false,
             parent_session_id: None,
             children: vec![],
             next_child_cursor: None,
@@ -122,7 +124,7 @@ impl Tab {
             child: None,
             block_keys: vec![],
             agent: "build".into(),
-            workspace: "cwd".into(),
+            workspace: String::new(),
             id,
             model: SessionModel::new(),
             model_label: None,
@@ -462,6 +464,7 @@ impl Tab {
         TabInfo {
             id: self.id,
             label: tab_title(self),
+            in_use_elsewhere: self.in_use_elsewhere,
             busy: self.busy(),
             waiting: self.busy() && self.model.has_pending_question(),
             session_id: self.model.session_id.clone(),
@@ -1085,6 +1088,7 @@ mod tests {
         let id = ws.open_pending(&SessionSummary {
             session_id: "abcdef123456".into(),
             agent: "plan".into(),
+            workspace_path: None,
             workspace: Some("project".into()),
             title: None,
             first_prompt: Some("old question".into()),

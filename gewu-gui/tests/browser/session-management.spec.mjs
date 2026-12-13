@@ -179,7 +179,7 @@ test('Delete confirms once and then removes the conversation for good', async ({
 test('reload restores the active view and a new browser tab keeps it', async ({page, context}) => {
   const fixture = await startFixture({disabled:true, titleModel:'off', respond:(_turn,res) => reply(res,'Normal answer')});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await ask(page, 'First conversation');
     await page.locator('[data-session-new-workspace="other"]').click();
     await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
@@ -251,7 +251,7 @@ test('closing an unread restored view still stops its running turn', async ({pag
     reply(res,'Normal answer');
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     const prompt = page.getByRole('textbox', {name:'Message', exact:true});
     await expect(prompt).toBeEnabled();
     await prompt.fill('Slow pending turn');
@@ -277,7 +277,7 @@ test('closing an unread restored view still stops its running turn', async ({pag
 test('header creation, incremental reveal and reclick-to-compact share one group state', async ({page}) => {
   const fixture = await startFixture({disabled:true, titleModel:'off', respond:(_turn,res) => reply(res,'Normal answer')});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     const group = page.locator('[data-session-workspace-group="cwd"]');
     await expect(group.locator('.session-workspace-header [data-session-new-workspace]')).toBeVisible();
     for (let i=0; i<7; i++) {
@@ -320,7 +320,7 @@ async function rename(page, target, name, keyboard = false) {
 test('workspace and empty-session names persist without changing identity or adding messages', async ({page}) => {
   const fixture = await startFixture({disabled:true, titleModel:'off'});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
     const group = page.locator('[data-session-workspace-group="cwd"]');
     const path = await group.locator('[data-session-new-path]').getAttribute('data-session-new-path');
@@ -349,18 +349,18 @@ test('open views follow the session store across server and GUI restarts', async
     await ask(page, 'Second conversation');
     await expect(page.locator('[data-session-tab]')).toHaveCount(2);
 
-    // The GUI and the server come back on fresh ports; only the database is
-    // the same. The open set belongs to that database, not to a port.
+    // Keep the browser origin, but change the upstream ports. The open set
+    // belongs to the database, not to a server endpoint.
     await fixture.restart({newUpstream:true});
     // Prove the set comes from the GUI's memory, not from this browser.
     await page.evaluate(() => { localStorage.clear(); sessionStorage.clear(); });
     await page.reload();
     await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
-    const tabs = page.locator('[data-session-tab]');
-    await expect(tabs).toHaveCount(2);
-    await tabs.nth(0).click();
+    await expect(page.locator('[data-session-tab]')).toHaveCount(2);
+    // The first chat has no workspace. Configured roots can precede it in the sidebar.
+    await page.locator('[data-session-workspace-group=""] [data-session-tab]').click();
     await expect(page.locator('#transcript')).toContainText('First conversation');
-    await tabs.nth(1).click();
+    await page.locator('[data-session-workspace-group="other"] [data-session-tab]').click();
     await expect(page.locator('#transcript')).toContainText('Second conversation');
   } finally { await fixture.close(); }
 });

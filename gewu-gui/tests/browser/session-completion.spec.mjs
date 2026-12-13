@@ -15,7 +15,7 @@ test('a turn that finishes in the background leaves a flat accent dot until open
   }});
   try {
     await page.setViewportSize({width:1440,height:900});
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     const prompt=page.getByRole('textbox',{name:'Message',exact:true});
     await expect(page.locator('#transcript')).toContainText('connected');
     await prompt.fill('Start a gated turn');

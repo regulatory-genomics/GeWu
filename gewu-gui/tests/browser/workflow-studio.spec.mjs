@@ -26,7 +26,7 @@ test('chat-applied drafts open an interactive canvas despite missing resources a
   const fixture=await startFixture();
   try {
     await writeFile(join(fixture.root,'workflow.yaml'),source);
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await page.getByRole('textbox',{name:'Message',exact:true}).fill('call workflow {"action":"apply","workflow_id":"demo","source_path":"workflow.yaml","expected_revision":0}');
     await page.getByRole('button',{name:/^Send/}).click();
     await expect(page.locator('[data-workflow-thumbnail] svg')).toBeVisible();
@@ -69,7 +69,7 @@ test('the supported 128-node canvas fits and hidden Studio views pause backend p
   try{
     const nodes=Array.from({length:128},(_,i)=>` - id: n${i}\n   uses: "@script"\n   with: {interpreter: python3, script: missing.py}\n`).join('');
     await writeFile(join(fixture.root,'large.yaml'),`schema_version: 1\nname: Large graph\nnodes:\n${nodes}`);
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     const message=page.getByRole('textbox',{name:'Message',exact:true});
     await message.fill('call workflow {"action":"apply","workflow_id":"large","source_path":"large.yaml","expected_revision":0}');await page.getByRole('button',{name:/^Send/}).click();
     await page.getByRole('button',{name:'Open workflow',exact:true}).click();
@@ -101,7 +101,7 @@ test('Studio resumes a crashed driver, preserves accepted files, downloads binar
     await writeFile(join(fixture.root,'prepare.py'),"import json,sys\njson.load(sys.stdin)\nopen('blob.bin','wb').write(bytes(range(256))*2049)\nprint('{\"ready\":true}')\n");
     await writeFile(join(fixture.root,'wait.py'),`import json,sys,time,pathlib\nx=json.load(sys.stdin)\nassert pathlib.Path(x['inputs']['blob']['path']).read_bytes()==bytes(range(256))*2049\npathlib.Path(${JSON.stringify(join(fixture.root,'waiting'))}).write_text('ready')\nwhile not pathlib.Path(${JSON.stringify(join(fixture.root,'release'))}).exists(): time.sleep(.05)\nprint('{"passed":false,"score":0}')\n`);
     await writeFile(join(fixture.root,'recover.yaml'),`schema_version: 1\nname: recoverable\nnodes:\n - id: prepare\n   uses: "@script"\n   with: {interpreter: python3, script: prepare.py}\n   outputs:\n     result: {type: json}\n     blob: {type: file, path: blob.bin}\n - id: wait\n   uses: "@script"\n   with: {interpreter: python3, script: wait.py}\n   inputs: {blob: {from: prepare.blob}}\n   outputs: {result: {type: json}}\n   policy: {max_attempts: 3}\n`);
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     const message=page.getByRole('textbox',{name:'Message',exact:true});
     await message.fill('call workflow {"action":"apply","workflow_id":"recover","source_path":"recover.yaml","expected_revision":0}');await page.getByRole('button',{name:/^Send/}).click();
     await page.getByRole('button',{name:'Open workflow',exact:true}).click();
@@ -161,7 +161,7 @@ test('opening a new session does not auto-open the workspace Workflow Studio',as
   try{
     await writeFile(join(fixture.root,'a.py'),"import json,sys\njson.load(sys.stdin)\nprint('{}')\n");
     await writeFile(join(fixture.root,'workflow.yaml'),`schema_version: 1\nname: session-studio\nnodes:\n - id: start\n   uses: "@script"\n   with: {interpreter: python3, script: a.py}\n`);
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     const message=page.getByRole('textbox',{name:'Message',exact:true});
     await message.fill('call workflow {"action":"apply","workflow_id":"session-studio","source_path":"workflow.yaml","expected_revision":0}');
     await page.getByRole('button',{name:/^Send/}).click();

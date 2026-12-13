@@ -144,7 +144,7 @@ enum Deferred {
 /// it. `info` lists configured roots plus labelled runtime roots, so an
 /// unlisted runtime root is checked on disk instead of assumed gone.
 fn restored_workspace(root: &str, workspaces: &[WorkspaceSummary], local_files: bool) -> String {
-    if workspaces.iter().any(|workspace| workspace.id == root) {
+    if root.is_empty() || workspaces.iter().any(|workspace| workspace.id == root) {
         return root.to_string();
     }
     let Some(path) = root.strip_prefix("runtime:") else {
@@ -159,6 +159,13 @@ fn restored_workspace(root: &str, workspaces: &[WorkspaceSummary], local_files: 
         return root.to_string();
     }
     "cwd".into()
+}
+
+// Older servers return session ownership conflicts as protocol error text.
+fn in_use_elsewhere(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string().contains("is open on another GeWu server"))
 }
 
 /// GUI-wide services every browser session shares.
@@ -209,10 +216,7 @@ impl GuiSession {
             }
         };
 
-        let tools = admin.list_tools().await.map_err(|e| {
-            debug!("could not list tools: {e}");
-            e.to_string()
-        });
+        let tools = Ok(Vec::new());
 
         let models = match admin.list_models().await {
             Ok(models) => models,
@@ -222,10 +226,7 @@ impl GuiSession {
             }
         };
 
-        let mut file_cache = BTreeMap::new();
-        if let Ok(entries) = admin.list_files("").await {
-            file_cache.insert(String::new(), entries);
-        }
+        let file_cache = BTreeMap::new();
 
         let mut workspace = Workspace::new();
         let local_files = endpoint.is_loopback();
@@ -540,6 +541,26 @@ impl GuiSession {
         })
     }
 
+    pub fn focus_browser_chat(&mut self, resume: &str) {
+        let selected = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|tab| {
+                tab.model.session_id.as_deref() == Some(resume)
+                    || (resume.is_empty()
+                        && tab.model.session_id.is_none()
+                        && tab.workspace.is_empty())
+            })
+            .map(|tab| tab.id);
+        if let Some(id) = selected {
+            self.workspace.switch_to_id(id);
+        } else {
+            let id = self.workspace.open_blank();
+            self.workspace.tab_mut(id).expect("new tab").model_label = self.model_label.clone();
+        }
+    }
+
     /// Serve one browser WebSocket until it disconnects.
     pub async fn run(mut self, socket: WebSocket) -> Result<()> {
         let (mut sender, mut receiver) = socket.split();
@@ -604,6 +625,27 @@ impl GuiSession {
             }
             if let Err(e) = self.observe(id, session_id).await {
                 warn!("failed to restore observer for tab {id}: {e}");
+                if in_use_elsewhere(&e) {
+                    self.workspace
+                        .tab_mut(id)
+                        .expect("restored tab")
+                        .in_use_elsewhere = true;
+                }
+            }
+        }
+        if self.workspace.active_tab().in_use_elsewhere {
+            if let Some(id) = self
+                .workspace
+                .tabs
+                .iter()
+                .rev()
+                .find(|t| !t.in_use_elsewhere)
+                .map(|t| t.id)
+            {
+                self.workspace.switch_to_id(id);
+            } else {
+                self.workspace.open_blank();
+                self.workspace.active_tab().model_label = self.model_label.clone();
             }
         }
         // A window that connected while another one was publishing (or lost
@@ -640,6 +682,14 @@ impl GuiSession {
                             }
                         };
                         if let Err(e) = self.handle_client(msg, &mut sender, &tab_tx).await {
+                            if in_use_elsewhere(&e) {
+                                self.send_error(
+                                    &mut sender,
+                                    "This conversation is in use in another GeWu instance.",
+                                )
+                                .await?;
+                                continue;
+                            }
                             warn!("handling browser message failed: {e}");
                             break;
                         }
@@ -717,8 +767,7 @@ impl GuiSession {
             status: view::status_html(tab, &self.models),
             sidebar: view::sidebar_tabs_with_workspaces_html(
                 &self.tools,
-                root.map(|workspace| workspace.path.as_str())
-                    .or(self.working_directory.as_deref()),
+                root.map(|workspace| workspace.path.as_str()),
                 &self.workspaces,
                 &tab.workspace,
                 &self.expanded_dirs,
@@ -736,7 +785,6 @@ impl GuiSession {
         let tab = self.workspace.tab(self.workspace.active_id())?;
         self.workspace_root(&tab.workspace)
             .map(|workspace| workspace.path.clone())
-            .or_else(|| self.working_directory.clone())
     }
 
     /// Session sidebar HTML, including any available release notice.
@@ -905,7 +953,17 @@ impl GuiSession {
     /// Reload every visible tree level from the upstream and push the fresh
     /// rendering to the browser.
     async fn send_refreshed_tree(&mut self, sender: &mut Sender) -> Result<()> {
+        let old_tools = self.tools.clone();
         self.refresh_tree_cache().await?;
+        if self.tools != old_tools {
+            send_msg(
+                sender,
+                &ServerMsg::Tools {
+                    html: view::sidebar_tools_content_html(&self.tools),
+                },
+            )
+            .await?;
+        }
         send_msg(
             sender,
             &ServerMsg::FileTree {
@@ -927,15 +985,26 @@ impl GuiSession {
             self.file_cache.clear();
             return Ok(());
         }
-        if self
-            .workspace
-            .tab(self.workspace.active_id())
-            .is_some_and(|tab| tab.model.session_id.is_none() && tab.workspace == "cwd")
+        let tab = self.workspace.active_tab();
+        if tab.in_use_elsewhere
+            || tab.workspace.is_empty()
+            || (tab.model.session_id.is_none() && tab.workspace == "cwd")
         {
             self.file_cache.clear();
+            self.tools = Ok(Vec::new());
             return Ok(());
         }
-        let client = self.file_client().await?;
+        let client = match self.file_client().await {
+            Ok(client) => client,
+            Err(error) => {
+                // Switching to a saved transcript owned by another process must
+                // not tear down this browser's other tabs or show stale files.
+                debug!("file tree unavailable for active tab: {error}");
+                self.file_cache.clear();
+                return Ok(());
+            }
+        };
+        self.tools = client.list_tools().await.map_err(|e| e.to_string());
         let paths: Vec<String> = std::iter::once(String::new())
             .chain(self.expanded_dirs.iter().cloned())
             .collect();
@@ -951,6 +1020,10 @@ impl GuiSession {
     /// selected workspace, rather than the server default, is applied.
     async fn file_client(&mut self) -> Result<Client> {
         let tab_id = self.workspace.active_id();
+        anyhow::ensure!(
+            !self.workspace.active_tab().workspace.is_empty(),
+            "Choose a workspace to access files."
+        );
         self.ensure_session(tab_id).await?;
         Ok(self.client(tab_id).expect("just ensured"))
     }
@@ -1066,7 +1139,7 @@ impl GuiSession {
                 if root.name.is_none() {
                     root.name = name;
                 }
-            } else {
+            } else if !workspace.id.is_empty() {
                 self.workspaces.push(workspace.clone());
             }
             let tab = self.workspace.tab_mut(tab_id).expect("known tab");
@@ -1159,6 +1232,10 @@ impl GuiSession {
             self.send_status(sender).await?;
             return Ok(());
         };
+
+        if self.workspace.active_tab().in_use_elsewhere {
+            return Ok(());
+        }
 
         if let Err(e) = self.ensure_client(tab_id).await {
             self.workspace
@@ -1691,8 +1768,24 @@ impl GuiSession {
         sender: &mut Sender,
         tab_tx: &mpsc::UnboundedSender<TabEvent>,
     ) -> Result<()> {
+        if self.workspace.active_tab().workspace.is_empty()
+            && matches!(
+                &msg,
+                ClientMsg::UploadFiles { .. }
+                    | ClientMsg::AttachFiles { .. }
+                    | ClientMsg::ReadFile { .. }
+                    | ClientMsg::Download { .. }
+                    | ClientMsg::PreviewFile { .. }
+                    | ClientMsg::ToggleDir { .. }
+            )
+        {
+            return self
+                .send_error(sender, "Choose a workspace to access files.")
+                .await;
+        }
         let generic_tab = match &msg {
             ClientMsg::Ask { tab, .. }
+            | ClientMsg::Settings { tab }
             | ClientMsg::Interrupt { tab }
             | ClientMsg::SwitchAgent { tab, .. }
             | ClientMsg::SwitchModel { tab, .. }
@@ -1729,6 +1822,33 @@ impl GuiSession {
                 .await;
         }
         match msg {
+            ClientMsg::Settings { tab } => {
+                let result: Result<()> = async {
+                    self.ensure_session(tab).await?;
+                    let client = self.client(tab).expect("session ensured");
+                    let settings = client.settings().await?;
+                    let workspaces = client.info().await?.workspaces;
+                    let efforts = gewu_protocol::REASONING_EFFORTS
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect();
+                    send_msg(
+                        sender,
+                        &ServerMsg::Settings {
+                            tab,
+                            settings,
+                            models: self.models.clone(),
+                            efforts,
+                            workspaces,
+                        },
+                    )
+                    .await
+                }
+                .await;
+                if let Err(error) = result {
+                    self.send_error(sender, error.to_string()).await?;
+                }
+            }
             ClientMsg::OpenChild {
                 tab,
                 child_session_id,
@@ -2138,12 +2258,15 @@ impl GuiSession {
                 }
                 let known = self.workspaces.iter().any(|root| root.id == workspace)
                     || workspace.starts_with("runtime:");
-                if !known || path.trim().is_empty() {
+                if !(workspace.is_empty() && path.is_empty()) && (!known || path.trim().is_empty())
+                {
                     return self.send_error(sender, "invalid session workspace").await;
                 }
                 // Best effort: the folder should still be offered after a
                 // restart, but a slow server must not hold up the new tab.
-                if let Ok(admin) = self.admin_client().await {
+                if !workspace.is_empty()
+                    && let Ok(admin) = self.admin_client().await
+                {
                     let path = path.clone();
                     tokio::spawn(async move {
                         if let Err(error) = admin.remember_workspace(path).await {
@@ -2151,7 +2274,8 @@ impl GuiSession {
                         }
                     });
                 }
-                if !self.workspaces.iter().any(|root| root.id == workspace) {
+                if !workspace.is_empty() && !self.workspaces.iter().any(|root| root.id == workspace)
+                {
                     self.workspaces.push(WorkspaceSummary {
                         id: workspace.clone(),
                         path,
@@ -2606,7 +2730,7 @@ impl GuiSession {
                 {
                     self.close_zoom(sender).await?;
                 }
-                self.ensure_blank_tab(None).await?;
+                self.ensure_blank_tab();
                 if self.workspace.active_id() != active {
                     self.expanded_dirs.clear();
                     self.file_cache.clear();
@@ -2623,6 +2747,12 @@ impl GuiSession {
                     self.ensure_history(tab).await?;
                     if previous != tab {
                         self.close_zoom(sender).await?;
+                    }
+                    if self.workspace.active_tab().in_use_elsewhere
+                        && let Some(id) = self.workspace.active_tab().model.session_id.clone()
+                        && self.observe(tab, id).await.is_ok()
+                    {
+                        self.workspace.active_tab().in_use_elsewhere = false;
                     }
                     self.expanded_dirs.clear();
                     self.file_cache.clear();
@@ -2653,6 +2783,94 @@ impl GuiSession {
                 }
                 if self.workspace.active_id() == tab {
                     self.send_thought_body(tab, block, sender).await?;
+                }
+            }
+            ClientMsg::CheckWorkflow { tab, spec } => {
+                let result: Result<()> = async {
+                    let graph: gewu_tools::workflow::spec::WorkflowSpec =
+                        serde_json::from_value(spec)?;
+                    let agents = self.admin.list_agents().await?;
+                    graph
+                        .validate(&agents.iter().map(String::as_str).collect::<Vec<_>>())
+                        .map_err(anyhow::Error::msg)
+                }
+                .await;
+                let message = match result {
+                    Ok(()) => "Graph validated".into(),
+                    Err(e) => e.to_string(),
+                };
+                send_msg(sender, &ServerMsg::WorkflowChecked { tab, message }).await?;
+            }
+            ClientMsg::ImportWorkflow { tab } => {
+                let reply = self.workspace.tab(tab).and_then(|t| {
+                    t.model.blocks.iter().rev().find_map(|b| match b {
+                        Block::Assistant(text) => Some(text),
+                        _ => None,
+                    })
+                });
+                match reply
+                    .context("Ask for a workflow JSON draft in chat first")
+                    .and_then(|s| gewu_tools::workflow::spec::from_assistant_reply(s))
+                {
+                    Ok(spec) => send_msg(sender, &ServerMsg::WorkflowImport { tab, spec }).await?,
+                    Err(e) => self.send_error(sender, e.to_string()).await?,
+                }
+            }
+            ClientMsg::PreviewWorkflow { seq, spec } => {
+                let html = crate::workflow::draft_preview(spec);
+                send_msg(sender, &ServerMsg::WorkflowPreview { seq, html }).await?;
+            }
+            ClientMsg::EditWorkflow { tab, update } => {
+                let result: Result<()> = async {
+                    self.ensure_session(tab).await?;
+                    let client = self.client(tab).expect("session ensured");
+                    if !self.conns.get(&tab).is_some_and(|conn| conn.observing) {
+                        let id = self
+                            .workspace
+                            .tab(tab)
+                            .and_then(|tab| tab.model.session_id.clone())
+                            .expect("session ensured");
+                        self.observe(tab, id).await?;
+                    }
+                    let draft = client.workflow_draft(update).await?;
+                    let runs = client.inspect(gewu_protocol::InspectSection::Tasks).await?;
+                    send_msg(
+                        sender,
+                        &ServerMsg::WorkflowDraft {
+                            tab,
+                            draft,
+                            runs,
+                            example: gewu_tools::workflow::spec::EXAMPLE.into(),
+                        },
+                    )
+                    .await
+                }
+                .await;
+                if let Err(e) = result {
+                    self.send_error(sender, e.to_string()).await?;
+                }
+            }
+            ClientMsg::RunWorkflowDraft { tab, revision } => {
+                let result: Result<()> = async {
+                    self.ensure_session(tab).await?;
+                    let client = self.client(tab).expect("session ensured");
+                    let draft = client.workflow_draft(None).await?;
+                    anyhow::ensure!(
+                        draft.revision == revision,
+                        "Workflow changed. Reload before running."
+                    );
+                    let run_id = client.start_workflow(draft.spec).await?;
+                    send_msg(
+                        sender,
+                        &ServerMsg::Notice {
+                            message: format!("Started workflow {run_id}"),
+                        },
+                    )
+                    .await
+                }
+                .await;
+                if let Err(e) = result {
+                    self.send_error(sender, e.to_string()).await?;
                 }
             }
             ClientMsg::ZoomWorkflow { tab, block } => {
@@ -3105,7 +3323,6 @@ impl GuiSession {
     /// release its connections, then drop the tab. The conversation stays on
     /// the server and can be reopened from History.
     async fn close_tab(&mut self, tab_id: u64) -> Result<()> {
-        let workspace = self.workspace.tab(tab_id).map(|tab| tab.workspace.clone());
         if let Some(owner) = self
             .workspace
             .tab(tab_id)
@@ -3124,13 +3341,13 @@ impl GuiSession {
             {
                 self.workspace.switch_to_id(parent);
             }
-            self.ensure_blank_tab(workspace.as_deref()).await?;
+            self.ensure_blank_tab();
             return Ok(());
         }
         self.stop_tab(tab_id).await?;
 
         self.workspace.close(tab_id);
-        self.ensure_blank_tab(workspace.as_deref()).await?;
+        self.ensure_blank_tab();
         Ok(())
     }
 
@@ -3138,7 +3355,6 @@ impl GuiSession {
     /// Subagent sessions it spawned go with it; a failed deletion keeps the tab
     /// open with a note instead of losing the view.
     async fn delete_session(&mut self, tab_id: u64) -> Result<()> {
-        let workspace = self.workspace.tab(tab_id).map(|tab| tab.workspace.clone());
         self.stop_tab(tab_id).await?;
 
         let session_id = self
@@ -3170,35 +3386,15 @@ impl GuiSession {
         }
 
         self.workspace.close(tab_id);
-        self.ensure_blank_tab(workspace.as_deref()).await?;
+        self.ensure_blank_tab();
         Ok(())
     }
 
-    /// Keep at least one view open, in a workspace the server still offers.
-    async fn ensure_blank_tab(&mut self, preferred: Option<&str>) -> Result<()> {
-        if !self.workspace.is_empty() {
-            return Ok(());
+    fn ensure_blank_tab(&mut self) {
+        if self.workspace.is_empty() {
+            let id = self.workspace.open_blank();
+            self.workspace.tab_mut(id).expect("just added").model_label = self.model_label.clone();
         }
-        let workspace = match preferred
-            .filter(|id| self.workspaces.iter().any(|root| root.id == *id))
-            .map(str::to_string)
-            .or_else(|| self.workspaces.first().map(|root| root.id.clone()))
-        {
-            Some(id) => id,
-            // Every workspace was closed: fall back to the server's working
-            // directory and offer it again, so the blank view is not stranded
-            // in a root the picker no longer lists.
-            None => {
-                match self.admin_client().await?.restore_workspace("cwd").await {
-                    Ok(workspace) => self.workspaces.push(workspace),
-                    Err(error) => debug!("could not reopen cwd: {error}"),
-                }
-                "cwd".into()
-            }
-        };
-        let id = self.workspace.open_blank_in_workspace(workspace);
-        self.workspace.tab_mut(id).expect("just added").model_label = self.model_label.clone();
-        Ok(())
     }
 
     async fn stop_tab(&mut self, tab_id: u64) -> Result<()> {
@@ -3304,10 +3500,6 @@ impl GuiSession {
     /// set no longer lists. Nothing here stops an upstream session: the window
     /// that closed the view already did.
     async fn sync_views(&mut self, shared: &[OpenView]) -> Result<()> {
-        let preferred = self
-            .workspace
-            .tab(self.workspace.active_id())
-            .map(|tab| tab.workspace.clone());
         let extra: Vec<u64> = self
             .workspace
             .tabs
@@ -3332,7 +3524,7 @@ impl GuiSession {
             self.workspace.close(id);
         }
         // Another window may have closed the last view this one had.
-        self.ensure_blank_tab(preferred.as_deref()).await?;
+        self.ensure_blank_tab();
 
         let missing: Vec<OpenView> = shared
             .iter()
@@ -3425,6 +3617,31 @@ impl GuiSession {
 
     async fn handle_tab_event(&mut self, event: TabEvent, sender: &mut Sender) -> Result<()> {
         let tab_id = event.tab_id;
+        match &event.frame {
+            Some(Ok(ServerMessage::DraftChanged { revision, .. })) => {
+                return send_msg(
+                    sender,
+                    &ServerMsg::DraftChanged {
+                        tab: tab_id,
+                        revision: *revision,
+                    },
+                )
+                .await;
+            }
+            Some(Ok(ServerMessage::WorkflowProgress { run, .. }))
+                if tab_id == self.workspace.active_id() =>
+            {
+                send_msg(
+                    sender,
+                    &ServerMsg::WorkflowRunUpdate {
+                        tab: tab_id,
+                        run: run.clone(),
+                    },
+                )
+                .await?;
+            }
+            _ => {}
+        }
         let Some(effects) = events::apply_tab_event(
             &mut self.workspace,
             self.conns.get_mut(&tab_id),

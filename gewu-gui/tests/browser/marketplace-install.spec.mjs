@@ -76,20 +76,28 @@ test('Marketplace shows one latest release per plugin and copies the right repai
       return {GEWU_MARKETPLACE_BASE_URL:origin, GEWU_MARKETPLACE_PUBLIC_KEY:Buffer.from(key, 'base64url').toString('base64')};
     }});
     await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {value:undefined}));
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     const prompt = page.getByRole('textbox', {name:'Message'});
     await expect(prompt).toBeEnabled();
     await expect(page.getByRole('button', {name:/^Send/})).toBeEnabled();
     await prompt.fill('Initialize the conversation');
     await prompt.press('Enter');
     await expect(page.getByText('No plugin tool selected.', {exact:true})).toBeVisible({timeout:10000});
+    // The answer can stream before the initial turn and its panel updates finish.
+    await expect(page.locator('.session-row.active')).not.toHaveClass(/\bbusy\b/);
     await openPreview(page);
     await page.getByRole('button', {name:'Marketplace', exact:true}).click();
     await expect(page.locator('.plugin-marketplace .plugin-row')).toHaveCount(7);
+    const installAndCheck = async row => {
+      await row.getByRole('button', {name:'Install',exact:true}).click();
+      // Runtime probes and the registry refresh complete asynchronously. Report
+      // the host's actual install status if a release never becomes available.
+      await expect(row.getByRole('status')).toHaveText('Ready to open');
+      await expect(row.getByRole('button', {name:'Open…',exact:true})).toBeVisible();
+    };
     for (const [id, kind] of [['demo-reuse', 'external'], ['demo-bundle-fallback', 'bundled'], ['demo-adapter', 'bundled']]) {
       const row = page.locator('.plugin-marketplace .plugin-row').filter({hasText:`${id} 0.1.0`});
-      await row.getByRole('button', {name:'Install',exact:true}).click();
-      await expect(row.getByRole('button', {name:'Open…',exact:true})).toBeVisible();
+      await installAndCheck(row);
       const state = JSON.parse(await readFile(join(fixture.home, '.gewu/plugins/state.json'), 'utf8'));
       expect(state.plugins[id].generations[`${id}-0.1.0`].runtime.kind).toBe(kind);
     }
@@ -99,8 +107,7 @@ test('Marketplace shows one latest release per plugin and copies the right repai
     const bad = page.locator('.plugin-marketplace .plugin-row').filter({hasText:'demo-fail 0.2.0'});
     const fallback = page.locator('.plugin-marketplace .plugin-row').filter({hasText:'demo-fallback 0.1.0'});
     await expect(fallback.locator('select')).toHaveValue('auto');
-    await fallback.getByRole('button', {name:'Install',exact:true}).click();
-    await expect(fallback.getByRole('button', {name:'Open…',exact:true})).toBeVisible();
+    await installAndCheck(fallback);
     const installed = JSON.parse(await readFile(join(fixture.home,'.gewu/plugins/state.json'), 'utf8'));
     expect(installed.plugins['demo-fallback'].generations['demo-fallback-0.1.0'].runtime.kind).toBe('external');
     await expect(fallback.locator('.plugin-card-runtime')).toContainText('Using existing environment');
@@ -165,6 +172,9 @@ test('Marketplace shows one latest release per plugin and copies the right repai
     const direct = page.locator('.plugin-marketplace .plugin-row').filter({hasText:'demo-adapter 0.1.0'});
     await direct.getByRole('button', {name:'Open…',exact:true}).click();
     await expect(page.frameLocator('iframe[title="Adapter View"]').getByRole('heading')).toHaveText('GeWu connected');
+  } catch (error) {
+    if (fixture) console.error(fixture.log());
+    throw error;
   } finally {
     await fixture?.close();
     http.closeAllConnections();

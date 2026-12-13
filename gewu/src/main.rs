@@ -2,6 +2,8 @@
 //!
 //! ```text
 //! gewu              # start the agent server + web GUI, open the browser
+//! gewu cli          # interactive terminal client
+//! gewu exec "task"  # non-interactive execution
 //! gewu --no-gui     # agent server only
 //! gewu serve        # exactly `gewu-server serve` (headless)
 //! gewu gui          # exactly `gewu-gui` (proxy for a separately started server)
@@ -87,6 +89,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open the interactive terminal client
+    Cli(gewu_cli::CliArgs),
+    /// Run a single task; read additional input from a pipe
+    Exec(gewu_cli::ExecArgs),
     /// Check, submit and inspect YAML workflows on a running GeWu server
     Workflow {
         #[command(flatten)]
@@ -125,6 +131,17 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let no_update_check = cli.no_update_check;
     match cli.command {
+        Some(Command::Cli(args)) => {
+            gewu_cli::cli(args, &cli.common, cli.token, env!("CARGO_PKG_VERSION")).await
+        }
+        Some(Command::Exec(args)) => {
+            let code =
+                gewu_cli::exec(args, &cli.common, cli.token, env!("CARGO_PKG_VERSION")).await;
+            if code != 0 {
+                std::process::exit(code.into());
+            }
+            Ok(())
+        }
         Some(Command::Workflow { args }) => workflow::run(args).await,
         Some(Command::Plugin { action }) => plugin::run(action).await,
         Some(Command::Serve { args }) => {

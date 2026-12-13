@@ -500,6 +500,7 @@ impl ServerState {
                 context_limit: Some(parent.context_limit),
                 agents: self.bootstrap.agents.clone(),
                 workflow_progress: None,
+                session_workflows: None,
                 question_broker: None,
                 bash_jobs: Some(self.bash_jobs.clone()),
                 task_host: None,
@@ -513,6 +514,7 @@ impl ServerState {
         let mut inbox = SessionInbox::default();
         inbox.child = Some(child.clone());
         let session = ConnectionSession {
+            _owner: None,
             agent: Arc::new(Mutex::new(agent)),
             session_id: task_id.into(),
             agent_name: child.profile.clone(),

@@ -10,7 +10,7 @@ test('media Preview renews an expired resource and mints a fresh ticket when dow
   try {
     await page.route('**/expired.mp4',r=>r.fulfill({status:404,body:'expired'}));
     await page.route('**/fresh.mp4*',r=>r.fulfill({status:200,contentType:'video/mp4',body:bytes}));
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await page.evaluate(async()=>{
       const {preview}=await import('/editor.mjs');const container=document.createElement('section');container.id='renewable-preview';document.body.append(container);
       window.resourceResolves=0;

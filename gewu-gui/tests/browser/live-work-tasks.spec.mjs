@@ -35,7 +35,7 @@ test('async child accepts a busy follow-up, owns background Bash, and reports it
   }});
   try {
     await page.setViewportSize({width:1440,height:900});
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.locator('#transcript')).toContainText('connected');
     const prompt=page.getByRole('textbox',{name:'Message'});
     await prompt.fill('ASYNC: delegate verification and continue automatically');
@@ -95,7 +95,7 @@ test('Escape returns from the child view without interrupting the busy parent',a
     res.end('data: [DONE]\n\n');
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.locator('#transcript')).toContainText('connected');
     await page.getByRole('textbox',{name:'Message'}).fill('Keep working while I inspect');
     await page.getByRole('textbox',{name:'Message'}).press('Enter');

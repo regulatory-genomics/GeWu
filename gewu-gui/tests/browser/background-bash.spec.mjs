@@ -6,7 +6,7 @@ import {join} from 'node:path';
 test('graceful server shutdown drains an actual background process',async({page})=>{
   const fixture=await startFixture();let closed=false;
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.locator('#transcript')).toContainText('connected');
     const prompt=page.getByRole('textbox',{name:'Message'});
     await expect(prompt).toBeEnabled();
@@ -33,7 +33,7 @@ test('a background command releases the turn, exposes both streams, and stops wi
     res.end('data: [DONE]\n\n');
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.locator('#transcript')).toContainText('connected');
     const prompt=page.getByRole('textbox',{name:'Message'});
     await prompt.fill('run fixture in background');
@@ -62,7 +62,7 @@ test('background JSON has the same secret protection in the inspector and provid
   const text=message=>typeof message.content==='string' ? message.content : (message.content??[]).map(part=>part.text??'').join('');
   try {
     await writeFile(join(fixture.root,'credentials.json'),JSON.stringify({password:canary}));
-    await page.goto(fixture.url);
+    await fixture.restoreWorkspace(page);
     await expect(page.locator('#transcript')).toContainText('connected');
     async function ask(prompt,count) {
       await page.getByRole('textbox',{name:'Message'}).fill(prompt);

@@ -37,7 +37,7 @@ loops:
    candidate: {from: report.candidate}
    review: {from: review.decision}
 `);
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     const message=page.getByRole('textbox',{name:'Message',exact:true});
     await message.fill('call workflow {"action":"apply","workflow_id":"loopdemo","source_path":"loop.yaml","expected_revision":0}');
     await page.getByRole('button',{name:/^Send/}).click();

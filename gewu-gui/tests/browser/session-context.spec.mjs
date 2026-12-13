@@ -27,7 +27,7 @@ test('agent plugin_open mounts Preview while the same turn is still running', as
     res.end('data: [DONE]\n\n');
   }});
   try {
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await page.getByRole('textbox',{name:'Message'}).fill('Open the demo and keep working.');
     sawEmptyCatalog = false;
     await page.getByRole('button',{name:/^Send/}).click();
@@ -44,7 +44,7 @@ test('agent plugin_open mounts Preview while the same turn is still running', as
 test('an agent can use a headless provider without opening Preview', async ({page}) => {
   const fixture = await startFixture({contextProvider:true});
   try {
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await expect(page.getByRole('textbox', {name:'Message'})).toBeEnabled();
     await expect(page.getByRole('button', {name:/^Send/})).toBeEnabled();
     const prompt = page.getByRole('textbox', {name:'Message'});

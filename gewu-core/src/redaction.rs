@@ -400,6 +400,7 @@ mod tests {
         let mut assistant = Message::Assistant {
             content: Some("answer with stored-row-secret".into()),
             reasoning: Some("thought stored-row-secret".into()),
+            reasoning_ms: None,
             replay: None,
             tool_calls: Some(vec![ToolCall {
                 id: "call-2".into(),

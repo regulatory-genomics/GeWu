@@ -12,7 +12,7 @@ test('canvas focus preserves the live frame, draft and normal dock widths', asyn
       document.body.append(expand);
     `);
     await page.setViewportSize({width:1440,height:900});
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await openPreview(page);
     await page.locator('.plugin-row').filter({hasText:'Demo adapter'}).getByRole('button',{name:'Open…',exact:true}).click();
     const frame=page.frameLocator('iframe[title="Demo View"]');
@@ -56,7 +56,7 @@ test('canvas conversation docks responsively, retains drafts and resets focus on
   const fixture=await startFixture();
   try {
     await page.setViewportSize({width:1440,height:900});
-    await page.goto(fixture.url);await openPreview(page);
+    await fixture.openWorkspace(page);await openPreview(page);
     await page.locator('.plugin-row').filter({hasText:'Demo adapter'}).getByRole('button',{name:'Open…',exact:true}).click();
     await expect(page.frameLocator('iframe[title="Demo View"]').getByRole('heading')).toHaveText('GeWu connected');
     const composer=page.getByRole('textbox',{name:'Message'});
@@ -88,7 +88,7 @@ test('canvas conversation docks responsively, retains drafts and resets focus on
 test('compact canvas exposes pending questions and Stop when chat is hidden', async ({page})=>{
   const fixture=await startFixture();
   try {
-    await page.goto(fixture.url);await openPreview(page);
+    await fixture.openWorkspace(page);await openPreview(page);
     await page.locator('.plugin-row').filter({hasText:'Demo adapter'}).getByRole('button',{name:'Open…',exact:true}).click();
     await expect(page.frameLocator('iframe[title="Demo View"]').getByRole('heading')).toHaveText('GeWu connected');
     await page.getByRole('button',{name:'Expand editor',exact:true}).click({timeout:5000});
@@ -122,7 +122,7 @@ test('Preview shares the Files/Tools dock and resizing moves the transcript edge
   const fixture=await startFixture();
   try {
     await page.setViewportSize({width:1440,height:900});
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await expect(page.getByRole('textbox',{name:'Message'})).toBeEnabled();
     await page.getByRole('button',{name:'Show files'}).click();
     const tabs=page.locator('[data-sidebar-tab]');
@@ -159,7 +159,7 @@ test('stopping a plugin then reloading never starts it again', async ({page})=>{
   const fixture=await startFixture();
   try {
     const opens=openCalls(page);
-    await page.goto(fixture.url);
+    await fixture.openWorkspace(page);
     await expect(page.getByRole('textbox',{name:'Message'})).toBeEnabled();
     await openPreview(page);
     await page.locator('.plugin-row').filter({hasText:'Demo adapter'}).getByRole('button',{name:'Open…',exact:true}).click();

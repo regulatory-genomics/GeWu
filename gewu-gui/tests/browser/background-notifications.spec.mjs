@@ -18,7 +18,7 @@ function respond(command, extra={}) {
   };
 }
 async function start(page,fixture,waitForIdle=true) {
-  await page.goto(fixture.url);
+  await fixture.restoreWorkspace(page);
   await expect(page.locator('#transcript')).toContainText('connected');
   const prompt=page.getByRole('textbox',{name:'Message'});
   await expect(prompt).toBeEnabled();

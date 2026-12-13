@@ -93,6 +93,7 @@ pub(super) fn public_message(message: Message) -> Option<Message> {
             Message::Assistant {
                 content: content.map(|text| public_text(&text, TOOL_LIMIT)),
                 reasoning: None,
+                reasoning_ms: None,
                 replay: None,
                 tool_calls,
             }

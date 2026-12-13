@@ -23,7 +23,7 @@ for (const appOrigins of [true, 'default']) test(`native webapp works with ${app
       expect(response.status()).toBe(307);
       expect(response.headers().location).toBe(`${fixture.url}/`);
     }
-    await page.goto(fixture.url);await openPreview(page);
+    await fixture.openWorkspace(page);await openPreview(page);
     await page.locator('.plugin-row').filter({hasText:'Demo adapter'}).getByRole('button',{name:'Open…',exact:true}).click();
     const studio=page.frameLocator('iframe[title="Native Studio fixture"]');
     await expect(studio.getByText('Native application connected',{exact:true})).toBeVisible();
