@@ -3,8 +3,10 @@
 //! This module provides middleware components that intercept and process
 //! agent operations, such as output truncation for managing response sizes.
 
+use crate::filesystem::FilesystemScope;
 use crate::types::TruncationResult;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Maximum number of lines to retain before truncation.
 pub const MAX_LINES: usize = 2000;
@@ -63,6 +65,7 @@ pub struct TruncationService {
     max_lines: usize,
     max_bytes: usize,
     truncation_dir: PathBuf,
+    filesystem_scope: Option<Arc<FilesystemScope>>,
 }
 
 impl Default for TruncationService {
@@ -80,12 +83,18 @@ impl TruncationService {
             max_lines: MAX_LINES,
             max_bytes: MAX_BYTES,
             truncation_dir: PathBuf::from(TRUNCATION_DIR),
+            filesystem_scope: None,
         }
     }
 
     /// Sets a custom directory for storing truncated files.
     pub fn with_dir(mut self, dir: PathBuf) -> Self {
         self.truncation_dir = dir;
+        self
+    }
+
+    pub fn with_filesystem_scope(mut self, scope: Arc<FilesystemScope>) -> Self {
+        self.filesystem_scope = Some(scope);
         self
     }
 
@@ -129,26 +138,40 @@ impl TruncationService {
         let file_name = format!("tool_{}.txt", uuid::Uuid::new_v4());
         let file_path = self.truncation_dir.join(&file_name);
 
-        let hint = "The tool call succeeded but the output was truncated. \
+        let output_path = if let Some(scope) = &self.filesystem_scope {
+            crate::filesystem::io::create_new(
+                scope,
+                std::path::Path::new("/"),
+                &file_path,
+                text.as_bytes(),
+            )
+            .ok()
+        } else {
+            let dir_created = std::fs::create_dir_all(&self.truncation_dir).is_ok();
+            (dir_created && std::fs::write(&file_path, text).is_ok()).then_some(file_path)
+        };
+        let hint = if output_path.is_some() {
+            "The tool call succeeded but the output was truncated. \
             Full output saved to the file above. \
-            Use grep to search the full content or read with offset/limit to view specific sections.";
+            Use grep to search the full content or read with offset/limit to view specific sections."
+        } else {
+            "The tool call succeeded but the output was truncated. Full output could not be saved; request a smaller result."
+        };
 
         let truncated_content = format!(
             "{}\n\n...{} {} truncated...\n\n{}",
             plan.preview, plan.removed, plan.unit, hint
         );
 
-        let dir_created = std::fs::create_dir_all(&self.truncation_dir).is_ok();
-        let write_ok = dir_created && std::fs::write(&file_path, text).is_ok();
-        if !write_ok {
-            tracing::warn!("Failed to write truncation file: {}", file_path.display());
+        if output_path.is_none() {
+            tracing::warn!("Failed to write truncation file in authorized storage");
         }
 
         TruncationResult {
             content: truncated_content,
             truncated: true,
             // Only point the model at the file when it actually exists.
-            output_path: write_ok.then_some(file_path),
+            output_path,
         }
     }
 }

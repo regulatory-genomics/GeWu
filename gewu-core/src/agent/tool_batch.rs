@@ -222,7 +222,7 @@ impl ToolBatch {
                 Some(ExecutionLink::Task { task_id, input_id }) => format!(
                     "Task input admitted: task_id={task_id}, input_id={input_id}. Check task_status; interruption of this tool result did not cancel the child or verify success."
                 ),
-                Some(ExecutionLink::Subagent(_)) | None => {
+                Some(ExecutionLink::Subagent(_) | ExecutionLink::Workflow(_)) | None => {
                     "Interrupted by user before the tool result was recorded.".into()
                 }
             };
@@ -251,6 +251,8 @@ pub(super) struct ToolExecution<'a> {
     pub(super) inbox: &'a Steering,
     pub(super) working_directory: Option<&'a Path>,
     pub(super) metadata: &'a BTreeMap<String, Value>,
+    pub(super) filesystem_scope: Option<&'a Arc<crate::filesystem::FilesystemScope>>,
+    pub(super) process_environment: Option<&'a Arc<crate::types::ProcessEnvironment>>,
 }
 
 impl ToolExecution<'_> {
@@ -284,6 +286,8 @@ impl ToolExecution<'_> {
         let inbox = self.inbox.clone();
         let working_directory = self.working_directory.map(PathBuf::from);
         let metadata = self.metadata.clone();
+        let filesystem_scope = self.filesystem_scope.cloned();
+        let process_environment = self.process_environment.cloned();
         let progress_tx = progress_tx.clone();
         tasks.spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok();
@@ -295,6 +299,8 @@ impl ToolExecution<'_> {
                 ctx.abort = abort;
             }
             ctx.metadata.extend(metadata);
+            ctx.filesystem_scope = filesystem_scope;
+            ctx.process_environment = process_environment;
             ctx.inbox = Some(inbox);
             ctx.execution_link = execution_link;
             ctx.progress =

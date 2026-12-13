@@ -53,11 +53,12 @@ pub use policy::ToolPolicy;
 pub use steering::{BackgroundJob, BackgroundNotification, IdleAction, InboxMessage, Steering};
 pub use tools::execute_tool_with_panic_recovery;
 
+use crate::filesystem::FilesystemScope;
 use crate::middleware::TruncationService;
 use crate::traits::{LlmProvider, Memory, RequestLog, Tool, ToolRegistry};
 use crate::types::{
-    AgentEvent, ContentPart, Message, PathEnforcement, ProviderEvent, SessionState, TokenUsage,
-    ToolContext, ToolResult,
+    AgentEvent, ContentPart, Message, PathEnforcement, ProcessEnvironment, ProviderEvent,
+    SessionState, TokenUsage, ToolContext, ToolResult,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -147,6 +148,8 @@ pub struct Agent {
     session_state: SessionState,
     /// Session-selected filesystem root, when supplied by the host.
     working_directory: Option<PathBuf>,
+    filesystem_scope: Option<Arc<FilesystemScope>>,
+    process_environment: Option<Arc<ProcessEnvironment>>,
     /// Optional per-request context projection (application-owned).
     inference_context: Option<Arc<dyn crate::traits::InferenceContextSource>>,
     tool_abort: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -181,6 +184,8 @@ pub struct AgentBuilder {
     session_id: Option<String>,
     /// Filesystem root handed to path-sensitive tools.
     working_directory: Option<PathBuf>,
+    filesystem_scope: Option<Arc<FilesystemScope>>,
+    process_environment: Option<Arc<ProcessEnvironment>>,
     /// Optional per-request context projection (application-owned).
     inference_context: Option<Arc<dyn crate::traits::InferenceContextSource>>,
 }
@@ -225,9 +230,26 @@ impl Default for AgentBuilder {
             session_state: None,
             session_id: None,
             working_directory: None,
+            filesystem_scope: None,
+            process_environment: None,
             inference_context: None,
         }
     }
+}
+
+/// A fully prepared replacement execution profile.
+///
+/// Unlike [`Agent::set_profile`], this also replaces the filesystem scope,
+/// process environment, working directory and truncation service together.
+pub struct ExecutionProfile {
+    pub system_prompt: String,
+    pub tools: Vec<Arc<dyn Tool>>,
+    pub reminder: Reminder,
+    pub tool_policy: ToolPolicy,
+    pub working_directory: Option<PathBuf>,
+    pub filesystem_scope: Option<Arc<FilesystemScope>>,
+    pub process_environment: Option<Arc<ProcessEnvironment>>,
+    pub truncation: TruncationService,
 }
 
 impl Agent {
@@ -247,6 +269,36 @@ impl Agent {
         // The measured prompt carried the old system prompt and tool
         // schemas; re-anchor on the next request under the new profile.
         self.last_request = None;
+    }
+
+    /// Replace the complete execution profile (prompt, tools, reminder,
+    /// policy, working directory, filesystem/process scope and truncation).
+    /// Memory, model, token usage and the question broker are preserved.
+    /// The caller must ensure the agent is idle.
+    pub fn install_profile(&mut self, profile: ExecutionProfile) -> Result<()> {
+        if let Some(environment) = &profile.process_environment {
+            anyhow::ensure!(
+                profile.filesystem_scope.as_ref().map(|scope| scope.id())
+                    == Some(environment.filesystem_scope_id),
+                "Process environment must match the installed filesystem scope"
+            );
+        }
+        if profile.filesystem_scope.is_some() {
+            anyhow::ensure!(
+                profile.working_directory.is_some(),
+                "Scoped profiles require an explicit working directory"
+            );
+        }
+        self.system_prompt = profile.system_prompt;
+        self.tools = Arc::new(profile.tools);
+        self.reminder = profile.reminder;
+        self.tool_policy = profile.tool_policy;
+        self.working_directory = profile.working_directory;
+        self.filesystem_scope = profile.filesystem_scope;
+        self.process_environment = profile.process_environment;
+        self.truncation = profile.truncation;
+        // A new scope can reuse the same virtual paths for different bytes.
+        Ok(())
     }
 
     /// Swap the LLM provider while retaining memory and all other runtime
@@ -684,6 +736,8 @@ impl Agent {
                         inbox: &inbox,
                         working_directory: self.working_directory.as_deref(),
                         metadata: &inference_metadata,
+                        filesystem_scope: self.filesystem_scope.as_ref(),
+                        process_environment: self.process_environment.as_ref(),
                     });
                     futures::pin_mut!(events);
                     while let Some(event) = events.next().await {
@@ -961,6 +1015,26 @@ impl Agent {
         &self.tools
     }
 
+    /// The installed system prompt.
+    pub fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
+    /// The installed filesystem scope, when the profile is confined.
+    pub fn filesystem_scope(&self) -> Option<&Arc<FilesystemScope>> {
+        self.filesystem_scope.as_ref()
+    }
+
+    /// The installed process environment, when the profile has one.
+    pub fn process_environment(&self) -> Option<&Arc<ProcessEnvironment>> {
+        self.process_environment.as_ref()
+    }
+
+    /// The truncation service used for oversized tool output.
+    pub fn truncation(&self) -> &TruncationService {
+        &self.truncation
+    }
+
     /// Extracts an immutable template from this agent for spawning clones.
     ///
     /// The template captures everything that does not change per
@@ -981,6 +1055,8 @@ impl Agent {
             log: self.log.clone(),
             session_state: self.session_state.clone(),
             working_directory: self.working_directory.clone(),
+            filesystem_scope: self.filesystem_scope.clone(),
+            process_environment: self.process_environment.clone(),
         }
     }
 }
@@ -1004,6 +1080,8 @@ pub struct AgentTemplate {
     log: Option<RequestLog>,
     session_state: SessionState,
     working_directory: Option<PathBuf>,
+    filesystem_scope: Option<Arc<FilesystemScope>>,
+    process_environment: Option<Arc<ProcessEnvironment>>,
 }
 
 impl AgentTemplate {
@@ -1084,6 +1162,8 @@ impl AgentTemplate {
             last_request: None,
             reminder,
             working_directory: self.working_directory,
+            filesystem_scope: self.filesystem_scope,
+            process_environment: self.process_environment,
             inference_context: None,
             tool_abort: None,
             active_batch: None,
@@ -1103,8 +1183,16 @@ impl ToolRegistry for Agent {
             .check(name)
             .map_err(|reason| -> Box<dyn Error + Send + Sync> { reason.into() })?;
         let tool = self.tools.iter().find(|t| t.name() == name);
+        let mut context = ctx.clone();
+        if self.filesystem_scope.is_some() {
+            context.filesystem_scope = self.filesystem_scope.clone();
+            context.working_directory = self.working_directory.clone();
+            context.enforcement = self.enforcement;
+            // A caller-supplied launcher cannot bypass this agent's scope.
+            context.process_environment = self.process_environment.clone();
+        }
         match tool {
-            Some(t) => t.execute(args, ctx).await,
+            Some(t) => t.execute(args, &context).await,
             None => Err(format!("Tool not found: {}", name).into()),
         }
     }
@@ -1235,6 +1323,17 @@ impl AgentBuilder {
         self
     }
 
+    /// Bind immutable host authority; changing cwd or metadata cannot widen it.
+    pub fn with_filesystem_scope(mut self, scope: Arc<FilesystemScope>) -> Self {
+        self.filesystem_scope = Some(scope);
+        self
+    }
+
+    pub fn with_process_environment(mut self, environment: Arc<ProcessEnvironment>) -> Self {
+        self.process_environment = Some(environment);
+        self
+    }
+
     /// Builds the `Agent` instance.
     ///
     /// # Errors
@@ -1242,16 +1341,30 @@ impl AgentBuilder {
     /// Returns an error if no LLM provider was set.
     pub fn build(self) -> Result<Agent> {
         let llm = self.llm.context("LLM provider is required")?;
+        if let Some(environment) = &self.process_environment {
+            anyhow::ensure!(
+                self.filesystem_scope.as_ref().map(|scope| scope.id())
+                    == Some(environment.filesystem_scope_id),
+                "Process environment must match the agent filesystem scope"
+            );
+        }
 
         let tools = Arc::new((*self.tools).clone());
         // A confined `read_file`/`grep` can only reach spooled output inside
         // its working directory; a process-cwd path is otherwise unreachable.
-        let truncation = self
+        let mut truncation = self
             .working_directory
             .as_ref()
             .map_or_else(TruncationService::new, |dir| {
                 TruncationService::new().with_dir(dir.join(".gewu-truncation"))
             });
+        if let Some(scope) = &self.filesystem_scope {
+            anyhow::ensure!(
+                self.working_directory.is_some(),
+                "Scoped agents require an explicit working directory"
+            );
+            truncation = truncation.with_filesystem_scope(scope.clone());
+        }
 
         let agent = Agent {
             llm,
@@ -1272,6 +1385,8 @@ impl AgentBuilder {
             tool_policy: self.tool_policy,
             session_state: self.session_state.unwrap_or_else(SessionState::in_memory),
             working_directory: self.working_directory,
+            filesystem_scope: self.filesystem_scope,
+            process_environment: self.process_environment,
             inference_context: self.inference_context,
             tool_abort: None,
             active_batch: None,

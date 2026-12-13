@@ -52,6 +52,9 @@ jobs:
         working-directory: gewu-gui/tests/browser
         run: npx playwright install --with-deps chromium
 
+      - name: Install scoped process launcher
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
+
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
 

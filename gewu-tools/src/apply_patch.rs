@@ -151,6 +151,7 @@ enum JournalEntry {
 
 #[derive(Clone, Default)]
 struct CommitOptions {
+    anchors: Vec<crate::scoped_fs::PinnedParent>,
     #[cfg(test)]
     fail_after: Option<usize>,
     #[cfg(test)]
@@ -204,17 +205,84 @@ impl Tool for ApplyPatchTool {
         ctx: &ToolContext,
     ) -> Result<ToolResult, Box<dyn Error + Send + Sync>> {
         let args: ApplyPatchArgs = serde_json::from_value(args).map_err(into_tool_error)?;
-        let operations = parse_patch(&args.patch_text).map_err(into_tool_error)?;
+        let mut operations = parse_patch(&args.patch_text).map_err(into_tool_error)?;
         let working_directory = ctx.active_working_directory(&self.working_directory);
-        let root = canonicalize_root(working_directory)
+        let mut options = CommitOptions::default();
+        let mut context = ctx.clone();
+        let mut labels = std::collections::HashMap::new();
+        let root = if let Some(scope) = &ctx.filesystem_scope {
+            let mut pinned = std::collections::HashMap::new();
+            for operation in &mut operations {
+                let mut paths = match operation {
+                    PatchOperation::Add { path, .. } | PatchOperation::Delete { path } => {
+                        vec![path]
+                    }
+                    PatchOperation::Update { path, move_to, .. } => {
+                        let mut paths = vec![path];
+                        if let Some(target) = move_to {
+                            paths.push(target);
+                        }
+                        paths
+                    }
+                };
+                for path in &mut paths {
+                    let visible = scope
+                        .resolve(
+                            working_directory,
+                            Path::new(path.as_str()),
+                            gewu_core::filesystem::PathAccess::ReadWrite,
+                        )
+                        .map_err(into_tool_error)?
+                        .visible;
+                    if !pinned.contains_key(&visible) {
+                        let anchor =
+                            crate::scoped_fs::open_parent(scope, working_directory, &visible, true)
+                                .map_err(into_tool_error)?;
+                        pinned.insert(visible.clone(), anchor);
+                    }
+                    let anchor = &pinned[&visible];
+                    let target = anchor.path().to_string_lossy().into_owned();
+                    labels.insert(target.clone(), path.to_string());
+                    **path = target;
+                }
+            }
+            options.anchors = pinned.into_values().collect();
+            context.enforcement = PathEnforcement::None;
+            working_directory.to_path_buf()
+        } else {
+            canonicalize_root(working_directory)
+                .await
+                .map_err(into_tool_error)?
+        };
+        for operation in &operations {
+            let (path, move_to) = match operation {
+                PatchOperation::Add { path, .. } | PatchOperation::Delete { path } => (path, None),
+                PatchOperation::Update { path, move_to, .. } => (path, move_to.as_ref()),
+            };
+            if ctx.filesystem_scope.is_none() {
+                crate::fs_utils::check_context_write(&root, path, ctx).map_err(into_tool_error)?;
+                if let Some(target) = move_to {
+                    crate::fs_utils::check_context_write(&root, target, ctx)
+                        .map_err(into_tool_error)?;
+                }
+            }
+        }
+        let mut changes = build_plan(&root, operations, context.enforcement)
             .await
             .map_err(into_tool_error)?;
-        let changes = build_plan(&root, operations, ctx.enforcement)
-            .await
-            .map_err(into_tool_error)?;
+        for change in &mut changes {
+            for label in [&mut change.source_label, &mut change.destination_label]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(original) = labels.get(label) {
+                    *label = original.clone();
+                }
+            }
+        }
         let (output, metadata) = describe_changes(&changes);
 
-        run_commit_task(root, changes, ctx.clone(), CommitOptions::default())
+        run_commit_task(root, changes, context, options)
             .await
             .map_err(into_tool_error)?;
 
@@ -769,6 +837,35 @@ async fn read_text_bytes(path: &Path, label: &str) -> Result<Vec<u8>> {
 }
 
 async fn read_source_snapshot(path: &Path, label: &str) -> Result<(std::fs::Metadata, Vec<u8>)> {
+    if let Some(file) = crate::scoped_fs::open_transaction_file(path)? {
+        use tokio::io::AsyncReadExt;
+        let mut file = tokio::fs::File::from_std(file);
+        let before = file.metadata().await?;
+        anyhow::ensure!(
+            before.len() <= MAX_FILE_BYTES,
+            "Patch source is too large: {label}"
+        );
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_FILE_BYTES,
+            "Patch source is too large: {label}"
+        );
+        anyhow::ensure!(
+            !bytes.contains(&0),
+            "Patch source appears to be binary: {label}"
+        );
+        validate_text_lines(std::str::from_utf8(&bytes)?, label)?;
+        let after = file.metadata().await?;
+        anyhow::ensure!(
+            file_identity(&before) == file_identity(&after),
+            "Patch source changed while being read: {label}"
+        );
+        return Ok((after, bytes));
+    }
     let before = validate_source(path, label).await?;
     let bytes = read_text_bytes(path, label).await?;
     let after = validate_source(path, label).await?;
@@ -800,6 +897,13 @@ async fn path_is_missing(path: &Path) -> Result<bool> {
 }
 
 async fn installed_file(path: &Path) -> Result<InstalledFile> {
+    if path.starts_with("/proc/self/fd") {
+        let (metadata, contents) = read_source_snapshot(path, "installed patch file").await?;
+        return Ok(InstalledFile {
+            identity: file_identity(&metadata),
+            contents,
+        });
+    }
     let metadata = fs::metadata(path)
         .await
         .with_context(|| format!("Failed to inspect installed patch file: {:?}", path))?;
@@ -1287,6 +1391,7 @@ async fn commit_changes(
     ctx: &ToolContext,
     _options: CommitOptions,
 ) -> Result<()> {
+    let _anchors = &_options.anchors;
     anyhow::ensure!(!ctx.is_aborted(), "Patch execution was aborted");
     validate_current_state(root, changes, ctx.enforcement).await?;
     anyhow::ensure!(!ctx.is_aborted(), "Patch execution was aborted");
@@ -1493,7 +1598,7 @@ async fn create_temp_file(
                     staged_permissions.set_readonly(false);
                     #[cfg(not(windows))]
                     let staged_permissions = permissions.clone();
-                    if let Err(error) = fs::set_permissions(&path, staged_permissions).await {
+                    if let Err(error) = file.set_permissions(staged_permissions).await {
                         drop(file);
                         let _ = remove_if_exists(&path).await;
                         return Err(error).with_context(|| {
@@ -1580,7 +1685,7 @@ async fn commit_change(
             change.staged = None;
             inject_commit_failure(options, index, CommitPhase::StageRemoved)?;
             if let Some(permissions) = &change.permissions {
-                fs::set_permissions(&source, permissions.clone()).await?;
+                set_permissions(&source, permissions.clone()).await?;
                 if let Some(JournalEntry::Replaced {
                     installed: Some(installed),
                     ..
@@ -1618,7 +1723,7 @@ async fn commit_change(
             change.staged = None;
             inject_commit_failure(options, index, CommitPhase::StageRemoved)?;
             if let Some(permissions) = &change.permissions {
-                fs::set_permissions(&destination, permissions.clone()).await?;
+                set_permissions(&destination, permissions.clone()).await?;
                 update_expected_permissions(&mut installed, permissions);
             }
             if let Some(JournalEntry::Created {
@@ -1640,6 +1745,23 @@ async fn commit_change(
             });
             inject_commit_failure(options, index, CommitPhase::BackupCreated)?;
         }
+    }
+    Ok(())
+}
+
+async fn set_permissions(path: &Path, permissions: std::fs::Permissions) -> Result<()> {
+    if let Some(file) = crate::scoped_fs::open_transaction_file(path)? {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            anyhow::ensure!(
+                file.metadata()?.nlink() == 1,
+                "Refusing to chmod a hard-linked patch file"
+            );
+        }
+        file.set_permissions(permissions)?;
+    } else {
+        fs::set_permissions(path, permissions).await?;
     }
     Ok(())
 }
@@ -1817,6 +1939,58 @@ mod tests {
             &ToolContext::new("test", "message").with_enforcement(enforcement),
         )
         .await
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn scoped_transaction_rolls_back_while_stage_and_destination_are_hardlinked() {
+        use gewu_core::filesystem::{FilesystemScope, PathAccess, PathGrant, PathScope};
+        let root = tempdir().unwrap();
+        std::fs::write(root.path().join("source.txt"), "before\n").unwrap();
+        let scope = std::sync::Arc::new(
+            FilesystemScope::new(vec![PathGrant {
+                source: root.path().into(),
+                target: root.path().into(),
+                access: PathAccess::ReadWrite,
+                scope: PathScope::DirectoryTree,
+            }])
+            .unwrap(),
+        );
+        let anchor =
+            crate::scoped_fs::open_parent(&scope, root.path(), Path::new("source.txt"), false)
+                .unwrap();
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: {}\n@@\n-before\n+after\n*** End Patch",
+            anchor.path().display()
+        );
+        let changes = build_plan(
+            root.path(),
+            parse_patch(&patch).unwrap(),
+            PathEnforcement::None,
+        )
+        .await
+        .unwrap();
+        let error = run_commit_task(
+            root.path().into(),
+            changes,
+            ToolContext::new("scope", "rollback").with_filesystem_scope(scope),
+            CommitOptions {
+                anchors: vec![anchor],
+                fault: Some(CommitFault {
+                    change: 0,
+                    phase: CommitPhase::DestinationInstalled,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("Injected"), "{error:#}");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("source.txt")).unwrap(),
+            "before\n"
+        );
+        assert!(patch_artifacts(root.path()).is_empty());
     }
 
     fn patch_artifacts(root: &Path) -> Vec<PathBuf> {

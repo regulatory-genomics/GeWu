@@ -15,6 +15,7 @@
 //! - [`TruncationResult`] - Result of output truncation
 
 pub use crate::session_state::{InMemorySessionStateStore, SessionState};
+use async_trait::async_trait;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -518,6 +519,7 @@ pub enum Message {
 pub enum ExecutionLink {
     Subagent(String),
     BashJob(String),
+    Workflow(String),
     Task { task_id: String, input_id: String },
 }
 
@@ -707,6 +709,31 @@ impl ProgressSink {
 }
 
 #[derive(Clone, Debug)]
+pub struct ProcessEnvironment {
+    pub launcher: PathBuf,
+    pub args: Vec<std::ffi::OsString>,
+    pub variables: std::collections::BTreeMap<String, String>,
+    /// Correlation only; filesystem authority lives on ToolContext.
+    pub filesystem_scope_id: uuid::Uuid,
+    /// Keep bind sources pinned until the child namespace has started.
+    pub source_handles: Vec<Arc<std::fs::File>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceAccess {
+    Enumerated,
+    ConfirmedRead,
+}
+
+/// Host-owned observer; native I/O reports facts, never model output or arguments.
+#[async_trait]
+pub trait ResourceInvocation: std::fmt::Debug + Send + Sync {
+    fn record(&self, path: &Path, access: ResourceAccess);
+    async fn settle(&self, outcome: &str) -> anyhow::Result<serde_json::Value>;
+}
+
+#[derive(Clone, Debug)]
 pub struct ToolContext {
     pub session_id: String,
     pub message_id: String,
@@ -720,11 +747,16 @@ pub struct ToolContext {
     /// Live-status sink for this tool call; `None` when the host does not
     /// consume progress events.
     pub progress: Option<ProgressSink>,
-    /// Shared with the host so interruption cannot lose an unread link event.
+    /// Host-only identity survives a dropped ask future and an unread progress event.
     pub execution_link: Arc<std::sync::Mutex<Option<ExecutionLink>>>,
     /// The session's selected workspace root. `None` keeps compatibility with
     /// direct tool callers, which use the tool's constructor fallback root.
     pub working_directory: Option<PathBuf>,
+    /// Host-built authority, independent of cwd and process launch configuration.
+    pub filesystem_scope: Option<Arc<crate::filesystem::FilesystemScope>>,
+    /// Host-only launcher; never populated from model metadata.
+    pub process_environment: Option<Arc<ProcessEnvironment>>,
+    pub resource_invocation: Option<Arc<dyn ResourceInvocation>>,
 }
 
 impl ToolContext {
@@ -740,6 +772,9 @@ impl ToolContext {
             progress: None,
             execution_link: Default::default(),
             working_directory: None,
+            filesystem_scope: None,
+            process_environment: None,
+            resource_invocation: None,
         }
     }
 
@@ -807,6 +842,11 @@ impl ToolContext {
     /// Selects the workspace root for this tool call.
     pub fn with_working_directory(mut self, working_directory: impl Into<PathBuf>) -> Self {
         self.working_directory = Some(working_directory.into());
+        self
+    }
+
+    pub fn with_filesystem_scope(mut self, scope: Arc<crate::filesystem::FilesystemScope>) -> Self {
+        self.filesystem_scope = Some(scope);
         self
     }
 

@@ -1172,6 +1172,7 @@ dependencies = [
  "futures",
  "gewu-providers",
  "gewu-tools",
+ "libc",
  "schemars",
  "serde",
  "serde_json",

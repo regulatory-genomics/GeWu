@@ -66,6 +66,7 @@ mod media;
 pub mod process;
 pub mod question;
 pub mod replacers;
+mod scoped_fs;
 pub mod search;
 pub mod skill;
 pub mod task;
