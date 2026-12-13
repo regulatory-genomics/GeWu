@@ -1019,22 +1019,38 @@ fn chat_runtime_identity(
     ))
 }
 
-async fn stored_profile_identity(
-    pool: &sqlx::SqlitePool,
-    session_id: &str,
-) -> Option<gewu_protocol::ProfileIdentity> {
-    let stored = gewu_storage::session_profile_state(pool, session_id)
-        .await
-        .ok()?;
-    let lock = stored.selection?;
-    Some(gewu_protocol::ProfileIdentity {
+async fn profile_identity(
+    state: &ServerState,
+    lock: gewu_protocol::expert::ProfileSelectionLock,
+) -> gewu_protocol::ProfileIdentity {
+    let version = if lock.source_kind == gewu_protocol::ProfileSourceKind::Expert
+        && let Ok(service) = state.workflow_service().await
+        && let Some(catalog) = service.host().expert_catalog()
+        && let Ok(workspace) = state.workspace(&lock.workspace)
+        && let Ok(record) = catalog.get(Path::new(&workspace.path), &lock.reference)
+    {
+        Some(record.expert.manifest.version)
+    } else {
+        None
+    };
+    gewu_protocol::ProfileIdentity {
         agent: lock.agent,
         source_kind: lock.source_kind,
         reference: lock.reference,
-        version: None,
+        version,
         revision: lock.revision,
         configuration_digest: Some(lock.configuration_digest),
-    })
+    }
+}
+
+async fn stored_profile_identity(
+    state: &ServerState,
+    session_id: &str,
+) -> Option<gewu_protocol::ProfileIdentity> {
+    let stored = gewu_storage::session_profile_state(&state.bootstrap.pool, session_id)
+        .await
+        .ok()?;
+    Some(profile_identity(state, stored.selection?).await)
 }
 
 impl ServerState {
@@ -3556,8 +3572,8 @@ async fn handle_request(
                             .ok();
                     match stored {
                         Some(stored) => {
-                            let identity = stored.selection.as_ref().map_or_else(
-                                || gewu_protocol::ProfileIdentity {
+                            let identity = match stored.selection {
+                                None => gewu_protocol::ProfileIdentity {
                                     agent: stored.agent.clone(),
                                     source_kind: if ["build", "plan", "explore", "general"]
                                         .contains(&stored.agent.as_str())
@@ -3571,15 +3587,8 @@ async fn handle_request(
                                     revision: stored.revision,
                                     configuration_digest: None,
                                 },
-                                |lock| gewu_protocol::ProfileIdentity {
-                                    agent: lock.agent.clone(),
-                                    source_kind: lock.source_kind,
-                                    reference: lock.reference.clone(),
-                                    version: None,
-                                    revision: lock.revision,
-                                    configuration_digest: Some(lock.configuration_digest.clone()),
-                                },
-                            );
+                                Some(lock) => profile_identity(state, lock).await,
+                            };
                             (Some(stored.revision), Some(identity))
                         }
                         None => (Some(0), None),
@@ -10456,6 +10465,13 @@ mod tests {
         );
         let restored = state.sessions.lock().await.get(&id).cloned().unwrap();
         assert_eq!(restored.agent_name, "gewu/evolution");
+        tx.send(ClientRequest::list_agents(3).with_session(&id).to_line())
+            .await
+            .unwrap();
+        let listed = recv_json(&mut rx).await;
+        assert_eq!(listed["active_profile"]["version"], "0.4.0", "{listed}");
+        let identity = stored_profile_identity(&state, &id).await.unwrap();
+        assert_eq!(identity.version.as_deref(), Some("0.4.0"));
         drop(tx);
         handle.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&source);

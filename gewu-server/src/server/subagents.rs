@@ -226,7 +226,7 @@ pub(super) async fn snapshot(
         seq: live.seq,
         model: Some(live.model.clone()),
         reasoning_effort: live.reasoning_effort.clone(),
-        profile: super::stored_profile_identity(&state.bootstrap.pool, session_id).await,
+        profile: super::stored_profile_identity(state, session_id).await,
         profile_error: None,
     })
 }
