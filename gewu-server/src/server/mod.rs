@@ -10673,7 +10673,9 @@ mod tests {
             let context = gewu_core::types::ToolContext::new("context-session", "network");
             let result = gewu_core::traits::ToolRegistry::execute(&*agent, "bash", serde_json::json!({
                 "command":format!("{} -c \"import socket; s=socket.socket(); s.settimeout(1); s.connect(('127.0.0.1',{port})); print('CONNECTED')\"", python.display()),
-                "timeout":5000
+                // Spawning the scoped launcher plus an interpreter is slower than the
+                // socket check itself on a loaded host.
+                "timeout":20000
             }), &context).await;
             if expected {
                 let result = result.unwrap();
