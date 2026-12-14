@@ -5455,7 +5455,7 @@ mod tests {
             inbox: Arc::new(SessionInbox::default()),
             workspace: WorkspaceSummary {
                 id: "cwd".into(),
-                path: "/tmp/gewu-test".into(),
+                path: test_workspace(),
                 name: None,
             },
             profile_error: None,
@@ -5484,7 +5484,7 @@ mod tests {
             inbox: Arc::new(SessionInbox::default()),
             workspace: WorkspaceSummary {
                 id: "cwd".into(),
-                path: "/tmp/gewu-test".into(),
+                path: test_workspace(),
                 name: None,
             },
             profile_error: None,
@@ -6645,6 +6645,15 @@ mod tests {
         assert!(state.sessions.lock().await.get("child").is_none());
     }
 
+    /// A real, writable workspace root. Profile preparation canonicalizes the
+    /// path, so tests must not rely on a fixed `/tmp` directory that happens to
+    /// exist on one machine.
+    fn test_workspace() -> String {
+        let dir = std::env::temp_dir().join(format!("gewu-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.to_string_lossy().into_owned()
+    }
+
     fn server_state_with(provider: Arc<dyn gewu_core::traits::LlmProvider>) -> Arc<ServerState> {
         server_state_with_token(provider, None)
     }
@@ -6673,10 +6682,10 @@ mod tests {
                 log_writer: None,
                 model: "test-model".to_string(),
                 provider_name: "test".to_string(),
-                working_directory: "/tmp/gewu-test".to_string(),
+                working_directory: test_workspace(),
                 workspace_roots: Arc::new(BTreeMap::from([(
                     "cwd".to_string(),
-                    std::path::PathBuf::from("/tmp/gewu-test"),
+                    std::path::PathBuf::from(test_workspace()),
                 )])),
                 enforcement: PathEnforcement::None,
                 image_limits: gewu_tools::ImageLimits::default(),
@@ -8835,10 +8844,10 @@ mod tests {
                 log_writer: None,
                 model: "test-model".to_string(),
                 provider_name: "test".to_string(),
-                working_directory: "/tmp/gewu-test".to_string(),
+                working_directory: test_workspace(),
                 workspace_roots: Arc::new(BTreeMap::from([(
                     "cwd".to_string(),
-                    std::path::PathBuf::from("/tmp/gewu-test"),
+                    std::path::PathBuf::from(test_workspace()),
                 )])),
                 enforcement: PathEnforcement::None,
                 image_limits: gewu_tools::ImageLimits::default(),
@@ -9519,7 +9528,7 @@ mod tests {
             inbox: Arc::new(SessionInbox::default()),
             workspace: WorkspaceSummary {
                 id: "cwd".into(),
-                path: "/tmp/gewu-test".into(),
+                path: test_workspace(),
                 name: None,
             },
             profile_error: None,
