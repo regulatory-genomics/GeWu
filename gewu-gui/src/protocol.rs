@@ -147,6 +147,8 @@ pub enum ClientMsg {
     SwitchAgent {
         tab: u64,
         agent: String,
+        #[serde(default)]
+        base: Option<String>,
     },
     /// Switch the tab's LLM model (an `endpoint/model` selector).
     SwitchModel {

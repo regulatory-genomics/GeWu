@@ -27,15 +27,15 @@ test('model, effort, and mode switches queue during a turn and apply to the next
     await prompt.fill('Start a long turn');
     await prompt.press('Enter');
     await expect(page.locator('#transcript')).toContainText('First answer started.');
-    const plan=page.locator('[data-mode="plan"]');
+    const plan=page.locator('[data-mode-picker]');
     const model=page.locator('[data-model-picker]');
     const effort=page.locator('[data-effort-picker]');
     // Switches stay usable while the turn runs.
     await expect(plan).toBeEnabled();
     await expect(model).toBeEnabled();
     await expect(effort).toBeEnabled();
-    await plan.click();
-    await expect(plan).toHaveAttribute('aria-pressed','true');
+    await plan.selectOption('plan');
+    await expect(plan).toHaveValue('plan');
     await model.selectOption('local/fast');
     await effort.selectOption('high');
     // Leaving the picker applies the status deferred while it was focused.
@@ -49,7 +49,7 @@ test('model, effort, and mode switches queue during a turn and apply to the next
     await expect(page.locator('.pending-switch')).toHaveCount(0);
     await expect(model).toHaveValue('local/fast');
     await expect(effort).toHaveValue('high');
-    await expect(plan).toHaveAttribute('aria-pressed','true');
+    await expect(plan).toHaveValue('plan');
     await prompt.fill('Use the queued settings');
     await prompt.press('Enter');
     await expect(page.locator('#transcript')).toContainText('Second answer.');

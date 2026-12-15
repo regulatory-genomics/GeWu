@@ -201,48 +201,85 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
     }
     // Mode controls are rendered with status updates, including busy changes.
     let mut out = String::from("<div class=\"status-inner\">");
-    let selectable: Vec<_> = tab
+    let expert_rows = tab
         .profiles
         .iter()
-        .filter(|profile| profile.selectable)
-        .collect();
-    if !selectable
-        .iter()
-        .any(|profile| profile.source_kind == gewu_protocol::ProfileSourceKind::Expert)
-    {
-        for mode in ["build", "plan"] {
-            let _ = write!(
-                out,
-                "<button type=\"button\" class=\"mode-button\" data-mode=\"{mode}\" aria-pressed=\"{}\">{mode}</button>",
-                tab.agent == mode
-            );
-        }
-    } else {
+        .filter(|profile| {
+            profile.selectable
+                && profile.source_kind != gewu_protocol::ProfileSourceKind::Builtin
+        })
+        .map(|profile| {
+            let mut label = profile.label.clone();
+            if let Some(version) = &profile.version {
+                label.push_str(" · ");
+                label.push_str(version);
+            }
+            (profile.reference.clone(), label)
+        })
+        .collect::<Vec<_>>();
+    let active_mode = tab
+        .profile
+        .as_ref()
+        .map(|profile| {
+            if profile.base.is_empty() {
+                profile.agent.as_str()
+            } else {
+                profile.base.as_str()
+            }
+        })
+        .unwrap_or(tab.agent.as_str());
+    let _ = write!(
+        out,
+        "<label class=\"kv\"><span class=\"status-label\">Mode</span><select class=\"agent-picker\" data-mode-picker data-agent-picker data-tab=\"{}\" aria-label=\"switch mode\" title=\"Switch mode\"{}>",
+        tab.id,
+        if tab.busy() { " disabled" } else { "" }
+    );
+    for mode in ["build", "plan"] {
+        let profile = tab
+            .profiles
+            .iter()
+            .find(|profile| {
+                profile.selectable
+                    && profile.source_kind == gewu_protocol::ProfileSourceKind::Builtin
+                    && profile.id == mode
+            });
+        let reference = profile
+            .map(|profile| profile.reference.as_str())
+            .unwrap_or(mode);
+        let label = profile.map(|profile| profile.label.as_str()).unwrap_or(mode);
+        let selected = active_mode == mode || active_mode == reference;
         let _ = write!(
             out,
-            "<label class=\"kv\"><select class=\"agent-picker\" data-agent-picker data-tab=\"{}\" aria-label=\"switch agent\" title=\"Switch agent\"{}>",
-            tab.id,
-            if tab.busy() { " disabled" } else { "" }
+            "<option value=\"{}\"{}>{}</option>",
+            escape(mode),
+            if selected { " selected" } else { "" },
+            escape(label)
         );
-        for profile in &selectable {
-            let label = match &profile.version {
-                Some(version) => format!("{} · {}", profile.label, version),
-                None => profile.label.clone(),
-            };
-            let selected = match &tab.profile {
-                Some(active) => active.reference == profile.reference,
-                None => tab.agent == profile.id || tab.agent == profile.reference,
-            };
-            let _ = write!(
-                out,
-                "<option value=\"{}\"{}>{}</option>",
-                escape(&profile.reference),
-                if selected { " selected" } else { "" },
-                escape(&label)
-            );
-        }
-        out.push_str("</select></label>");
     }
+    out.push_str("</select></label>");
+    let _ = write!(
+        out,
+        "<label class=\"kv expert-control\"><span class=\"expert-logo\" aria-hidden=\"true\">✦</span><select class=\"expert-picker\" data-expert-picker data-tab=\"{}\" aria-label=\"select Expert\" title=\"Select Expert\"{}><option value=\"\">Basic</option>",
+        tab.id,
+        if tab.busy() { " disabled" } else { "" }
+    );
+    for (reference, label) in &expert_rows {
+        let selected = tab
+            .profile
+            .as_ref()
+            .is_some_and(|active| {
+                active.source_kind != gewu_protocol::ProfileSourceKind::Builtin
+                    && active.reference == *reference
+            });
+        let _ = write!(
+            out,
+            "<option value=\"{}\"{}>{}</option>",
+            escape(reference),
+            if selected { " selected" } else { "" },
+            escape(label)
+        );
+    }
+    out.push_str("</select></label>");
     if models.len() > 1 {
         // The tab's current selection: its known selector, or the catalog
         // entry matching the server-reported default label.
@@ -3086,14 +3123,19 @@ mod tests {
     }
 
     #[test]
-    fn status_offers_expert_profiles_and_falls_back_to_mode_buttons() {
+    fn status_offers_separate_mode_and_expert_selectors() {
         let (mut ws, id) = tab_with_blocks(vec![]);
-        assert!(status_html(ws.tab(id).unwrap(), &[]).contains("data-mode=\"build\""));
+        let initial = status_html(ws.tab(id).unwrap(), &[]);
+        assert!(initial.contains("data-mode-picker"), "{initial}");
+        assert!(initial.contains("data-expert-picker"), "{initial}");
+        assert!(initial.contains("\" selected>build"), "{initial}");
+        assert!(initial.contains(">Basic</option>"), "{initial}");
         let tab = ws.tab_mut(id).unwrap();
         let reference = format!("prepared:{}", "1".repeat(64));
         tab.profile = Some(gewu_protocol::ProfileIdentity {
             agent: "gewu/atac".into(),
             source_kind: gewu_protocol::ProfileSourceKind::Expert,
+            base: "plan".into(),
             reference: reference.clone(),
             version: Some("0.8.0".into()),
             revision: 3,
@@ -3104,7 +3146,18 @@ mod tests {
                 id: "build".into(),
                 label: "build".into(),
                 source_kind: gewu_protocol::ProfileSourceKind::Builtin,
+                base: "build".into(),
                 reference: "build".into(),
+                version: None,
+                selectable: true,
+                reason: None,
+            },
+            gewu_protocol::ProfileSummary {
+                id: "plan".into(),
+                label: "plan".into(),
+                source_kind: gewu_protocol::ProfileSourceKind::Builtin,
+                base: "plan".into(),
+                reference: "plan".into(),
                 version: None,
                 selectable: true,
                 reason: None,
@@ -3113,6 +3166,7 @@ mod tests {
                 id: "gewu/atac".into(),
                 label: "atac".into(),
                 source_kind: gewu_protocol::ProfileSourceKind::Expert,
+                base: "build".into(),
                 reference: reference.clone(),
                 version: Some("0.8.0".into()),
                 selectable: true,
@@ -3120,14 +3174,15 @@ mod tests {
             },
         ];
         let html = status_html(ws.tab(id).unwrap(), &[]);
-        assert!(html.contains("data-agent-picker"), "{html}");
+        assert!(html.contains("data-mode-picker"), "{html}");
+        assert!(html.contains("data-expert-picker"), "{html}");
         assert!(html.contains("atac · 0.8.0"), "{html}");
+        assert!(html.contains("value=\"plan\" selected"), "{html}");
         assert!(
             html.contains(&format!("value=\"{reference}\" selected")),
             "{html}"
         );
-        assert_eq!(html.matches(" selected>").count(), 1, "{html}");
-        assert!(!html.contains("data-mode=\"build\""), "{html}");
+        assert_eq!(html.matches(" selected>").count(), 2, "{html}");
     }
 
     #[test]

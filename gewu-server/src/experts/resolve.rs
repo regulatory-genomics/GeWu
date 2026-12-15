@@ -221,7 +221,7 @@ impl ExpertCatalog {
         let limit = limit.unwrap_or(20);
         ensure!((1..=100).contains(&limit), "limit must be 1..100");
         let records = canonical_records(self.records(workspace)?);
-        let mut items=records.iter().map(|r| json!({"reference":r.reference,"id":r.expert.manifest.id,"version":r.expert.manifest.version,"sha256":r.expert.pin.sha256,"description":r.expert.manifest.description,"preparation_digest":r.preparation_digest,"content_ready":true,"execution_check":"not_checked"})).collect::<Vec<_>>();
+        let mut items=records.iter().map(|r| json!({"reference":r.reference,"id":r.expert.manifest.id,"version":r.expert.manifest.version,"base":r.expert.manifest.base,"sha256":r.expert.pin.sha256,"description":r.expert.manifest.description,"preparation_digest":r.preparation_digest,"content_ready":true,"execution_check":"not_checked"})).collect::<Vec<_>>();
         for expert in self.installed_experts()? {
             if !selectable(&expert) {
                 continue;

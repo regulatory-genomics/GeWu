@@ -458,9 +458,27 @@ impl Client {
         bool,
         Option<gewu_protocol::ProfileIdentity>,
     )> {
+        self.switch_agent_at_with_base(agent, expected_revision, None)
+            .await
+    }
+
+    pub async fn switch_agent_at_with_base(
+        &self,
+        agent: impl Into<String>,
+        expected_revision: Option<u64>,
+        base: Option<String>,
+    ) -> Result<(
+        String,
+        Vec<String>,
+        bool,
+        Option<gewu_protocol::ProfileIdentity>,
+    )> {
         let mut request = ClientRequest::switch_agent(self.next_correlation_id(), agent);
         if let Some(revision) = expected_revision {
             request = request.with_expected_profile_revision(revision);
+        }
+        if let Some(base) = base {
+            request = request.with_profile_base(base);
         }
         match self.request(request).await? {
             ServerMessage::AgentSwitched {
@@ -712,6 +730,7 @@ impl Client {
             expected_profile_revision: None,
             profile_bindings: None,
             profile_environment: None,
+            profile_base: None,
         };
         match self.request(request).await? {
             ServerMessage::Plugin { result, .. } => Ok(result),

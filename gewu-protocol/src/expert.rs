@@ -154,6 +154,8 @@ pub struct ProfileSelectionLock {
     pub revision: u64,
     pub agent: String,
     pub source_kind: crate::ProfileSourceKind,
+    #[serde(default)]
+    pub base: String,
     #[serde(rename = "ref")]
     pub reference: String,
     pub definition_digest: String,

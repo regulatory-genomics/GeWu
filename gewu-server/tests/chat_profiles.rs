@@ -38,6 +38,7 @@ fn builtin_and_config_do_not_accept_expert_bindings() {
         }))
         .unwrap(),
         environment: None,
+        base: None,
     };
     assert!(
         resolve_profile(None, &BTreeMap::new(), &workspace, "build", &options)
@@ -72,6 +73,31 @@ fn builtin_and_config_do_not_accept_expert_bindings() {
         .to_string()
         .contains("INVALID_PROFILE_OPTIONS")
     );
+}
+
+
+#[test]
+fn expert_can_be_composed_over_a_different_chat_mode() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    write_expert(&workspace.join("evolution"), "[]", "");
+    let catalog = ExpertCatalog::new(temp.path().join("cache"), ExpertConfig::default()).unwrap();
+    let record = catalog
+        .ensure_source(&workspace, "evolution", &ExpertBindings::default())
+        .unwrap();
+    let expert = resolve_profile(
+        Some(&catalog),
+        &BTreeMap::new(),
+        &workspace,
+        &record.reference,
+        &ProfileOptions {
+            base: Some("plan".into()),
+            ..ProfileOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(expert.base, "plan");
+    assert_eq!(expert.source_kind, ProfileSourceKind::Expert);
 }
 
 #[test]
@@ -247,6 +273,7 @@ fn chat_can_discuss_required_data_without_hydration_but_workflow_stays_strict() 
         }))
         .unwrap(),
         environment: None,
+        base: None,
     };
     let profile = resolve_profile(
         Some(&catalog),
@@ -353,6 +380,7 @@ fn default_data_is_not_promoted_to_a_fixed_binding_after_profile_restore() {
         &ProfileOptions {
             bindings: lock.bindings,
             environment: None,
+            base: None,
         },
     )
     .unwrap();

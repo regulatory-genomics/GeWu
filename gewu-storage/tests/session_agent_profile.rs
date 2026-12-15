@@ -12,6 +12,7 @@ fn lock(revision: u64, agent: &str) -> ProfileSelectionLock {
         revision,
         agent: agent.into(),
         source_kind: ProfileSourceKind::Expert,
+        base: "build".into(),
         reference: format!("prepared:{DIGEST}"),
         definition_digest: DIGEST.into(),
         bindings: ExpertBindings::default(),

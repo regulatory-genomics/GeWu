@@ -1036,6 +1036,7 @@ async fn profile_identity(
     gewu_protocol::ProfileIdentity {
         agent: lock.agent,
         source_kind: lock.source_kind,
+        base: lock.base,
         reference: lock.reference,
         version,
         revision: lock.revision,
@@ -1485,6 +1486,7 @@ impl ServerState {
                 crate::experts::ProfileOptions {
                     bindings: lock.bindings.clone(),
                     environment: lock.environment.clone(),
+                    base: (!lock.base.is_empty()).then(|| lock.base.clone()),
                 },
             ),
             None => (current.agent_name.clone(), Default::default()),
@@ -1872,6 +1874,7 @@ impl ServerState {
                     &crate::experts::ProfileOptions {
                         bindings: lock.bindings.clone(),
                         environment: lock.environment.clone(),
+                        base: (!lock.base.is_empty()).then(|| lock.base.clone()),
                     },
                     provider.clone(),
                     entry.context_limit,
@@ -3144,6 +3147,7 @@ async fn handle_request(
                 let options = crate::experts::ProfileOptions {
                     bindings: request.profile_bindings.clone().unwrap_or_default(),
                     environment: request.profile_environment.clone().flatten(),
+                    base: request.profile_base.clone(),
                 };
                 // Only explicit selection can fetch a release. Restores use the stored lock.
                 let target = if gewu_protocol::expert::exact_reference(&target)
@@ -3514,6 +3518,12 @@ async fn handle_request(
                     } else {
                         gewu_protocol::ProfileSourceKind::Config
                     },
+                    base: state
+                        .bootstrap
+                        .agents
+                        .get(&agent.name)
+                        .map(|entry| entry.base.clone())
+                        .unwrap_or_else(|| agent.name.clone()),
                     reference: agent.name.clone(),
                     version: None,
                     selectable: true,
@@ -3552,6 +3562,7 @@ async fn handle_request(
                             label: label.to_string(),
                             id,
                             source_kind: gewu_protocol::ProfileSourceKind::Expert,
+                            base: item["base"].as_str().unwrap_or("build").to_string(),
                             reference,
                             version,
                             selectable: true,
@@ -3582,6 +3593,7 @@ async fn handle_request(
                                     } else {
                                         gewu_protocol::ProfileSourceKind::Config
                                     },
+                                    base: stored.agent.clone(),
                                     reference: stored.agent.clone(),
                                     version: None,
                                     revision: stored.revision,
@@ -10923,6 +10935,7 @@ print(json.dumps(receipt,sort_keys=True))
             revision: 1,
             agent: "gewu/evolution".into(),
             source_kind: gewu_protocol::ProfileSourceKind::Expert,
+            base: "build".into(),
             reference: format!("prepared:{}", "a".repeat(64)),
             definition_digest: "1".repeat(64),
             bindings: Default::default(),

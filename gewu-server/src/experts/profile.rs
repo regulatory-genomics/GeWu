@@ -73,6 +73,7 @@ pub struct ResolvedProfile {
 pub struct ProfileOptions {
     pub bindings: ExpertBindings,
     pub environment: Option<ExpertEnvironment>,
+    pub base: Option<String>,
 }
 
 impl ResolvedProfile {
@@ -98,6 +99,7 @@ impl ResolvedProfile {
         ProfileIdentity {
             agent: self.agent.clone(),
             source_kind: self.source_kind,
+            base: self.base.clone(),
             reference: self.reference.clone(),
             version: self.version.clone(),
             revision,
@@ -148,6 +150,7 @@ impl ResolvedProfile {
             revision,
             agent: self.agent.clone(),
             source_kind: self.source_kind,
+            base: self.base.clone(),
             reference: self.reference.clone(),
             definition_digest: self.definition_digest.clone(),
             bindings: ExpertBindings {
@@ -180,7 +183,9 @@ pub fn resolve_profile(
 ) -> Result<ResolvedProfile> {
     if BUILTINS.contains(&agent) {
         ensure!(
-            options.bindings == ExpertBindings::default() && options.environment.is_none(),
+            options.bindings == ExpertBindings::default()
+                && options.environment.is_none()
+                && options.base.as_deref().is_none_or(|base| base == agent),
             "INVALID_PROFILE_OPTIONS: builtin profiles do not accept Expert bindings"
         );
         let digest = canonical_digest(&json!({"source_kind":"builtin","id":agent}))?;
@@ -214,7 +219,9 @@ pub fn resolve_profile(
             "UNKNOWN_AGENT: '{agent}' is not selectable as a primary chat agent"
         );
         ensure!(
-            options.bindings == ExpertBindings::default() && options.environment.is_none(),
+            options.bindings == ExpertBindings::default()
+                && options.environment.is_none()
+                && options.base.is_none(),
             "INVALID_PROFILE_OPTIONS: configured profiles do not accept Expert bindings"
         );
         ensure!(
@@ -260,7 +267,13 @@ pub fn resolve_profile(
         "UNKNOWN_AGENT: this domain profile is not installed; select a builtin profile or install it",
     )?;
     let record = catalog.get(workspace, agent)?;
-    let composed = compose_chat_profile(
+    if let Some(base) = &options.base {
+        ensure!(
+            BUILTINS.contains(&base.as_str()),
+            "INVALID_PROFILE_OPTIONS: Expert base must be a builtin mode"
+        );
+    }
+    let mut composed = compose_chat_profile(
         &record.expert,
         &ProfileOverrides {
             bindings: options.bindings.clone(),
@@ -270,6 +283,9 @@ pub fn resolve_profile(
             required_datasets: Vec::new(),
         },
     )?;
+    if let Some(base) = &options.base {
+        composed.base = base.clone();
+    }
     let mut profile = from_composed(
         composed,
         &record.expert.manifest,

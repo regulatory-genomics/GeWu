@@ -2053,7 +2053,7 @@ impl GuiSession {
                     self.send_status(sender).await?;
                 }
             }
-            ClientMsg::SwitchAgent { tab, agent } => {
+            ClientMsg::SwitchAgent { tab, agent, base } => {
                 // A prepared reference is host-issued and re-validated by the
                 // server; the cached list only knows the last discovery round.
                 if let Some(tab_state) = self.workspace.tab(tab)
@@ -2071,7 +2071,10 @@ impl GuiSession {
                     return self.send_error(sender, e.to_string()).await;
                 }
                 let client = self.client(tab).expect("ensured");
-                match client.switch_agent_at(agent.clone(), None).await {
+                match client
+                    .switch_agent_at_with_base(agent.clone(), None, base)
+                    .await
+                {
                     Ok((id, tools, pending, profile)) => {
                         let tab_state = self.workspace.tab_mut(tab).expect("known tab");
                         tab_state.model.set_session(Some(id));

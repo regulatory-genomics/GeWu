@@ -383,6 +383,8 @@ pub struct ProfileSummary {
     pub id: String,
     pub label: String,
     pub source_kind: ProfileSourceKind,
+    #[serde(default)]
+    pub base: String,
     pub reference: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -396,6 +398,8 @@ pub struct ProfileSummary {
 pub struct ProfileIdentity {
     pub agent: String,
     pub source_kind: ProfileSourceKind,
+    #[serde(default)]
+    pub base: String,
     pub reference: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -433,6 +437,8 @@ pub struct ClientRequest {
     /// Runtime environment for an explicit `switch_agent`. The outer option
     /// distinguishes absent (`None`) from an explicit null (`Some(None)`).
     pub profile_environment: Option<Option<expert::ExpertEnvironment>>,
+    /// Builtin execution mode used when selecting an Expert.
+    pub profile_base: Option<String>,
 }
 
 /// Serialize in the protocol's wire format, e.g.
@@ -489,7 +495,8 @@ impl Serialize for ClientRequest {
             }
             + self.expected_profile_revision.is_some() as usize
             + self.profile_bindings.is_some() as usize
-            + self.profile_environment.is_some() as usize;
+            + self.profile_environment.is_some() as usize
+            + self.profile_base.is_some() as usize;
         let mut map = serializer.serialize_map(Some(2 + extra))?;
         map.serialize_entry("id", &self.id)?;
         match &self.op {
@@ -659,6 +666,9 @@ impl Serialize for ClientRequest {
         if let Some(environment) = &self.profile_environment {
             map.serialize_entry("environment", environment)?;
         }
+        if let Some(base) = &self.profile_base {
+            map.serialize_entry("profile_base", base)?;
+        }
         map.end()
     }
 }
@@ -755,6 +765,7 @@ impl ClientRequest {
             expected_profile_revision: None,
             profile_bindings: None,
             profile_environment: None,
+            profile_base: None,
         }
     }
 
@@ -848,6 +859,11 @@ impl ClientRequest {
         self
     }
 
+    pub fn with_profile_base(mut self, base: impl Into<String>) -> Self {
+        self.profile_base = Some(base.into());
+        self
+    }
+
     /// Build an `interrupt` request.
     pub fn interrupt(id: impl Into<Value>) -> Self {
         Self::simple(id, Op::Interrupt)
@@ -896,6 +912,7 @@ impl ClientRequest {
             expected_profile_revision: None,
             profile_bindings: None,
             profile_environment: None,
+            profile_base: None,
         }
     }
 
@@ -910,6 +927,7 @@ impl ClientRequest {
             expected_profile_revision: None,
             profile_bindings: None,
             profile_environment: None,
+            profile_base: None,
         }
     }
 
@@ -934,6 +952,7 @@ impl ClientRequest {
             expected_profile_revision: None,
             profile_bindings: None,
             profile_environment: None,
+            profile_base: None,
         }
     }
 
@@ -957,6 +976,7 @@ impl ClientRequest {
             expected_profile_revision: None,
             profile_bindings: None,
             profile_environment: None,
+            profile_base: None,
         }
     }
 
@@ -1024,6 +1044,7 @@ impl ClientRequest {
             expected_profile_revision: None,
             profile_bindings: None,
             profile_environment: None,
+            profile_base: None,
         }
     }
 
@@ -1038,6 +1059,7 @@ impl ClientRequest {
             expected_profile_revision: None,
             profile_bindings: None,
             profile_environment: None,
+            profile_base: None,
         }
     }
 
@@ -1548,6 +1570,10 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
             |error| RequestError::Invalid(format!("invalid environment: {error}")),
         )?)),
     };
+    let profile_base = obj
+        .get("profile_base")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     if obj.contains_key("expected_profile_revision")
         && !matches!(
             op,
@@ -1566,6 +1592,11 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
             "bindings and environment are only valid for switch_agent".into(),
         ));
     }
+    if profile_base.is_some() && !matches!(op, Op::SwitchAgent { .. }) {
+        return Err(RequestError::Invalid(
+            "profile_base is only valid for switch_agent".into(),
+        ));
+    }
 
     Ok(ClientRequest {
         id,
@@ -1577,6 +1608,7 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
         expected_profile_revision,
         profile_bindings,
         profile_environment,
+        profile_base,
     })
 }
 
