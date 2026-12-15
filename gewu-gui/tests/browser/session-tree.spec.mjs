@@ -48,7 +48,8 @@ test('shared child view preserves drafts and selection, accepts busy follow-up, 
     await expect(page.locator('.child-badge')).toHaveCount(0);
     await expect(page.locator('#observation')).toHaveCount(0);
     await expect(page.locator('#transcript')).toContainText('Shared live child evidence.');
-    await expect(page.locator('[data-mode], [data-mode-picker], [data-expert-picker], [data-model-picker], [data-effort-picker]')).toHaveCount(0);
+    await expect(page.locator('[data-mode], [data-expert-picker]')).toHaveCount(0);
+    await expect(page.locator('#model-control')).toBeHidden();
     const calls=fixture.requests.length;
     await prompt.fill('Child follow-up while busy');
     await prompt.press('Enter');

@@ -14,6 +14,26 @@ const canonical = value => Array.isArray(value) ? value.map(canonical)
   : value && typeof value === 'object'
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
 
+test('the native Expert picker stays beside mode at narrow widths', async ({page}) => {
+  const fixture = await startFixture();
+  try {
+    await page.goto(fixture.url);
+    const picker = page.getByRole('combobox', {name:'Select Expert'});
+    await expect(picker).toHaveAttribute('title', 'Select Expert: Basic');
+    await picker.focus();
+    for (const width of [1440, 320]) {
+      await page.setViewportSize({width,height:720});
+      const box = await picker.boundingBox();
+      expect(box.width === 32).toBe(width === 320);
+      expect(box.y).toBe((await page.locator('.mode-group').boundingBox()).y);
+      expect(box.x + box.width).toBeLessThan(width);
+      await expect(picker).toBeFocused();
+    }
+  } finally {
+    await fixture.close();
+  }
+});
+
 test('one install exposes a versioned Expert and its real skill and tool', async ({page}) => {
   test.skip(process.platform !== 'linux', 'Packaged CLI scope requires Linux');
   const assets = new Map();
@@ -91,11 +111,11 @@ test('one install exposes a versioned Expert and its real skill and tool', async
           runtime_roots:['/usr','/bin','/lib','/lib64'],runtime_manifest:runtime,resources:[],network:false}}}};
     }});
     await page.goto(fixture.url);
-    const modePicker = page.locator('[data-mode-picker]');
-    const picker = page.locator('[data-expert-picker]');
-    await expect(modePicker).toHaveValue('build');
+    const buildMode = page.locator('[data-mode="build"]');
+    const picker = page.locator('#status').getByRole('combobox', {name:'Select Expert'});
+    await expect(page.locator('#composer [data-expert-picker]')).toHaveCount(0);
+    await expect(buildMode).toHaveAttribute('aria-pressed', 'true');
     await expect(picker).toHaveValue('');
-    const original = 'build';
     await openPreview(page);
     await page.getByRole('button', {name:'Experts',exact:true}).click();
     const row = page.locator('.plugin-marketplace .plugin-row').filter({hasText:'fixture/custom 0.10.0'});
@@ -105,14 +125,14 @@ test('one install exposes a versioned Expert and its real skill and tool', async
     await row.getByRole('button', {name:'Install',exact:true}).click();
     await expect(row.getByRole('button', {name:'Install',exact:true})).toBeEnabled();
     await expect(row).not.toContainText('Installed');
-    await expect(modePicker).toHaveValue('build');
+    await expect(buildMode).toHaveAttribute('aria-pressed', 'true');
     await expect(picker).toHaveValue('');
     failArchives = false;
     await row.getByRole('button', {name:'Install',exact:true}).click();
     await expect(row).toContainText('Installed', {timeout:30000});
     await expect(picker.locator('option').filter({hasText:'custom · 0.10.0'})).toHaveCount(1);
     await expect(picker).toHaveValue('');
-    await expect(modePicker).toHaveValue(original);
+    await expect(buildMode).toHaveAttribute('aria-pressed', 'true');
     await picker.selectOption({label:'custom · 0.10.0'});
     const prompt = page.getByRole('textbox', {name:'Message',exact:true});
     await prompt.fill('call skill {"name":"methods"}');

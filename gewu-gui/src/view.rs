@@ -200,7 +200,9 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
         );
     }
     // Mode controls are rendered with status updates, including busy changes.
-    let mut out = String::from("<div class=\"status-inner\">");
+    let mut out = String::from(
+        "<div class=\"status-inner\"><div class=\"mode-group\" role=\"group\" aria-label=\"Mode\">",
+    );
     let expert_rows = tab
         .profiles
         .iter()
@@ -228,38 +230,17 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
             }
         })
         .unwrap_or(tab.agent.as_str());
-    let _ = write!(
-        out,
-        "<label class=\"kv\"><span class=\"status-label\">Mode</span><select class=\"agent-picker\" data-mode-picker data-agent-picker data-tab=\"{}\" aria-label=\"switch mode\" title=\"Switch mode\"{}>",
-        tab.id,
-        if tab.busy() { " disabled" } else { "" }
-    );
     for mode in ["build", "plan"] {
-        let profile = tab
-            .profiles
-            .iter()
-            .find(|profile| {
-                profile.selectable
-                    && profile.source_kind == gewu_protocol::ProfileSourceKind::Builtin
-                    && profile.id == mode
-            });
-        let reference = profile
-            .map(|profile| profile.reference.as_str())
-            .unwrap_or(mode);
-        let label = profile.map(|profile| profile.label.as_str()).unwrap_or(mode);
-        let selected = active_mode == mode || active_mode == reference;
         let _ = write!(
             out,
-            "<option value=\"{}\"{}>{}</option>",
-            escape(mode),
-            if selected { " selected" } else { "" },
-            escape(label)
+            "<button type=\"button\" class=\"mode-button\" data-mode=\"{mode}\" aria-pressed=\"{}\"{}>{mode}</button>",
+            active_mode == mode,
+            if tab.busy() { " disabled" } else { "" }
         );
     }
-    out.push_str("</select></label>");
     let _ = write!(
         out,
-        "<label class=\"kv expert-control\"><span class=\"expert-logo\" aria-hidden=\"true\">✦</span><select class=\"expert-picker\" data-expert-picker data-tab=\"{}\" aria-label=\"select Expert\" title=\"Select Expert\"{}><option value=\"\">Basic</option>",
+        r#"</div><label class="expert-control"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m2 9 10-5 10 5-10 5zM6 11v6q6 5 12 0v-6M22 9v7"/></svg><select class="expert-picker" data-expert-picker data-tab="{}" aria-label="Select Expert"{}><option value="">Basic</option>"#,
         tab.id,
         if tab.busy() { " disabled" } else { "" }
     );
@@ -279,7 +260,7 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
             escape(label)
         );
     }
-    out.push_str("</select></label>");
+    out.push_str("</select></label><template data-composer-model>");
     if models.len() > 1 {
         // The tab's current selection: its known selector, or the catalog
         // entry matching the server-reported default label.
@@ -356,6 +337,7 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
         }
         out.push_str("</select></label>");
     }
+    out.push_str("</template>");
     if tab.pending_selection {
         out.push_str(
             "<span class=\"kv pending-switch\" title=\"Applies when this turn ends\">\
@@ -3123,12 +3105,17 @@ mod tests {
     }
 
     #[test]
-    fn status_offers_separate_mode_and_expert_selectors() {
+    fn status_offers_mode_buttons_and_expert_selector() {
         let (mut ws, id) = tab_with_blocks(vec![]);
         let initial = status_html(ws.tab(id).unwrap(), &[]);
-        assert!(initial.contains("data-mode-picker"), "{initial}");
-        assert!(initial.contains("data-expert-picker"), "{initial}");
-        assert!(initial.contains("\" selected>build"), "{initial}");
+        assert!(initial.contains("data-mode=\"build\""), "{initial}");
+        assert!(initial.contains("data-mode=\"plan\""), "{initial}");
+        assert!(
+            initial.contains("data-mode=\"build\" aria-pressed=\"true\""),
+            "{initial}"
+        );
+        assert!(initial.contains("</svg><select class=\"expert-picker\" data-expert-picker"), "{initial}");
+        assert!(initial.contains("</select></label><template data-composer-model>"));
         assert!(initial.contains(">Basic</option>"), "{initial}");
         let tab = ws.tab_mut(id).unwrap();
         let reference = format!("prepared:{}", "1".repeat(64));
@@ -3174,15 +3161,23 @@ mod tests {
             },
         ];
         let html = status_html(ws.tab(id).unwrap(), &[]);
-        assert!(html.contains("data-mode-picker"), "{html}");
+        assert!(html.contains("data-mode=\"build\""), "{html}");
+        assert!(html.contains("data-mode=\"plan\""), "{html}");
         assert!(html.contains("data-expert-picker"), "{html}");
         assert!(html.contains("atac · 0.8.0"), "{html}");
-        assert!(html.contains("value=\"plan\" selected"), "{html}");
+        assert!(
+            html.contains("data-mode=\"plan\" aria-pressed=\"true\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("data-mode=\"build\" aria-pressed=\"false\""),
+            "{html}"
+        );
         assert!(
             html.contains(&format!("value=\"{reference}\" selected")),
             "{html}"
         );
-        assert_eq!(html.matches(" selected>").count(), 2, "{html}");
+        assert_eq!(html.matches(" selected>").count(), 1, "{html}");
     }
 
     #[test]

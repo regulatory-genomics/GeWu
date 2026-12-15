@@ -30,6 +30,8 @@ import {mountChat} from '/chat-ui/chat.js';
     scrollBottom: document.getElementById("scroll-bottom"),
     status: document.getElementById("status"),
     composer: document.getElementById("composer"),
+    modelControl: document.getElementById("model-control"),
+    modelMenu: document.getElementById("model-menu"),
     prompt: document.getElementById("prompt"),
     toasts: document.getElementById("toasts"),
     alerts: document.getElementById("alerts"),
@@ -726,7 +728,7 @@ import {mountChat} from '/chat-ui/chat.js';
     onSelectExpert: (reference, tab) => {
       // The prepared reference is host-issued and validated by the server; the
       // panel refreshes profiles so the status picker shows it as selected.
-      const base = document.querySelector(`[data-mode-picker][data-tab="${tab}"]`)?.value || 'build';
+      const base = document.querySelector('[data-mode][aria-pressed="true"]')?.dataset.mode || 'build';
       send({op: 'switch_agent', tab, agent: reference, base});
       send({op: 'list_profiles', tab});
     },
@@ -1521,26 +1523,142 @@ import {mountChat} from '/chat-ui/chat.js';
     restoreThoughtScroll(node, saved);
   }
 
-  // While a model/effort picker is open, swapping the status would close it;
-  // keep the latest HTML and apply it once focus leaves the picker.
+  function updateExpertTitle(picker) {
+    picker.title = `Select Expert: ${picker.selectedOptions[0].label}`;
+  }
+
+  const {modelControl, modelMenu} = el;
+  let models, efforts, modelMarkup, thinking = false;
+
+  function closeModelMenu(restore = true) {
+    modelMenu.hidden = true;
+    modelControl.setAttribute("aria-expanded", "false");
+    if (restore) modelControl.focus();
+  }
+
+  function syncModelControl(template) {
+    if (modelMarkup === template?.innerHTML) return;
+    modelMarkup = template?.innerHTML;
+    const oldTab = (models || efforts)?.dataset.tab;
+    models = template?.content.querySelector("[data-model-picker]");
+    efforts = template?.content.querySelector("[data-effort-picker]");
+    const label = models?.selectedOptions[0]?.label || template?.content.querySelector(".model")?.textContent;
+    modelControl.hidden = !label;
+    modelControl.disabled = (!models || models.disabled) && (!efforts || efforts.disabled);
+    modelControl.querySelector("span").textContent = label || "";
+    modelControl.title = `Model: ${label}${efforts && !efforts.disabled ? ` · Thinking level: ${efforts.selectedOptions[0].label}` : ""}`;
+    modelControl.setAttribute("aria-label", modelControl.title);
+    if (modelMenu.hidden) return;
+    if (modelControl.hidden || modelControl.disabled || oldTab !== (models || efforts)?.dataset.tab) closeModelMenu(false);
+    else openModelMenu(thinking && efforts && !efforts.disabled);
+  }
+
+  function positionModelMenu() {
+    if (modelMenu.hidden) return;
+    const box = modelControl.getBoundingClientRect();
+    const above = box.top - 14, below = innerHeight - box.bottom - 14;
+    const up = above >= below;
+    modelMenu.style.maxHeight = `${Math.max(0, up ? above : below)}px`;
+    modelMenu.style.left = `${Math.max(8, Math.min(box.right, innerWidth - 8) - modelMenu.offsetWidth)}px`;
+    modelMenu.style.top = `${up ? box.top - 6 - modelMenu.offsetHeight : box.bottom + 6}px`;
+  }
+
+  function openModelMenu(levels = false, focusThinking = false) {
+    thinking = levels;
+    modelMenu.replaceChildren();
+    modelMenu.setAttribute("aria-label", levels ? "Thinking level" : "Model");
+    function row(label, action, checked) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.tabIndex = -1;
+      button.textContent = label;
+      button.setAttribute("role", checked === undefined ? "menuitem" : "menuitemradio");
+      if (checked !== undefined) button.setAttribute("aria-checked", checked);
+      button.addEventListener("click", action);
+      modelMenu.append(button);
+      return button;
+    }
+    if (levels) row("Back", () => openModelMenu(false, true)).className = "model-back";
+    const picker = levels ? efforts : models;
+    if (!picker) row(modelControl.textContent.trim(), () => closeModelMenu(), true).disabled = true;
+    for (const option of picker?.options || []) {
+      const button = row(option.label, () => {
+        closeModelMenu();
+        if (option.selected) return;
+        const tab = Number(picker.dataset.tab);
+        send(levels ? {op:"switch_reasoning_effort", tab, effort:option.value} : {op:"switch_model", tab, model:option.value});
+      }, option.selected);
+      button.disabled = picker.disabled || option.disabled;
+    }
+    let next;
+    if (!levels) {
+      modelMenu.append(document.createElement("hr"));
+      next = row("Thinking level", () => openModelMenu(true));
+      next.className = "model-thinking";
+      next.disabled = !efforts || efforts.disabled;
+    }
+    modelMenu.hidden = false;
+    modelControl.setAttribute("aria-expanded", "true");
+    positionModelMenu();
+    const target = focusThinking ? next : modelMenu.querySelector('[aria-checked="true"]:enabled');
+    (target || modelMenu.querySelector("button:enabled"))?.focus();
+  }
+
+  modelControl.addEventListener("click", () => modelMenu.hidden ? openModelMenu() : closeModelMenu());
+  modelControl.addEventListener("keydown", event => {
+    if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
+    event.preventDefault();
+    openModelMenu();
+  });
+  modelMenu.addEventListener("keydown", event => {
+    const items = [...modelMenu.querySelectorAll("button:enabled")];
+    const index = items.indexOf(document.activeElement);
+    const positions = {Home:0, End:items.length - 1, ArrowUp:index - 1, ArrowDown:index + 1};
+    if (event.key === "Tab") return closeModelMenu();
+    if (event.key === "Escape") closeModelMenu();
+    else if (event.key === "ArrowLeft" && thinking) openModelMenu(false, true);
+    else if (event.key === "ArrowRight" && event.target.matches(".model-thinking")) openModelMenu(true);
+    else if (Object.hasOwn(positions, event.key)) items[(positions[event.key] + items.length) % items.length].focus();
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+  });
+  for (const type of ["pointerdown", "focusin"]) {
+    document.addEventListener(type, event => {
+      if (!modelMenu.hidden && !modelMenu.contains(event.target) && !modelControl.contains(event.target)) closeModelMenu(false);
+    }, true);
+  }
+  window.addEventListener("resize", positionModelMenu);
+  new ResizeObserver(positionModelMenu).observe(el.composer);
+
   let pendingStatus = null;
   function setStatus(html) {
-    if (el.status.querySelector("[data-model-picker]:focus, [data-effort-picker]:focus, [data-agent-picker]:focus, [data-expert-picker]:focus")) {
-      pendingStatus = html;
+    const fragment = document.createElement("template");
+    fragment.innerHTML = html;
+    const template = fragment.content.querySelector("[data-composer-model]");
+    syncModelControl(template);
+    template?.remove();
+    const expert = fragment.content.querySelector("[data-expert-picker]");
+    if (expert) updateExpertTitle(expert);
+    renderStatus(fragment.content);
+  }
+  function renderStatus(content) {
+    const focused = el.status.querySelector("select:focus");
+    if (focused && focused.dataset.tab === content.querySelector("select:enabled")?.dataset.tab) {
+      pendingStatus = content;
       syncJobsChip();
       return;
     }
     pendingStatus = null;
     const refocus = document.activeElement === el.jobsChip;
-    el.status.innerHTML = html;
+    el.status.replaceChildren(content);
     syncJobsChip();
     if (refocus && !el.jobsChip.hidden) el.jobsChip.focus();
   }
   el.status.addEventListener("focusout", (event) => {
-    if (pendingStatus === null || !event.target.closest("[data-model-picker], [data-effort-picker], [data-agent-picker], [data-expert-picker]")) return;
-    const html = pendingStatus;
+    if (!pendingStatus || !event.target.matches("select")) return;
     requestAnimationFrame(() => {
-      if (!el.status.querySelector("select:focus")) setStatus(html);
+      if (pendingStatus) renderStatus(pendingStatus);
     });
   });
 
@@ -1646,6 +1764,13 @@ import {mountChat} from '/chat-ui/chat.js';
     el.prompt.style.height = "auto";
     el.prompt.style.height = `${Math.min(el.prompt.scrollHeight, 220)}px`;
   }
+
+  let promptWidth = 0;
+  new ResizeObserver(([{contentRect}]) => {
+    if (promptWidth === contentRect.width) return;
+    promptWidth = contentRect.width;
+    if (promptWidth) autosize();
+  }).observe(el.prompt);
 
   // Put a canceled or reverted prompt back above whatever draft remains:
   // the restored text is the next thing to edit, so it goes first.
@@ -2060,30 +2185,29 @@ import {mountChat} from '/chat-ui/chat.js';
   new MutationObserver(()=>{if(workflowCardsQueued)return;workflowCardsQueued=true;requestAnimationFrame(()=>{workflowCardsQueued=false;hydrateWorkflowCards();});}).observe(document.body,{childList:true,subtree:true});
   setInterval(()=>{if(!document.hidden)hydrateWorkflowCards();},1500);
   el.filesExpand.addEventListener("click", toggleSidebar);
+  el.status.addEventListener("mousedown", (event) => {
+    if (event.target.closest("[data-mode]")) event.preventDefault();
+  });
   el.status.addEventListener("click", (event) => {
-    if (!event.target.closest("[data-model-picker]") && !event.target.closest("[data-effort-picker]") && !event.target.closest("[data-agent-picker]") && !event.target.closest("[data-expert-picker]") && !event.target.closest("#jobs-chip")) el.prompt.focus();
+    const button = event.target.closest("[data-mode]");
+    if (button) {
+      // An active Expert is kept: switching mode only retargets its base.
+      const tab = state.active;
+      const expert = document.querySelector(`[data-expert-picker][data-tab="${tab}"]`)?.value;
+      if (expert) send({op:"switch_agent", tab, agent: expert, base: button.dataset.mode});
+      else send({op:"switch_agent", tab, agent: button.dataset.mode});
+    }
+    if (!event.target.closest("select, #jobs-chip")) el.prompt.focus();
   });
   el.status.addEventListener("change", (event) => {
-    const agent = event.target.closest("[data-agent-picker], [data-expert-picker]");
+    const agent = event.target.closest("[data-expert-picker]");
     if (agent) {
+      updateExpertTitle(agent);
       const tab = Number(agent.dataset.tab);
-      const modePicker = document.querySelector(`[data-mode-picker][data-tab="${tab}"]`);
-      const expertPicker = document.querySelector(`[data-expert-picker][data-tab="${tab}"]`);
-      const isExpert = agent.matches("[data-expert-picker]");
-      const target = isExpert
-        ? (agent.value || modePicker?.value || "build")
-        : (expertPicker?.value || agent.value);
-      const base = target === modePicker?.value ? null : (modePicker?.value || null);
-      send({op:"switch_agent", tab, agent:target, base});
+      const mode = document.querySelector('[data-mode][aria-pressed="true"]')?.dataset.mode || "build";
+      if (agent.value) send({op:"switch_agent", tab, agent: agent.value, base: mode});
+      else send({op:"switch_agent", tab, agent: mode});
     }
-    const picker = event.target.closest("[data-model-picker]");
-    if (picker) send({ op: "switch_model", tab: Number(picker.dataset.tab), model: picker.value });
-    const effort = event.target.closest("[data-effort-picker]");
-    if (effort) send({
-      op: "switch_reasoning_effort",
-      tab: Number(effort.dataset.tab),
-      effort: effort.value,
-    });
   });
 
   el.interrupt.addEventListener("click", () => {
