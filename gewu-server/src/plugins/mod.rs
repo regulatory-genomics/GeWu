@@ -283,6 +283,7 @@ impl PluginHost {
         }
         for (id, root) in [
             (builtin::MARKETPLACE_ID, builtin::marketplace_root()),
+            (builtin::EXPERT_MARKET_ID, builtin::expert_market_root()),
             (builtin::STUDIO_ID, builtin::studio_root()?),
         ] {
             if id == builtin::MARKETPLACE_ID && !root.is_dir() {

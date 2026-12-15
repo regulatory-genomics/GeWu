@@ -39,6 +39,12 @@ pub struct Tab {
     pub child: Option<ChildHistory>,
     pub block_keys: Vec<String>,
     pub agent: String,
+    /// Installed/selectable profiles reported for this session, when known.
+    pub profiles: Vec<gewu_protocol::ProfileSummary>,
+    /// Canonical revision used to fence an explicit profile switch.
+    pub profile_revision: Option<u64>,
+    /// The active profile identity, when the server reports one.
+    pub profile: Option<gewu_protocol::ProfileIdentity>,
     pub workspace: String,
     /// Stable id, unaffected by closing other tabs.
     pub id: u64,
@@ -122,6 +128,9 @@ impl Tab {
             child: None,
             block_keys: vec![],
             agent: "build".into(),
+            profiles: Vec::new(),
+            profile_revision: None,
+            profile: None,
             workspace: "cwd".into(),
             id,
             model: SessionModel::new(),

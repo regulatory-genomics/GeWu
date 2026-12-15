@@ -22,8 +22,8 @@
 //! - [`GlobTool`] - Finds files using glob patterns, respects .gitignore
 
 use crate::fs_utils::{
-    glob_with_gitignore, into_tool_error, is_binary_file, mime_type, read_bytes, read_text,
-    resolve_read_path, resolve_write_path, write,
+    context_read_path, context_write_path, glob_with_gitignore, into_tool_error, is_binary_file,
+    mime_type, read_bytes, read_text, write,
 };
 use crate::media::ImageLimits;
 use crate::replacers::smart_replace;
@@ -193,12 +193,37 @@ impl Tool for ReadFileTool {
         args: serde_json::Value,
         ctx: &ToolContext,
     ) -> Result<ToolResult, Box<dyn Error + Send + Sync>> {
+        if args.get("file_path").is_none()
+            && let Some(path) = args.get("filePath").or_else(|| args.get("path"))
+        {
+            return Err(format!(
+                "read_file requires `file_path` (snake_case). Re-issue with {{\"file_path\":{},\"offset\":1,\"limit\":2000}}.",
+                path
+            )
+            .into());
+        }
         let input: ReadArgs = serde_json::from_value(args).map_err(into_tool_error)?;
 
         let working_directory = ctx.active_working_directory(&self.working_directory);
-        let file_path = resolve_read_path(working_directory, &input.file_path, ctx.enforcement)
-            .await
+        let opened = ctx
+            .filesystem_scope
+            .as_ref()
+            .map(|scope| {
+                crate::scoped_fs::open_read(
+                    scope,
+                    working_directory,
+                    std::path::Path::new(&input.file_path),
+                )
+            })
+            .transpose()
             .map_err(into_tool_error)?;
+        let file_path = if let Some(opened) = &opened {
+            opened.path()
+        } else {
+            context_read_path(working_directory, &input.file_path, ctx)
+                .await
+                .map_err(into_tool_error)?
+        };
 
         let metadata = tokio::fs::metadata(&file_path).await;
 
@@ -248,26 +273,40 @@ impl Tool for ReadFileTool {
 
         if meta.is_dir() {
             let mut entries: Vec<String> = Vec::new();
-            let mut dir_stream = tokio::fs::read_dir(&file_path)
-                .await
-                .map_err(into_tool_error)?;
+            if let Some(opened) = &opened {
+                entries = crate::scoped_fs::list(ctx.filesystem_scope.as_ref().unwrap(), opened)
+                    .map_err(into_tool_error)?
+                    .into_iter()
+                    .map(|(name, is_dir)| {
+                        format!(
+                            "{}{}",
+                            name.to_string_lossy(),
+                            if is_dir { "/" } else { "" }
+                        )
+                    })
+                    .collect();
+            } else {
+                let mut dir_stream = tokio::fs::read_dir(&file_path)
+                    .await
+                    .map_err(into_tool_error)?;
 
-            while let Some(entry) = dir_stream.next_entry().await.map_err(into_tool_error)? {
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().to_string();
+                while let Some(entry) = dir_stream.next_entry().await.map_err(into_tool_error)? {
+                    let path = entry.path();
+                    let name = entry.file_name().to_string_lossy().to_string();
 
-                if path.is_symlink() {
-                    let sym_meta = tokio::fs::symlink_metadata(&path).await.ok();
-                    if sym_meta.as_ref().is_some_and(|m| m.is_dir()) {
-                        entries.push(format!("{}/", name));
-                        continue;
+                    if path.is_symlink() {
+                        let sym_meta = tokio::fs::symlink_metadata(&path).await.ok();
+                        if sym_meta.as_ref().is_some_and(|m| m.is_dir()) {
+                            entries.push(format!("{}/", name));
+                            continue;
+                        }
                     }
-                }
 
-                if path.is_dir() {
-                    entries.push(format!("{}/", name));
-                } else {
-                    entries.push(name);
+                    if path.is_dir() {
+                        entries.push(format!("{}/", name));
+                    } else {
+                        entries.push(name);
+                    }
                 }
             }
 
@@ -303,7 +342,11 @@ impl Tool for ReadFileTool {
             return Ok(ToolResult::new("read_file", output));
         }
 
-        let mime = mime_type(&file_path);
+        let mime = mime_type(
+            opened
+                .as_ref()
+                .map_or(file_path.as_path(), |p| p.visible.as_path()),
+        );
         let is_image = mime.starts_with("image/")
             && mime != "image/svg+xml"
             && mime != "image/vnd.fastbidsheet";
@@ -325,6 +368,14 @@ impl Tool for ReadFileTool {
                 ));
             }
             let data = read_bytes(&file_path).await.map_err(into_tool_error)?;
+            if !data.is_empty()
+                && let (Some(invocation), Some(opened)) = (&ctx.resource_invocation, &opened)
+            {
+                invocation.record(
+                    &opened.visible,
+                    gewu_core::types::ResourceAccess::ConfirmedRead,
+                );
+            }
             // Images are downscaled and re-encoded before they leave the tool:
             // a phone photo is otherwise billed to the model in full. Decoding
             // is CPU-bound, so keep it off the async executor.
@@ -365,7 +416,9 @@ impl Tool for ReadFileTool {
                 output: result,
                 metadata: Default::default(),
                 attachments: vec![FileAttachment {
-                    path: file_path,
+                    path: opened
+                        .as_ref()
+                        .map_or_else(|| file_path.clone(), |p| p.visible.clone()),
                     mime: Some(mime),
                     size: data.len() as u64,
                 }],
@@ -400,6 +453,14 @@ impl Tool for ReadFileTool {
         let mut line_iter = tokio::io::AsyncBufReadExt::lines(&mut reader);
 
         while let Some(text) = line_iter.next_line().await.map_err(into_tool_error)? {
+            if total_lines == 0
+                && let (Some(invocation), Some(opened)) = (&ctx.resource_invocation, &opened)
+            {
+                invocation.record(
+                    &opened.visible,
+                    gewu_core::types::ResourceAccess::ConfirmedRead,
+                );
+            }
             total_lines += 1;
             if total_lines <= start {
                 continue;
@@ -458,7 +519,21 @@ impl Tool for WriteFileTool {
         let input: WriteArgs = serde_json::from_value(args).map_err(into_tool_error)?;
 
         let working_directory = ctx.active_working_directory(&self.working_directory);
-        let file_path = resolve_write_path(working_directory, &input.file_path, ctx.enforcement)
+        if let Some(scope) = &ctx.filesystem_scope {
+            let visible = crate::scoped_fs::write(
+                scope,
+                working_directory,
+                std::path::Path::new(&input.file_path),
+                input.content.as_bytes(),
+            )
+            .await
+            .map_err(into_tool_error)?;
+            return Ok(ToolResult::new(
+                "write_file",
+                format!("Successfully wrote to {}", visible.display()),
+            ));
+        }
+        let file_path = context_write_path(working_directory, &input.file_path, ctx)
             .await
             .map_err(into_tool_error)?;
 
@@ -494,7 +569,42 @@ impl Tool for EditFileTool {
         let input: EditArgs = serde_json::from_value(args).map_err(into_tool_error)?;
 
         let working_directory = ctx.active_working_directory(&self.working_directory);
-        let file_path = resolve_write_path(working_directory, &input.file_path, ctx.enforcement)
+        if let Some(scope) = &ctx.filesystem_scope {
+            scope
+                .resolve(
+                    working_directory,
+                    std::path::Path::new(&input.file_path),
+                    gewu_core::filesystem::PathAccess::ReadWrite,
+                )
+                .map_err(into_tool_error)?;
+            let opened = crate::scoped_fs::open_read(
+                scope,
+                working_directory,
+                std::path::Path::new(&input.file_path),
+            )
+            .map_err(into_tool_error)?;
+            let content = read_text(opened.path()).await.map_err(into_tool_error)?;
+            let content = smart_replace(
+                &content,
+                &input.old_string,
+                &input.new_string,
+                input.replace_all,
+            )
+            .map_err(|error| anyhow::anyhow!(error))?;
+            let visible = crate::scoped_fs::write(
+                scope,
+                working_directory,
+                std::path::Path::new(&input.file_path),
+                content.as_bytes(),
+            )
+            .await
+            .map_err(into_tool_error)?;
+            return Ok(ToolResult::new(
+                "edit_file",
+                format!("Successfully modified {}", visible.display()),
+            ));
+        }
+        let file_path = context_write_path(working_directory, &input.file_path, ctx)
             .await
             .map_err(into_tool_error)?;
 
@@ -545,45 +655,94 @@ impl Tool for GlobTool {
         }
 
         let working_directory = ctx.active_working_directory(&self.working_directory);
-        let search_dir = if let Some(p) = &input.path {
-            resolve_read_path(working_directory, p, ctx.enforcement)
-                .await
+        let matches = if let Some(scope) = &ctx.filesystem_scope {
+            let root = scope
+                .resolve(
+                    working_directory,
+                    std::path::Path::new(input.path.as_deref().unwrap_or(".")),
+                    gewu_core::filesystem::PathAccess::Read,
+                )
                 .map_err(into_tool_error)?
+                .visible;
+            let scope = scope.clone();
+            let pattern = input.pattern.clone();
+            let hidden = input.hidden;
+            let limit = input.limit;
+            tokio::task::spawn_blocking(move || {
+                let directory =
+                    crate::scoped_fs::open_read(&scope, &root, std::path::Path::new("."))?;
+                anyhow::ensure!(
+                    directory.file.metadata()?.is_dir(),
+                    "glob path must be a directory"
+                );
+                let pattern = glob::Pattern::new(&pattern)?;
+                let mut entries = Vec::new();
+                crate::scoped_fs::walk(&scope, &root, hidden, |file| {
+                    if pattern.matches_path(file.visible.strip_prefix(&root)?) {
+                        entries.push((
+                            file.visible,
+                            file.file
+                                .metadata()?
+                                .modified()
+                                .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                        ));
+                    }
+                    Ok(entries.len() <= limit)
+                })?;
+                let truncated = entries.len() > limit;
+                entries.truncate(limit);
+                entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                Ok::<_, anyhow::Error>(crate::fs_utils::GlobMatches { entries, truncated })
+            })
+            .await
+            .map_err(into_tool_error)?
+            .map_err(into_tool_error)?
         } else {
-            working_directory.to_path_buf()
+            let search_dir = if let Some(p) = &input.path {
+                context_read_path(working_directory, p, ctx)
+                    .await
+                    .map_err(into_tool_error)?
+            } else {
+                working_directory.to_path_buf()
+            };
+
+            if !search_dir.is_dir() {
+                return Err(into_tool_error(anyhow::anyhow!(
+                    "glob path must be a directory: {}",
+                    search_dir.display()
+                )));
+            }
+
+            let (search_dir, pattern, hidden, limit) = (
+                search_dir.clone(),
+                input.pattern.clone(),
+                input.hidden,
+                input.limit,
+            );
+            let workdir = working_directory.to_path_buf();
+            let contain = ctx.enforcement != gewu_core::types::PathEnforcement::None;
+            tokio::task::spawn_blocking(move || {
+                let mut matches = glob_with_gitignore(&search_dir, &pattern, hidden, limit)?;
+                if contain {
+                    // The walker follows symlinks, so drop entries that
+                    // resolve (lexically) outside the working directory.
+                    matches.entries.retain(|(path, _)| {
+                        crate::fs_utils::normalize_path(path).starts_with(&workdir)
+                    });
+                }
+                Ok::<_, anyhow::Error>(matches)
+            })
+            .await
+            .map_err(into_tool_error)?
+            .map_err(into_tool_error)?
         };
 
-        if !search_dir.is_dir() {
-            return Err(into_tool_error(anyhow::anyhow!(
-                "glob path must be a directory: {}",
-                search_dir.display()
-            )));
-        }
-
-        let (search_dir, pattern, hidden, limit) = (
-            search_dir.clone(),
-            input.pattern.clone(),
-            input.hidden,
-            input.limit,
-        );
-        let workdir = working_directory.to_path_buf();
-        let contain = ctx.enforcement != gewu_core::types::PathEnforcement::None;
-        let matches = tokio::task::spawn_blocking(move || {
-            let mut matches = glob_with_gitignore(&search_dir, &pattern, hidden, limit)?;
-            if contain {
-                // The walker follows symlinks, so drop entries that
-                // resolve (lexically) outside the working directory.
-                matches.entries.retain(|(path, _)| {
-                    crate::fs_utils::normalize_path(path).starts_with(&workdir)
-                });
-            }
-            Ok::<_, anyhow::Error>(matches)
-        })
-        .await
-        .map_err(into_tool_error)?
-        .map_err(into_tool_error)?;
-
         let truncated = matches.truncated;
+        if let Some(invocation) = &ctx.resource_invocation {
+            for (path, _) in &matches.entries {
+                invocation.record(path, gewu_core::types::ResourceAccess::Enumerated);
+            }
+        }
         let count = matches.entries.len();
 
         let mut output_lines: Vec<String> = matches
@@ -618,6 +777,29 @@ impl Tool for GlobTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn read_file_names_the_required_field_instead_of_a_permission_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("evidence.txt"), "content").unwrap();
+        let ctx = ToolContext::new("s", "m").with_working_directory(dir.path().to_path_buf());
+        let tool = ReadFileTool {
+            working_directory: dir.path().into(),
+            image_limits: ImageLimits::default(),
+        };
+        let error = tool
+            .execute(serde_json::json!({"filePath":"evidence.txt"}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("`file_path`"), "{error}");
+        assert!(error.contains("evidence.txt"), "{error}");
+        let result = tool
+            .execute(serde_json::json!({"file_path":"evidence.txt"}), &ctx)
+            .await
+            .unwrap();
+        assert!(result.output.contains("content"));
+    }
 
     #[test]
     fn read_line_truncation_preserves_byte_limit_and_utf8() {

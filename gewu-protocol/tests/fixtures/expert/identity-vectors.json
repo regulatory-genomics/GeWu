@@ -1,0 +1,6 @@
+[
+  {"value":{"z":1,"a":{"b":"进化","a":[]}},"sha256":"46de38821e74cc761e33ba3b6ddbb58445fc6ccb787fb8d2577a65a915b4ebc0"},
+  {"value":{"prompt":"a\nb","tools":["bash","skill"]},"sha256":"a4962f2995930ad53ac4138e130a947e066f7dd902f60703d9a0ff80adbcf2cd"},
+  {"value":{},"sha256":"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"},
+  {"value":[2,1],"sha256":"af1a1fc110b6094c48582b0ef83553cb7908d7a4365424eef28e76ef6c88d630"}
+]

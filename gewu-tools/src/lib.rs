@@ -58,6 +58,7 @@
 pub mod apply_patch;
 pub mod bash;
 pub mod bash_jobs;
+pub mod expert;
 pub mod fs;
 pub mod fs_utils;
 pub mod grep;
@@ -66,6 +67,7 @@ mod media;
 pub mod process;
 pub mod question;
 pub mod replacers;
+mod scoped_fs;
 pub mod search;
 pub mod skill;
 pub mod task;

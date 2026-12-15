@@ -152,9 +152,7 @@ impl OutputContract {
     }
 }
 
-pub(crate) fn bind_schema(
-    schema: &Value,
-) -> Result<std::sync::Arc<jsonschema::Validator>, GraphError> {
+pub fn bind_schema(schema: &Value) -> Result<std::sync::Arc<jsonschema::Validator>, GraphError> {
     fn offline(value: &Value) -> bool {
         match value {
             Value::Object(object) => object.iter().all(|(key, value)| {

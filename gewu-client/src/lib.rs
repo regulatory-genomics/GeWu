@@ -124,6 +124,14 @@ pub enum Error {
 /// Handle to a running connection actor. Cloning is cheap; all clones share
 /// one connection, and the connection closes when all handles are dropped or
 /// [`Client::close`] completes.
+/// One profile-aware `list_agents` reply.
+#[derive(Debug, Clone)]
+pub struct AgentProfileList {
+    pub profiles: Vec<gewu_protocol::ProfileSummary>,
+    pub profile_revision: Option<u64>,
+    pub active_profile: Option<gewu_protocol::ProfileIdentity>,
+}
+
 #[derive(Clone)]
 pub struct Client {
     commands: mpsc::Sender<Command>,
@@ -325,6 +333,23 @@ impl Client {
             other => Err(unexpected(other, "bash_jobs")),
         }
     }
+    pub async fn expert(
+        &self,
+        workspace: impl Into<String>,
+        action: gewu_protocol::expert::ExpertAction,
+    ) -> Result<serde_json::Value> {
+        match self
+            .request(
+                ClientRequest::expert(self.next_correlation_id(), action).with_workspace(workspace),
+            )
+            .await?
+        {
+            ServerMessage::Expert { result, .. } => Ok(result),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "expert")),
+        }
+    }
+
     pub async fn workflow(
         &self,
         workspace: impl Into<String>,
@@ -418,16 +443,75 @@ impl Client {
         &self,
         agent: impl Into<String>,
     ) -> Result<(String, Vec<String>, bool)> {
-        let request = ClientRequest::switch_agent(self.next_correlation_id(), agent);
+        let (id, tools, pending, _) = self.switch_agent_at(agent, None).await?;
+        Ok((id, tools, pending))
+    }
+
+    /// Switch profiles, optionally fencing the session's expected revision.
+    pub async fn switch_agent_at(
+        &self,
+        agent: impl Into<String>,
+        expected_revision: Option<u64>,
+    ) -> Result<(
+        String,
+        Vec<String>,
+        bool,
+        Option<gewu_protocol::ProfileIdentity>,
+    )> {
+        self.switch_agent_at_with_base(agent, expected_revision, None)
+            .await
+    }
+
+    pub async fn switch_agent_at_with_base(
+        &self,
+        agent: impl Into<String>,
+        expected_revision: Option<u64>,
+        base: Option<String>,
+    ) -> Result<(
+        String,
+        Vec<String>,
+        bool,
+        Option<gewu_protocol::ProfileIdentity>,
+    )> {
+        let mut request = ClientRequest::switch_agent(self.next_correlation_id(), agent);
+        if let Some(revision) = expected_revision {
+            request = request.with_expected_profile_revision(revision);
+        }
+        if let Some(base) = base {
+            request = request.with_profile_base(base);
+        }
         match self.request(request).await? {
             ServerMessage::AgentSwitched {
                 session_id,
                 tools,
                 pending,
+                profile,
                 ..
-            } => Ok((session_id, tools, pending)),
+            } => Ok((session_id, tools, pending, profile)),
             ServerMessage::Error { error, .. } => Err(Error::Server(error)),
             other => Err(unexpected(other, "agent_switched")),
+        }
+    }
+
+    /// Installed/selectable profiles with the session's active identity and revision.
+    pub async fn list_profiles(&self, session_id: Option<&str>) -> Result<AgentProfileList> {
+        let mut request = ClientRequest::list_agents(self.next_correlation_id());
+        if let Some(session_id) = session_id {
+            request = request.with_session(session_id);
+        }
+        match self.request(request).await? {
+            ServerMessage::Agents {
+                profiles,
+                profile_revision,
+                active_profile,
+                ..
+            } => Ok(AgentProfileList {
+                profiles,
+                profile_revision,
+                active_profile,
+            }),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "agents")),
         }
     }
     /// Every switchable model as `endpoint/model` selectors with display labels.
@@ -643,6 +727,10 @@ impl Client {
             agent: None,
             workspace: Some(workspace),
             attachments: Vec::new(),
+            expected_profile_revision: None,
+            profile_bindings: None,
+            profile_environment: None,
+            profile_base: None,
         };
         match self.request(request).await? {
             ServerMessage::Plugin { result, .. } => Ok(result),

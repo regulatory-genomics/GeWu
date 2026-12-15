@@ -127,6 +127,7 @@ pub(super) async fn activate(
     running: bool,
     id: Value,
     session_id: Option<String>,
+    expected_revision: Option<u64>,
     activation: Activation,
 ) -> Result<ServerMessage, RequestError> {
     if running {
@@ -146,7 +147,7 @@ pub(super) async fn activate(
         ));
     }
 
-    let result = activate_claimed(state, session, &current, &activation)
+    let result = activate_claimed(state, session, &current, &activation, expected_revision)
         .await
         .map(|workspace| match activation {
             Activation::Switch(_) => ServerMessage::WorkspaceSwitched {
@@ -169,6 +170,7 @@ async fn activate_claimed(
     session: &mut Option<ConnectionSession>,
     current: &ConnectionSession,
     activation: &Activation,
+    expected_revision: Option<u64>,
 ) -> Result<WorkspaceSummary, RequestError> {
     let workspace = match activation {
         Activation::Switch(target) => state.workspace(target),
@@ -176,18 +178,13 @@ async fn activate_claimed(
     }
     .map_err(|e| RequestError::Invalid(e.to_string()))?;
 
-    gewu_storage::set_session_workspace(&state.bootstrap.pool, &current.session_id, &workspace.id)
+    state
+        .ensure_no_active_jobs(&current.session_id)
+        .map_err(|e| RequestError::Failed(e.to_string()))?;
+    let replacement = state
+        .apply_session_workspace(current, &workspace, expected_revision)
         .await
         .map_err(|e| RequestError::Failed(e.to_string()))?;
-    current
-        .agent
-        .lock()
-        .await
-        .set_working_directory(PathBuf::from(&workspace.path));
-    let replacement = ConnectionSession {
-        workspace: workspace.clone(),
-        ..current.clone()
-    };
     *session = Some(replacement.clone());
     state
         .sessions

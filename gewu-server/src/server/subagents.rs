@@ -226,6 +226,8 @@ pub(super) async fn snapshot(
         seq: live.seq,
         model: Some(live.model.clone()),
         reasoning_effort: live.reasoning_effort.clone(),
+        profile: super::stored_profile_identity(state, session_id).await,
+        profile_error: None,
     })
 }
 
@@ -340,6 +342,8 @@ pub(super) async fn subscribe(
                         seq: 0,
                         model: summary.model,
                         reasoning_effort: None,
+                        profile: None,
+                        profile_error: None,
                     }
                     .to_line(),
                 )
@@ -525,9 +529,10 @@ impl PublicProjection {
                 session_id: session_id.clone(),
                 response: public_text(response, TEXT_LIMIT),
             }),
-            ServerMessage::Error { id, error } => frames.push(ServerMessage::Error {
+            ServerMessage::Error { id, error, details } => frames.push(ServerMessage::Error {
                 id: id.clone(),
                 error: public_text(error, 2048),
+                details: details.clone(),
             }),
             _ => {}
         }
@@ -571,6 +576,7 @@ pub(super) async fn observe(
                 serde_json::json!({"agent":agent,"messages":messages,"message_ids":message_ids,"next_cursor":next})
             }
             Observation::Bash { .. } => unreachable!("Bash has its own handler"),
+            _ => unreachable!("handled by a dedicated observer"),
         })
     }.await.map_err(|error| RequestError::Failed(error.to_string()))?;
     Ok(Handled::Reply(ServerMessage::Observation { id, result }))

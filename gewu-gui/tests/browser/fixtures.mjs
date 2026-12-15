@@ -37,7 +37,7 @@ export async function port() {
   throw Error(`no free test port in ${portBase}-${portBase+portBlock-1}`);
 }
 
-export async function startFixture({packagePath, settings = {}, useDemo = !packagePath, disabled = false, marketplace, appOrigins = false, respond, installed, contextProvider = false, titleModel = 'off', extraModels = {}} = {}) {
+export async function startFixture({packagePath, settings = {}, useDemo = !packagePath, disabled = false, marketplace, experts, appOrigins = false, respond, installed, contextProvider = false, titleModel = 'off', extraModels = {}} = {}) {
   const startedAt = Date.now();
   const temp=await mkdtemp(join(process.env.GEWU_TEST_TMP ?? process.env.TMPDIR ?? '/tmp','gewu-addon-'));
   const root=join(temp,'workspace');
@@ -148,6 +148,7 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
   const origin=`http://127.0.0.1:${provider.address().port}`;
   const config=join(temp,'config.json');
   await writeFile(config,JSON.stringify({
+    ...(experts ? await experts({temp, root}) : {}),
     model:'local/fixture',title_model:titleModel,
     endpoints:{local:{base_url:`${origin}/v1`,api_key:'test-only',models:{fixture:{provider:'openai-compatible'},...extraModels}}},
     workspaces:{other},plugins:marketplace ? {} : {[manifest.id]:{package:installed ? '' : pkg,enabled:!disabled,settings:useDemo && !installed ? {service:origin, ...(contextProvider ? {contextFixture:true} : {})} : settings}},
@@ -225,7 +226,7 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
     server=serve();
     await ready();
   };
-  return {url,close,restart,root,other,home:temp,start,get tcp(){return tcp;},packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
+  return {url,close,restart,root,other,home:temp,start,get tcp(){return tcp;},get socket(){return socket;},packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
 }
 
 export function reply(response, text) {

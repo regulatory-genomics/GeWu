@@ -223,6 +223,66 @@ pub async fn resolve_write_path(
     }
 }
 
+/// Authorize a path; scoped tools retain descriptors for the actual I/O.
+pub async fn context_read_path(
+    root: impl AsRef<Path>,
+    user_path: impl AsRef<Path>,
+    ctx: &gewu_core::types::ToolContext,
+) -> Result<PathBuf> {
+    if let Some(scope) = &ctx.filesystem_scope {
+        return Ok(scope
+            .resolve(
+                root.as_ref(),
+                user_path.as_ref(),
+                gewu_core::filesystem::PathAccess::Read,
+            )?
+            .source);
+    }
+    anyhow::ensure!(
+        ctx.process_environment.is_none(),
+        "Process environment requires a filesystem scope"
+    );
+    resolve_read_path(root, user_path, ctx.enforcement).await
+}
+
+pub fn check_context_write(
+    root: &Path,
+    user_path: impl AsRef<Path>,
+    ctx: &gewu_core::types::ToolContext,
+) -> Result<()> {
+    if let Some(scope) = &ctx.filesystem_scope {
+        scope.resolve(
+            root,
+            user_path.as_ref(),
+            gewu_core::filesystem::PathAccess::ReadWrite,
+        )?;
+    } else {
+        anyhow::ensure!(
+            ctx.process_environment.is_none(),
+            "Process environment requires a filesystem scope"
+        );
+    }
+    Ok(())
+}
+
+pub async fn context_write_path(
+    root: impl AsRef<Path>,
+    user_path: impl AsRef<Path>,
+    ctx: &gewu_core::types::ToolContext,
+) -> Result<PathBuf> {
+    check_context_write(root.as_ref(), user_path.as_ref(), ctx)?;
+    if let Some(scope) = &ctx.filesystem_scope {
+        return Ok(scope
+            .resolve(
+                root.as_ref(),
+                user_path.as_ref(),
+                gewu_core::filesystem::PathAccess::ReadWrite,
+            )?
+            .source);
+    }
+    resolve_write_path(root, user_path, ctx.enforcement).await
+}
+
 /// Checks if a path exists.
 pub async fn exists(path: impl AsRef<Path>) -> bool {
     fs::metadata(path).await.is_ok()

@@ -1,7 +1,9 @@
 pub mod bootstrap;
 pub mod cli;
 pub mod config;
+pub mod experts;
 pub mod mcp_loader;
+pub mod packages;
 pub mod plugins;
 pub mod registry;
 pub mod server;

@@ -8,7 +8,7 @@ use gewu_core::{Agent, traits::Tool, types::PathEnforcement};
 use gewu_graph::runtime::NodeContext;
 use gewu_tools::{
     ImageLimits, SkillInfo,
-    workflow::{components::AgentParameters, script::read_resource},
+    workflow::{components::AgentParameters, evaluation::read_resource},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -57,6 +57,8 @@ pub struct ResolvedAgent {
     pub tools: BTreeMap<String, Value>,
     pub tool_settings: Value,
     pub skills: Vec<FrozenSkill>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cli_tools: BTreeMap<String, gewu_protocol::expert::PreparedTool>,
 }
 
 pub struct WorkflowHost {
@@ -65,9 +67,104 @@ pub struct WorkflowHost {
     skills: Vec<SkillInfo>,
     agents: Arc<BTreeMap<String, AgentEntry>>,
     image_limits: ImageLimits,
+    pub(super) experts: Option<Arc<crate::experts::ExpertCatalog>>,
+    pub(super) resources: super::resources::ResourceRegistry,
+    workspace_roots: Option<Arc<BTreeMap<String, PathBuf>>>,
 }
 
 impl WorkflowHost {
+    pub fn expert_catalog(&self) -> Option<Arc<crate::experts::ExpertCatalog>> {
+        self.experts.clone()
+    }
+
+    pub fn with_experts(mut self, catalog: Arc<crate::experts::ExpertCatalog>) -> Self {
+        self.experts = Some(catalog);
+        self
+    }
+
+    pub fn with_resources(mut self, resources: super::resources::ResourceRegistry) -> Self {
+        self.resources = resources;
+        self
+    }
+
+    pub fn with_workspace_roots(mut self, roots: Arc<BTreeMap<String, PathBuf>>) -> Self {
+        self.workspace_roots = Some(roots);
+        self
+    }
+
+    pub(super) fn workspace_id(&self, path: &Path) -> Option<String> {
+        let path = path.canonicalize().ok()?;
+        self.workspace_roots
+            .as_ref()?
+            .iter()
+            .find(|(_, root)| root.canonicalize().is_ok_and(|root| root == path))
+            .map(|(id, _)| id.clone())
+    }
+
+    pub(crate) fn chat_environment_binding(
+        &self,
+        workspace: &str,
+    ) -> Option<(String, super::resources::EnvironmentBinding)> {
+        let name = self.experts.as_ref()?.chat_environment(workspace)?;
+        self.resources
+            .environments
+            .get(name)
+            .cloned()
+            .map(|binding| (name.to_string(), binding))
+    }
+
+    pub(crate) fn resource_sources(
+        &self,
+        workspace: &str,
+        environment: Option<&str>,
+    ) -> Result<crate::experts::SourceCatalog> {
+        self.experts
+            .as_ref()
+            .context("Expert catalog unavailable")?
+            .resource_sources_from_config_for(
+                workspace,
+                serde_json::to_value(&self.resources)?,
+                environment,
+            )
+    }
+
+    pub(crate) fn resource_catalog(
+        &self,
+        section: gewu_protocol::workflow::WorkflowDescribeSection,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Value> {
+        let mut items = if section == gewu_protocol::workflow::WorkflowDescribeSection::Skills {
+            self.skills
+                .iter()
+                .map(|skill| {
+                    json!({"id":skill.name,"description":skill.description,
+                "sha256":gewu_tools::workflow::evaluation::sha256(skill.content.as_bytes())})
+                })
+                .collect::<Vec<_>>()
+        } else {
+            self.resources.catalog()
+        };
+        let limit = limit.unwrap_or(50);
+        if !(1..=100).contains(&limit) {
+            return Err(gewu_tools::workflow::definition::diagnostic(
+                "CATALOG_LIMIT",
+                "limit",
+                "limit must be 1..100",
+            )
+            .into());
+        }
+        items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        items.retain(|item| cursor.is_none_or(|cursor| item["id"].as_str().unwrap() > cursor));
+        let more = items.len() > limit as usize;
+        items.truncate(limit as usize);
+        ensure!(
+            serde_json::to_vec(&items)?.len() <= 65536,
+            "CATALOG_SIZE: reduce the page limit"
+        );
+        let next = more.then(|| items.last().unwrap()["id"].clone());
+        Ok(json!({"section":section,"items":items,"next_cursor":next}))
+    }
     pub(crate) fn model_catalog_summary(&self) -> Value {
         json!({
             "default": self.models.entries.contains_key(&self.models.default).then_some(&self.models.default),
@@ -97,6 +194,9 @@ impl WorkflowHost {
             skills,
             agents,
             image_limits,
+            experts: None,
+            resources: Default::default(),
+            workspace_roots: None,
         }
     }
 
@@ -139,7 +239,93 @@ impl WorkflowHost {
         ))
     }
 
-    pub(crate) fn resolve(&self, params: &AgentParameters, root: &Path) -> Result<ResolvedAgent> {
+    /// Resolve one node's frozen Agent configuration against this host's
+    /// model, skill and tool catalog. Publication calls this before any model
+    /// call; the resulting value is the pinned execution identity.
+    pub fn resolve(&self, params: &AgentParameters, root: &Path) -> Result<ResolvedAgent> {
+        self.resolve_with_frozen(params, root, None)
+    }
+
+    pub(super) fn resolve_expert(
+        &self,
+        expert: &gewu_tools::expert::ComposedExpert,
+    ) -> Result<ResolvedAgent> {
+        ensure!(
+            expert.tools.values().all(|tool| matches!(
+                &tool.interface,
+                gewu_protocol::expert::ToolInterface::Cli { .. }
+            )),
+            "UNSUPPORTED_CAPABILITY: model-callable providers require a scope-preserving adapter"
+        );
+        if (!expert.datasets.is_empty() || !expert.tools.is_empty()) && expert.environment.is_none()
+        {
+            return Err(gewu_protocol::expert::ExpertError::new("RESOURCE_UNAVAILABLE","environment.binding","Dataset selection requires an explicit registered environment binding; local fallback is forbidden").into());
+        }
+        for (slot, tool) in &expert.tools {
+            if tool.binding["environment"]
+                != expert
+                    .environment
+                    .as_ref()
+                    .map(|e| e.binding.as_str())
+                    .unwrap_or("")
+            {
+                return Err(gewu_protocol::expert::ExpertError::new(
+                    "SLOT_INCOMPATIBLE",
+                    format!("tools.{slot}"),
+                    "Selected CLI runtime differs from the invocation's registered environment",
+                )
+                .into());
+            }
+            self.verify_expert_cli(tool)?;
+        }
+        ensure!(
+            expert.tools.is_empty()
+                || expert
+                    .parameters
+                    .tools
+                    .as_ref()
+                    .is_none_or(|tools| tools.iter().any(|name| name == "bash")),
+            "Selected CLI tools require the native bash tool"
+        );
+        let skills = expert
+            .skills
+            .iter()
+            .map(|(alias, skill)| {
+                (
+                    alias.clone(),
+                    FrozenSkill {
+                        name: alias.clone(),
+                        description: skill.description.clone(),
+                        content: skill.content.clone(),
+                        files: skill
+                            .files
+                            .iter()
+                            .map(|(path, file)| {
+                                (
+                                    path.clone(),
+                                    FrozenFile {
+                                        data: file.data.clone(),
+                                        mode: file.mode,
+                                    },
+                                )
+                            })
+                            .collect(),
+                    },
+                )
+            })
+            .collect();
+        let mut resolved =
+            self.resolve_with_frozen(&expert.parameters, Path::new("."), Some(&skills))?;
+        resolved.cli_tools = expert.tools.clone();
+        Ok(resolved)
+    }
+
+    fn resolve_with_frozen(
+        &self,
+        params: &AgentParameters,
+        root: &Path,
+        provided: Option<&BTreeMap<String, FrozenSkill>>,
+    ) -> Result<ResolvedAgent> {
         let model = params
             .model
             .clone()
@@ -157,6 +343,23 @@ impl WorkflowHost {
         let mut seen = BTreeSet::new();
         for name in &params.skills {
             ensure!(seen.insert(name), "Duplicate skill {name}");
+            if let Some(provided) = provided {
+                ensure!(
+                    gewu_tools::workflow::definition::identifier(name),
+                    "Invalid Expert skill alias"
+                );
+                let skill = provided.get(name).context("Missing frozen Expert skill")?;
+                selected.push(SkillInfo {
+                    name: name.clone(),
+                    description: skill.description.clone(),
+                    content: skill.content.clone(),
+                    location: PathBuf::from(".workflow-skills")
+                        .join(name)
+                        .join("SKILL.md"),
+                });
+                frozen.push(skill.clone());
+                continue;
+            }
             let skill = self
                 .skills
                 .iter()
@@ -222,6 +425,22 @@ impl WorkflowHost {
             frozen.is_empty() || resolved.contains_key("skill"),
             "Selected skills require the skill tool"
         );
+        if let gewu_tools::workflow::components::Environment::Bound(binding) = &params.environment {
+            let environment = self
+                .resources
+                .environments
+                .get(&binding.binding)
+                .context("Unknown bound environment")?;
+            if params.tools.is_none() {
+                resolved.retain(|name, _| {
+                    crate::tool_policy::check_scoped_tool(name, environment.network).is_ok()
+                });
+            } else {
+                for name in resolved.keys() {
+                    crate::tool_policy::check_scoped_tool(name, environment.network)?;
+                }
+            }
+        }
         let request_identity = gewu_core::redaction::redact_value(
             json!({"configuration_id":entry.configuration_id,"provider":entry.provider_name,"context_limit":entry.context_limit,"request":provider.build(&[],&[]).map_err(|e|anyhow::anyhow!(e.to_string()))?}),
         );
@@ -241,10 +460,14 @@ impl WorkflowHost {
             tools: resolved,
             tool_settings,
             skills: frozen,
+            cli_tools: BTreeMap::new(),
         })
     }
 
     pub(crate) fn verify(&self, resource: &ResolvedAgent) -> Result<()> {
+        for tool in resource.cli_tools.values() {
+            self.verify_expert_cli(tool)?;
+        }
         let profile_base = self
             .agents
             .get(&resource.base)
@@ -340,10 +563,16 @@ impl WorkflowHost {
             });
         }
         let (tools, _) = self.profile(&resource.base, skills, root)?;
-        let tools = tools
+        let tools: Vec<Arc<dyn Tool>> = tools
             .into_iter()
             .filter(|t| resource.tools.contains_key(t.name()))
             .collect();
+        let environment = super::environment::from_context(context)?;
+        if let Some(environment) = &environment {
+            for tool in &tools {
+                crate::tool_policy::check_scoped_tool(tool.name(), environment.network)?;
+            }
+        }
         let session = uuid::Uuid::new_v4().to_string();
         let memory = gewu_storage::SqliteMemory::new(self.pool.clone(), session.clone()).await?;
         gewu_storage::record_subagent_session(
@@ -355,7 +584,7 @@ impl WorkflowHost {
         .await?;
         gewu_storage::set_session_model(&self.pool, &session, &resource.model).await?;
         let entry = &self.models.entries[&resource.model];
-        let mut agent = Agent::builder()
+        let mut builder = Agent::builder()
             .llm(entry.provider_for(resource.effort.as_deref()).unwrap())
             .with_tools(tools)
             .system_prompt(&resource.system_prompt)
@@ -368,14 +597,18 @@ impl WorkflowHost {
                 &resource.base,
                 &self.agents,
                 &[],
-            ))
-            .build()?;
-        agent.set_working_directory(root.clone());
+            ));
+        if let Some(environment) = environment {
+            builder = builder
+                .with_filesystem_scope(environment.scope)
+                .with_process_environment(environment.process);
+        }
+        let agent = builder.build()?;
         Ok((agent, session))
     }
 }
 
-fn capture_directory(
+pub(crate) fn capture_directory(
     root: &Path,
     dir: &Path,
     files: &mut BTreeMap<String, (Vec<u8>, u32)>,

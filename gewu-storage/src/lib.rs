@@ -43,6 +43,7 @@
 //! SqliteMemory maintains an in-memory cache of messages for fast access
 //! during a session. writes are immediately persisted to the database.
 
+pub mod resource_invocations;
 pub mod workflows;
 
 use anyhow::{Context, Result};
@@ -778,6 +779,147 @@ pub async fn set_session_workspace(
     Ok(())
 }
 
+/// The canonical persisted profile state of one session.
+///
+/// Legacy sessions without a selection key synthesize revision 0 from
+/// `session_agents` (default `build`). The selection lock is only ever written
+/// by [`commit_session_profile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionProfileState {
+    pub agent: String,
+    pub revision: u64,
+    pub selection: Option<gewu_protocol::expert::ProfileSelectionLock>,
+    pub reminder: Option<String>,
+    pub workspace: Option<String>,
+}
+
+/// Result of an atomic profile commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileCommit {
+    Committed,
+    /// The durable revision no longer matches the caller's expectation.
+    Conflict {
+        expected: u64,
+        current: u64,
+    },
+}
+
+async fn stored_selection(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> Result<Option<gewu_protocol::expert::ProfileSelectionLock>> {
+    ensure_session_state(pool).await?;
+    let value: Option<String> =
+        sqlx::query_scalar("SELECT value FROM session_state WHERE session_id = ? AND key = ?")
+            .bind(session_id)
+            .bind(gewu_protocol::expert::PROFILE_SELECTION_KEY)
+            .fetch_optional(pool)
+            .await?;
+    value
+        .map(|json| serde_json::from_str(&json).context("invalid persisted profile selection"))
+        .transpose()
+}
+
+/// Read the canonical profile state, synthesizing revision 0 for legacy rows.
+pub async fn session_profile_state(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> Result<SessionProfileState> {
+    ensure_reminders(pool).await?;
+    ensure_workspaces(pool).await?;
+    let selection = stored_selection(pool, session_id).await?;
+    let agent = match &selection {
+        Some(lock) => lock.agent.clone(),
+        None => session_agent(pool, session_id).await?,
+    };
+    let reminder: Option<String> =
+        sqlx::query_scalar("SELECT state FROM session_reminders WHERE session_id = ?")
+            .bind(session_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(SessionProfileState {
+        agent,
+        revision: selection.as_ref().map_or(0, |lock| lock.revision),
+        selection,
+        reminder,
+        workspace: session_workspace(pool, session_id).await?,
+    })
+}
+
+/// Atomically commit a new profile identity, reminder and (optionally)
+/// workspace under a compare-and-swap on the durable revision.
+///
+/// The generic [`SessionStateStore::save`] rejects the reserved selection key;
+/// this function is the only writer. A failed validation or transaction
+/// preserves the previous tuple exactly.
+pub async fn commit_session_profile(
+    pool: &SqlitePool,
+    session_id: &str,
+    expected_revision: u64,
+    selection: &gewu_protocol::expert::ProfileSelectionLock,
+    agent_record: &str,
+    reminder: &str,
+    workspace: Option<&str>,
+) -> Result<ProfileCommit> {
+    selection
+        .validate()
+        .map_err(|error| anyhow::anyhow!("invalid profile selection: {error}"))?;
+    if selection.revision != expected_revision.saturating_add(1) {
+        return Ok(ProfileCommit::Conflict {
+            expected: expected_revision,
+            current: selection.revision,
+        });
+    }
+    session_profile_state(pool, session_id).await?;
+    let mut tx = pool.begin().await?;
+    let current_selection: Option<String> =
+        sqlx::query_scalar("SELECT value FROM session_state WHERE session_id = ? AND key = ?")
+            .bind(session_id)
+            .bind(gewu_protocol::expert::PROFILE_SELECTION_KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let current = current_selection
+        .map(|json| {
+            serde_json::from_str::<gewu_protocol::expert::ProfileSelectionLock>(&json)
+                .map(|lock| lock.revision)
+                .context("invalid persisted profile selection")
+        })
+        .transpose()?
+        .unwrap_or(0);
+    if current != expected_revision {
+        tx.rollback().await?;
+        return Ok(ProfileCommit::Conflict {
+            expected: expected_revision,
+            current,
+        });
+    }
+    sqlx::query("INSERT INTO session_agents(session_id, agent) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET agent = excluded.agent")
+        .bind(session_id)
+        .bind(agent_record)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO session_state (session_id, key, value) VALUES (?, ?, ?) ON CONFLICT(session_id, key) DO UPDATE SET value = excluded.value")
+        .bind(session_id)
+        .bind(gewu_protocol::expert::PROFILE_SELECTION_KEY)
+        .bind(serde_json::to_string(selection)?)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO session_reminders (session_id, state) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET state = excluded.state")
+        .bind(session_id)
+        .bind(reminder)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(workspace) = workspace {
+        sqlx::query("INSERT INTO session_workspaces (session_id, workspace) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET workspace = excluded.workspace")
+            .bind(session_id)
+            .bind(workspace)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(ProfileCommit::Committed)
+}
+
 async fn ensure_workspace_roots(pool: &SqlitePool) -> Result<()> {
     sqlx::query("CREATE TABLE IF NOT EXISTS workspace_roots(workspace_id TEXT PRIMARY KEY, path TEXT NOT NULL, added_ms INTEGER NOT NULL)").execute(pool).await?;
     Ok(())
@@ -938,6 +1080,11 @@ impl SessionStateStore for SqliteSessionStateStore {
 
     async fn save(&self, session_id: &str, key: &str, value: String) -> Result<()> {
         ensure_session_state(&self.pool).await?;
+        if key == gewu_protocol::expert::PROFILE_SELECTION_KEY
+            || key.starts_with(resource_invocations::PREFIX)
+        {
+            anyhow::bail!("profile selections and resource invocation receipts are host-owned");
+        }
         sqlx::query(
             "INSERT INTO session_state (session_id, key, value) VALUES (?, ?, ?) \
              ON CONFLICT(session_id, key) DO UPDATE SET value = excluded.value",

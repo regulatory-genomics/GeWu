@@ -14,6 +14,7 @@ pub mod compiler;
 pub mod components;
 pub mod definition;
 pub mod engine;
+pub use script as evaluation;
 pub mod graph_state;
 pub mod manager;
 mod planning;

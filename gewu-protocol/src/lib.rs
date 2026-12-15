@@ -52,6 +52,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod content_v2;
+pub mod expert;
+pub mod expert_source;
+pub mod expert_v2;
 pub mod plugin;
 pub mod release;
 pub mod workflow;
@@ -74,12 +78,13 @@ pub use gewu_core::types::{TaskReceipt, TaskReport, TaskReportPage, TaskRequest,
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
     Task(TaskAction),
+    Expert(expert::ExpertAction),
+    Workflow(workflow::WorkflowAction),
     BashDetach {
         invocation_id: String,
     },
     Observe(Observation),
     ListBashJobs,
-    Workflow(workflow::WorkflowAction),
     Plugin(plugin::HostAction),
     RevertChat {
         turn: Option<usize>,
@@ -282,6 +287,13 @@ pub enum TaskReply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Observation {
+    ResourceUse {
+        invocation_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
     Subagents {
         cursor: Option<i64>,
     },
@@ -356,6 +368,46 @@ pub struct AskAttachment {
     pub path: Option<String>,
 }
 
+/// How a selectable agent profile is supplied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileSourceKind {
+    Builtin,
+    Config,
+    Expert,
+}
+
+/// One selectable agent profile row in a `list_agents` reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    pub id: String,
+    pub label: String,
+    pub source_kind: ProfileSourceKind,
+    #[serde(default)]
+    pub base: String,
+    pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub selectable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The active profile identity carried by snapshots and switch acknowledgements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileIdentity {
+    pub agent: String,
+    pub source_kind: ProfileSourceKind,
+    #[serde(default)]
+    pub base: String,
+    pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration_digest: Option<String>,
+}
+
 /// A request sent by a client, or received by the server.
 ///
 /// Construct requests with the associated functions (`ask`, `interrupt`, ...)
@@ -377,6 +429,16 @@ pub struct ClientRequest {
     pub workspace: Option<String>,
     /// Files attached to an [`Op::Ask`]; empty for every other operation.
     pub attachments: Vec<AskAttachment>,
+    /// Expected profile revision. Valid for `ask`, `switch_agent` and
+    /// `switch_workspace`; other operations reject it.
+    pub expected_profile_revision: Option<u64>,
+    /// Skill/tool/data bindings for an explicit `switch_agent`.
+    pub profile_bindings: Option<expert::ExpertBindings>,
+    /// Runtime environment for an explicit `switch_agent`. The outer option
+    /// distinguishes absent (`None`) from an explicit null (`Some(None)`).
+    pub profile_environment: Option<Option<expert::ExpertEnvironment>>,
+    /// Builtin execution mode used when selecting an Expert.
+    pub profile_base: Option<String>,
 }
 
 /// Serialize in the protocol's wire format, e.g.
@@ -411,11 +473,11 @@ impl Serialize for ClientRequest {
             + matches!(
                 self.op,
                 Op::Ask { .. }
-                    | Op::Task(_)
-                    | Op::BashDetach { .. }
-                    | Op::Observe(_)
                     | Op::Workflow(_)
+                    | Op::Expert(_)
+                    | Op::BashDetach { .. }
                     | Op::Plugin(_)
+                    | Op::Observe(_)
                     | Op::Auth { .. }
                     | Op::Steer { .. }
                     | Op::ListFiles { .. }
@@ -430,13 +492,21 @@ impl Serialize for ClientRequest {
                 2
             } else {
                 0
-            };
+            }
+            + self.expected_profile_revision.is_some() as usize
+            + self.profile_bindings.is_some() as usize
+            + self.profile_environment.is_some() as usize
+            + self.profile_base.is_some() as usize;
         let mut map = serializer.serialize_map(Some(2 + extra))?;
         map.serialize_entry("id", &self.id)?;
         match &self.op {
-            Op::Task(action) => {
-                map.serialize_entry("op", "task")?;
-                map.serialize_entry("task", action)?;
+            Op::Expert(action) => {
+                map.serialize_entry("op", "expert")?;
+                map.serialize_entry("expert", action)?;
+            }
+            Op::Workflow(action) => {
+                map.serialize_entry("op", "workflow")?;
+                map.serialize_entry("workflow", action)?;
             }
             Op::BashDetach { invocation_id } => {
                 map.serialize_entry("op", "bash_detach")?;
@@ -446,11 +516,11 @@ impl Serialize for ClientRequest {
                 map.serialize_entry("op", "observe")?;
                 map.serialize_entry("query", query)?;
             }
-            Op::ListBashJobs => map.serialize_entry("op", "list_bash_jobs")?,
-            Op::Workflow(action) => {
-                map.serialize_entry("op", "workflow")?;
-                map.serialize_entry("workflow", action)?;
+            Op::Task(action) => {
+                map.serialize_entry("op", "task")?;
+                map.serialize_entry("task", action)?;
             }
+            Op::ListBashJobs => map.serialize_entry("op", "list_bash_jobs")?,
             Op::Plugin(action) => {
                 map.serialize_entry("op", "plugin")?;
                 map.serialize_entry("plugin", action)?;
@@ -587,6 +657,18 @@ impl Serialize for ClientRequest {
         if let Some(workspace) = &self.workspace {
             map.serialize_entry("workspace", workspace)?;
         }
+        if let Some(revision) = self.expected_profile_revision {
+            map.serialize_entry("expected_profile_revision", &revision)?;
+        }
+        if let Some(bindings) = &self.profile_bindings {
+            map.serialize_entry("bindings", bindings)?;
+        }
+        if let Some(environment) = &self.profile_environment {
+            map.serialize_entry("environment", environment)?;
+        }
+        if let Some(base) = &self.profile_base {
+            map.serialize_entry("profile_base", base)?;
+        }
         map.end()
     }
 }
@@ -594,6 +676,13 @@ impl Serialize for ClientRequest {
 impl ClientRequest {
     pub fn task(id: impl Into<Value>, owner: &str, action: TaskAction) -> Self {
         Self::simple(id, Op::Task(action)).with_session(owner)
+    }
+    pub fn workflow(id: impl Into<Value>, action: workflow::WorkflowAction) -> Self {
+        Self::simple(id, Op::Workflow(action))
+    }
+
+    pub fn expert(id: impl Into<Value>, action: expert::ExpertAction) -> Self {
+        Self::simple(id, Op::Expert(action))
     }
     pub fn detach_bash(id: impl Into<Value>, owner: &str, invocation_id: &str) -> Self {
         Self::simple(
@@ -609,9 +698,6 @@ impl ClientRequest {
     }
     pub fn list_bash_jobs(id: impl Into<Value>, owner: &str) -> Self {
         Self::simple(id, Op::ListBashJobs).with_session(owner)
-    }
-    pub fn workflow(id: impl Into<Value>, action: workflow::WorkflowAction) -> Self {
-        Self::simple(id, Op::Workflow(action))
     }
     pub fn revert_chat(id: impl Into<Value>, turn: Option<usize>, undo: bool) -> Self {
         Self::simple(id, Op::RevertChat { turn, undo })
@@ -676,6 +762,10 @@ impl ClientRequest {
             agent: None,
             workspace: None,
             attachments: Vec::new(),
+            expected_profile_revision: None,
+            profile_bindings: None,
+            profile_environment: None,
+            profile_base: None,
         }
     }
 
@@ -748,6 +838,32 @@ impl ClientRequest {
         self
     }
 
+    /// Attach the caller's expected profile revision (Ask/SwitchAgent/SwitchWorkspace).
+    pub fn with_expected_profile_revision(mut self, revision: u64) -> Self {
+        self.expected_profile_revision = Some(revision);
+        self
+    }
+
+    /// Attach exact Expert bindings to an explicit switch.
+    pub fn with_profile_bindings(mut self, bindings: expert::ExpertBindings) -> Self {
+        self.profile_bindings = Some(bindings);
+        self
+    }
+
+    /// Attach an explicit environment override (outer None = absent, inner None = clear).
+    pub fn with_profile_environment(
+        mut self,
+        environment: Option<expert::ExpertEnvironment>,
+    ) -> Self {
+        self.profile_environment = Some(environment);
+        self
+    }
+
+    pub fn with_profile_base(mut self, base: impl Into<String>) -> Self {
+        self.profile_base = Some(base.into());
+        self
+    }
+
     /// Build an `interrupt` request.
     pub fn interrupt(id: impl Into<Value>) -> Self {
         Self::simple(id, Op::Interrupt)
@@ -793,6 +909,10 @@ impl ClientRequest {
             agent: None,
             workspace: None,
             attachments: Vec::new(),
+            expected_profile_revision: None,
+            profile_bindings: None,
+            profile_environment: None,
+            profile_base: None,
         }
     }
 
@@ -804,6 +924,10 @@ impl ClientRequest {
             agent: None,
             workspace: None,
             attachments: Vec::new(),
+            expected_profile_revision: None,
+            profile_bindings: None,
+            profile_environment: None,
+            profile_base: None,
         }
     }
 
@@ -825,6 +949,10 @@ impl ClientRequest {
             agent: None,
             workspace: None,
             attachments: Vec::new(),
+            expected_profile_revision: None,
+            profile_bindings: None,
+            profile_environment: None,
+            profile_base: None,
         }
     }
 
@@ -845,6 +973,10 @@ impl ClientRequest {
             agent: None,
             workspace: None,
             attachments: Vec::new(),
+            expected_profile_revision: None,
+            profile_bindings: None,
+            profile_environment: None,
+            profile_base: None,
         }
     }
 
@@ -909,6 +1041,10 @@ impl ClientRequest {
             agent: None,
             workspace: None,
             attachments: Vec::new(),
+            expected_profile_revision: None,
+            profile_bindings: None,
+            profile_environment: None,
+            profile_base: None,
         }
     }
 
@@ -920,6 +1056,10 @@ impl ClientRequest {
             agent: None,
             workspace: None,
             attachments: Vec::new(),
+            expected_profile_revision: None,
+            profile_bindings: None,
+            profile_environment: None,
+            profile_base: None,
         }
     }
 
@@ -1267,6 +1407,11 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
             serde_json::from_value(obj.get("task").cloned().unwrap_or_default())
                 .map_err(|error| RequestError::Invalid(format!("invalid task action: {error}")))?,
         ),
+        "expert" => Op::Expert(
+            serde_json::from_value(value.get("expert").cloned().unwrap_or_default()).map_err(
+                |error| RequestError::Invalid(format!("invalid expert action: {error}")),
+            )?,
+        ),
         "workflow" => Op::Workflow(
             serde_json::from_value(value.get("workflow").cloned().unwrap_or_default()).map_err(
                 |error| RequestError::Invalid(format!("invalid workflow action: {error}")),
@@ -1393,6 +1538,66 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
         .and_then(Value::as_str)
         .map(str::to_string);
 
+    let expected_profile_revision = match obj.get("expected_profile_revision") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .ok_or_else(|| {
+                    RequestError::Invalid(
+                        "expected_profile_revision must be a nonnegative integer".into(),
+                    )
+                })?
+                .to_owned(),
+        ),
+    };
+    let profile_bindings = match obj.get("bindings") {
+        None => None,
+        Some(Value::Null) => {
+            return Err(RequestError::Invalid(
+                "bindings must be an object, not null".into(),
+            ));
+        }
+        Some(value) => Some(
+            serde_json::from_value(value.clone())
+                .map_err(|error| RequestError::Invalid(format!("invalid bindings: {error}")))?,
+        ),
+    };
+    let profile_environment = match obj.get("environment") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => Some(Some(serde_json::from_value(value.clone()).map_err(
+            |error| RequestError::Invalid(format!("invalid environment: {error}")),
+        )?)),
+    };
+    let profile_base = obj
+        .get("profile_base")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if obj.contains_key("expected_profile_revision")
+        && !matches!(
+            op,
+            Op::Ask { .. } | Op::SwitchAgent { .. } | Op::SwitchWorkspace { .. }
+        )
+    {
+        return Err(RequestError::Invalid(
+            "expected_profile_revision is only valid for ask, switch_agent and switch_workspace"
+                .into(),
+        ));
+    }
+    if (profile_bindings.is_some() || profile_environment.is_some())
+        && !matches!(op, Op::SwitchAgent { .. })
+    {
+        return Err(RequestError::Invalid(
+            "bindings and environment are only valid for switch_agent".into(),
+        ));
+    }
+    if profile_base.is_some() && !matches!(op, Op::SwitchAgent { .. }) {
+        return Err(RequestError::Invalid(
+            "profile_base is only valid for switch_agent".into(),
+        ));
+    }
+
     Ok(ClientRequest {
         id,
         op,
@@ -1400,6 +1605,10 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
         agent,
         workspace,
         attachments,
+        expected_profile_revision,
+        profile_bindings,
+        profile_environment,
+        profile_base,
     })
 }
 
@@ -1545,6 +1754,10 @@ pub struct WorkflowRunState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
+    Expert {
+        id: Value,
+        result: Value,
+    },
     Task {
         id: Value,
         result: TaskReply,
@@ -1625,6 +1838,13 @@ pub enum ServerMessage {
         /// provider's own default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_effort: Option<String>,
+        /// The active agent profile, when the server tracks one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<ProfileIdentity>,
+        /// Why a pinned profile could not be restored. History remains
+        /// readable; an explicit recovery switch is required before asking.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_error: Option<expert::ExpertError>,
     },
     /// Authoritative task state, independent of provider text and terminal frames.
     TaskState {
@@ -1636,6 +1856,9 @@ pub enum ServerMessage {
         session_id: String,
         agent: String,
         tools: Vec<String>,
+        /// The confirmed profile identity after the switch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<ProfileIdentity>,
         /// True when the switch was accepted during a running turn and
         /// applies when it ends, rather than having taken effect already.
         #[serde(default)]
@@ -1798,6 +2021,9 @@ pub enum ServerMessage {
         id: Option<Value>,
         /// Human-readable error description.
         error: String,
+        /// Structured diagnostic with a stable code and recovery hint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<expert::ExpertError>,
     },
     /// Reply to a `ping` request.
     Pong {
@@ -1872,6 +2098,8 @@ pub enum ServerMessage {
         id: Value,
         /// Names of the tools available to the agent.
         tools: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_context: Option<expert::ExecutionContext>,
         /// Declared names the profile could not offer.
         ///
         /// Only present when the session bound a tool allowlist, and never
@@ -1919,8 +2147,23 @@ pub enum ServerMessage {
     Agents {
         /// Echo of the client request id.
         id: Value,
-        /// Available agent profile names.
+        /// Available agent profile names. Kept as strings for old clients.
         agents: Vec<String>,
+        /// Selectable profiles, including exact references and metadata.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        profiles: Vec<ProfileSummary>,
+        /// Present when the server supports profile-aware selection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_selection_version: Option<u32>,
+        /// Canonical revision of the session's active profile.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_revision: Option<u64>,
+        /// The session's active profile.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_profile: Option<ProfileIdentity>,
+        /// Opaque cursor when more profile rows are available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
     },
     /// Reply to a `list_models` request.
     Models {
@@ -1965,7 +2208,9 @@ impl ServerMessage {
     /// The message's `"type"` tag, e.g. `"event"`, `"result"`, `"error"`.
     pub fn kind(&self) -> &'static str {
         match self {
+            ServerMessage::Expert { .. } => "expert",
             ServerMessage::Task { .. } => "task",
+            ServerMessage::Workflow { .. } => "workflow",
             ServerMessage::SessionRenamed { .. } => "session_renamed",
             ServerMessage::WorkspaceRenamed { .. } => "workspace_renamed",
             ServerMessage::SessionTitle { .. } => "session_title",
@@ -1973,7 +2218,6 @@ impl ServerMessage {
             ServerMessage::SessionSnapshot { .. } => "session_snapshot",
             ServerMessage::TaskState { .. } => "task_state",
             ServerMessage::BashDetached { .. } => "bash_detached",
-            ServerMessage::Observation { .. } => "observation",
             ServerMessage::BashJobs { .. } => "bash_jobs",
             ServerMessage::BashCompleted { .. } => "bash_completed",
             ServerMessage::AgentSwitched { .. } => "agent_switched",
@@ -1988,9 +2232,9 @@ impl ServerMessage {
             ServerMessage::Ready { .. } => "ready",
             ServerMessage::Event { .. } => "event",
             ServerMessage::WorkflowProgress { .. } => "workflow_progress",
-            ServerMessage::Workflow { .. } => "workflow",
             ServerMessage::WorkflowCompleted { .. } => "workflow_completed",
             ServerMessage::Plugin { .. } => "plugin",
+            ServerMessage::Observation { .. } => "observation",
             ServerMessage::Result { .. } => "result",
             ServerMessage::Interrupted { .. } => "interrupted",
             ServerMessage::Steered { .. } => "steered",
@@ -2020,6 +2264,7 @@ impl ServerMessage {
     /// are emitted by the background ask task; those return `None` here.
     pub fn correlation_id(&self) -> Option<&Value> {
         match self {
+            ServerMessage::Expert { id, .. } => Some(id),
             ServerMessage::Task { id, .. } => Some(id),
             ServerMessage::BashDetached { id, .. } | ServerMessage::Observation { id, .. } => {
                 Some(id)
@@ -2324,6 +2569,7 @@ mod tests {
             session_id: "s".into(),
             agent: "plan".into(),
             tools: vec![],
+            profile: None,
             pending: true,
         };
         assert_eq!(reply.kind(), "agent_switched");
@@ -2400,6 +2646,8 @@ mod tests {
             seq: 0,
             model: Some("west/coding".into()),
             reasoning_effort: Some("high".into()),
+            profile: None,
+            profile_error: None,
         };
         let decoded: ServerMessage =
             serde_json::from_str(&serde_json::to_string(&with_model).unwrap()).unwrap();
@@ -2987,6 +3235,7 @@ mod tests {
         let msg = ServerMessage::Error {
             id: None,
             error: "boom".to_string(),
+            details: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["type"], "error");
@@ -3002,7 +3251,8 @@ mod tests {
             with_id,
             ServerMessage::Error {
                 id: Some(Value::Number(7.into())),
-                error: "boom".to_string()
+                error: "boom".to_string(),
+                details: None
             }
         );
     }
@@ -3247,6 +3497,7 @@ mod tests {
         let error = ServerMessage::Error {
             id: None,
             error: "x".to_string(),
+            details: None,
         };
         assert_eq!(error.is_ask_terminal(), Some(false));
     }

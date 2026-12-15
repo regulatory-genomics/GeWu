@@ -47,6 +47,7 @@
 
 pub mod agent;
 pub mod compaction;
+pub mod filesystem;
 mod media_tokens;
 pub mod middleware;
 pub mod question;

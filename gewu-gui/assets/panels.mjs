@@ -271,8 +271,8 @@ function runtimeDescription(runtime) {
 /// The right-dock host: a Plugins manager plus one tab per open application
 /// view. Server instances are the source of truth, so a reload attaches to a
 /// live instance and never starts a stopped one.
-export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} = {}) {
-  let scope, active = 'plugins', seq = 0, syncing = null, manager, changesView, marketplaceView, managerSignature = '';
+export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize, onExpert, onExpertInstalled, onSelectExpert} = {}) {
+  let scope, active = 'plugins', seq = 0, syncing = null, manager, changesView, marketplaceView, expertsView, managerSignature = '';
   const installWatches = new Set();
   let dismissed = new Set();
   let tabEpoch = 0;
@@ -335,6 +335,9 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
     const market = button('Marketplace', () => showMarketplace());
     market.setAttribute('aria-pressed', String(active === 'marketplace'));
     tabs.append(market);
+    const experts = button('Experts', () => showExperts());
+    experts.setAttribute('aria-pressed', String(active === 'experts'));
+    tabs.append(experts);
     for (const [id, panel] of panels) {
       if (panel.sidebar) continue;
       const item = button(panel.title, () => { active = id; render(); });
@@ -350,6 +353,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
     if (manager) manager.hidden = active !== 'plugins';
     if (changesView) changesView.hidden = active !== 'changes';
     if (marketplaceView) marketplaceView.hidden = active !== 'marketplace';
+    if (expertsView) expertsView.hidden = active !== 'experts';
     onActiveView?.(panels.has(active) && !panels.get(active).sidebar);
   }
 
@@ -1238,9 +1242,142 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
     return path ? {uri: `workspace:///${path.split('/').map(encodeURIComponent).join('/')}`, type} : undefined;
   }
 
+  function showExperts() {
+    if (!expertsView) return;
+    active = 'experts';
+    render();
+    loadExperts();
+  }
+
+  /// Host-rendered like the Marketplace: the signed catalog is browsed and
+  /// installed by the server, so a webview never gains install authority.
+  async function loadExperts(query = '') {
+    if (!expertsView) return;
+    const call = onExpert ?? (async () => ({items: []}));
+    const allPages = async (request) => {
+      let page = await call(request);
+      page = page?.data ?? page ?? {};
+      const items = [...(page.items ?? [])];
+      while (page.next_cursor) {
+        const next = await call({...request, cursor: page.next_cursor});
+        page = next?.data ?? next ?? {};
+        items.push(...(page.items ?? []));
+      }
+      return {...page, items};
+    };
+    const pane = node('div');
+    pane.className = 'plugin-marketplace';
+    const bar = node('div');
+    bar.className = 'marketplace-bar';
+    const search = node('input');
+    search.placeholder = 'Search Experts';
+    search.value = query;
+    search.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') loadExperts(search.value.trim());
+    });
+    bar.append(search, button('Search', () => loadExperts(search.value.trim())));
+    bar.append(button('Refresh', () => loadExperts(search.value.trim())));
+    pane.append(bar);
+    const list = node('div');
+    list.className = 'marketplace-list';
+    list.append(node('p', 'Loading signed Expert catalog…'));
+    pane.append(list);
+    expertsView.replaceChildren(pane);
+    let market;
+    let installed;
+    try {
+      [market, installed] = await Promise.all([
+        allPages({action: 'browse', query, limit: 100}),
+        allPages({action: 'list', limit: 100}).catch(() => ({items: []})),
+      ]);
+    } catch (error) {
+      list.replaceChildren();
+      fail(list, error);
+      return;
+    }
+    // The host answers with the CLI envelope: {ok, schema_version, data}.
+    market = market?.data ?? market ?? {};
+    installed = installed?.data ?? installed ?? {};
+    const ready = new Map();
+    for (const item of installed?.items ?? []) {
+      if (item.content_ready) ready.set(`${item.id}@${item.version}:${item.sha256}`, item);
+    }
+    const releases = (market?.items ?? []).filter((item) => item.source_kind === 'market');
+    const latest = new Map();
+    // The server orders stable releases by SemVer before paginating.
+    for (const item of releases) {
+      const key = `${item.market}:${item.id}`;
+      if (!latest.has(key)) latest.set(key, item);
+    }
+    list.replaceChildren();
+    const meta = node('p',
+      `${latest.size} Expert(s) · ${releases.length} release(s) · markets ${(market?.markets ?? []).join(', ') || 'none'}`);
+    meta.className = 'catalog-meta';
+    list.append(meta);
+    if (!latest.size) list.append(node('p', 'No matching release in the signed Expert market.'));
+    for (const item of latest.values()) {
+      const current = ready.get(`${item.id}@${item.version}:${item.sha256}`);
+      const row = node('div');
+      row.className = 'plugin-row marketplace-card';
+      const head = node('div');
+      head.className = 'plugin-card-head';
+      const title = node('div');
+      title.append(node('strong', `${item.id} ${item.version}`));
+      head.append(title);
+      row.append(head);
+      if (item.description) {
+        const description = node('p', item.description);
+        description.className = 'catalog-meta';
+        row.append(description);
+      }
+      const status = node('p', current ? 'Installed — choose it in the agent picker above' : `Available from ${item.market}`);
+      status.className = 'catalog-meta';
+      row.append(status);
+      const actions = node('div');
+      actions.className = 'marketplace-bar';
+      if (current) {
+        actions.append(button('Use now', () => {
+          onSelectExpert?.(current.reference, scope?.id);
+        }));
+      } else {
+        const install = button('Install', async () => {
+          install.disabled = true;
+          status.textContent = 'Downloading and verifying…';
+          try {
+            const result = await call({action: 'ensure', reference: item.reference, market: item.market,
+              expected_pin: {ref: item.reference, sha256: item.sha256}});
+            const prepared = result?.data?.reference ?? result?.reference;
+            const usable = result?.data?.runtime_ready ?? result?.runtime_ready;
+            status.textContent = usable
+              ? 'Installed — choose it in the agent picker above'
+              : `Installed ${prepared}, but its runtime is not ready`;
+            install.remove();
+            // Installing is enough: the picker refreshes and lists it, so the
+            // extra "use" click is a shortcut, not a requirement.
+            onExpertInstalled?.(scope?.id);
+            if (prepared) {
+              actions.append(button('Use now', () => {
+                onSelectExpert?.(prepared, scope?.id);
+              }));
+            }
+          } catch (error) {
+            status.textContent = String(error.message ?? error);
+            install.disabled = false;
+          }
+        });
+        actions.append(install);
+      }
+      row.append(actions);
+      list.append(row);
+    }
+  }
+
   async function switchTab(next) {
     if (!next) return;
     if (scope && scope.id === next.id && scope.workspace === next.workspace && scope.session_id === next.session_id) return;
+    // The first sync binds the dock to a session: keep the pane the reader
+    // already picked (Marketplace/Experts) instead of resetting to Plugins.
+    const firstBind = !scope;
     for (const cancel of installWatches) cancel();
     installWatches.clear();
     scope = next;
@@ -1260,8 +1397,11 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
     marketplaceView = node('div');
     marketplaceView.className = 'plugin-panel';
     marketplaceView.hidden = true;
-    body.append(manager, changesView, marketplaceView);
-    active = 'plugins';
+    expertsView = node('div');
+    expertsView.className = 'plugin-panel';
+    expertsView.hidden = true;
+    body.append(manager, changesView, marketplaceView, expertsView);
+    if (!firstBind) active = 'plugins';
     render();
     refresh();
   }

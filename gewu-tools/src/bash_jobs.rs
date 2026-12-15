@@ -95,7 +95,10 @@ struct Job {
     cancel: watch::Sender<bool>,
     done: watch::Sender<bool>,
     capture_limit: usize,
-    context: Option<ToolContext>,
+    context: Mutex<Option<ToolContext>>,
+    /// The invocation that started this job, kept after the context is released.
+    invocation_id: Option<String>,
+    detachable_invocation: Option<String>,
     inbox: Option<Steering>,
     backgrounded: watch::Sender<bool>,
     cleanup: tokio::sync::Mutex<Option<ProcessScope>>,
@@ -196,6 +199,18 @@ impl Drop for Foreground {
 }
 
 impl BashJobs {
+    /// IDs of unfinished jobs owned by `owner`, sorted for stable diagnostics.
+    pub fn active_owned(&self, owner: &str) -> Vec<String> {
+        let jobs = self.jobs.lock().unwrap();
+        let mut ids = jobs
+            .iter()
+            .filter(|(_, job)| job.owner == owner && job.state.lock().unwrap().done.is_none())
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    }
+
     pub fn start(
         &self,
         owner: &str,
@@ -251,13 +266,13 @@ impl BashJobs {
             )?;
             spawning.push((owner.into(), true, canceled.clone()));
         }
-        let execution = Self::spawn(owner, command, true, timeout, false, context, inbox);
+        let execution = Self::spawn(owner, command, true, timeout, false, context, inbox, None);
         self.finish_spawn(
             &canceled,
             execution.as_ref().ok().map(|(id, job, ..)| (id, job)),
         );
         let (id, job, scope, rx) = execution?;
-        if let Some(ctx) = &job.context {
+        if let Some(ctx) = job.context.lock().unwrap().as_ref() {
             ctx.link_execution(gewu_core::types::ExecutionLink::BashJob(id.clone()));
         }
         tokio::spawn(run(
@@ -294,8 +309,9 @@ impl BashJobs {
             false,
             Some(timeout),
             implicit_deadline,
-            detachable.then(|| ctx.clone()),
+            Some(ctx.clone()),
             ctx.inbox.clone(),
+            detachable.then(|| ctx.message_id.clone()),
         );
         self.finish_spawn(
             &canceled,
@@ -350,11 +366,7 @@ impl BashJobs {
         let (id, job) = jobs
             .iter()
             .find(|(_, job)| {
-                job.owner == owner
-                    && job
-                        .context
-                        .as_ref()
-                        .is_some_and(|ctx| ctx.message_id == invocation_id)
+                job.owner == owner && job.detachable_invocation.as_deref() == Some(invocation_id)
             })
             .map(|(id, job)| (id.clone(), job.clone()))
             .ok_or_else(|| {
@@ -405,7 +417,14 @@ impl BashJobs {
             job.cancel.send_replace(true);
             anyhow::bail!("deadline_elapsed: the Bash execution deadline has elapsed");
         }
-        if job.context.as_ref().is_some_and(ToolContext::is_aborted) || *job.cancel.borrow() {
+        if job
+            .context
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(ToolContext::is_aborted)
+            || *job.cancel.borrow()
+        {
             state.status = JobStatus::Canceled;
             job.cancel.send_replace(true);
             return Ok(DetachResult {
@@ -419,7 +438,7 @@ impl BashJobs {
             state.deadline = None;
         }
         state.background_guard = job.inbox.as_ref().and_then(Steering::begin_background_job);
-        if let Some(ctx) = &job.context {
+        if let Some(ctx) = job.context.lock().unwrap().as_ref() {
             ctx.link_execution(gewu_core::types::ExecutionLink::BashJob(id.clone()));
         }
         job.backgrounded.send_replace(true);
@@ -491,6 +510,7 @@ impl BashJobs {
         implicit_deadline: bool,
         context: Option<ToolContext>,
         inbox: Option<Steering>,
+        detachable_invocation: Option<String>,
     ) -> anyhow::Result<(String, Arc<Job>, ProcessScope, watch::Receiver<bool>)> {
         let started = Instant::now();
         let deadline = timeout
@@ -523,7 +543,9 @@ impl BashJobs {
             } else {
                 1024 * 1024
             },
-            context,
+            invocation_id: context.as_ref().map(|ctx| ctx.message_id.clone()),
+            context: Mutex::new(context),
+            detachable_invocation,
             inbox: inbox.clone(),
             backgrounded: watch::channel(background).0,
             cleanup: tokio::sync::Mutex::new(None),
@@ -726,7 +748,7 @@ fn summary(id: &str, job: &Job) -> JobSummary {
     JobSummary {
         session_id: job.owner.clone(),
         job_id: id.into(),
-        invocation_id: job.context.as_ref().map(|ctx| ctx.message_id.clone()),
+        invocation_id: job.invocation_id.clone(),
         status: if state.done.is_some() {
             state.status
         } else {
@@ -891,6 +913,20 @@ async fn run(
     if drained.is_err() {
         error.get_or_insert_with(|| "output drain timed out".into());
     }
+    let context = job.context.lock().unwrap().take();
+    // A canceled surrounding run must not restart the turn it belonged to.
+    let aborted = context.as_ref().is_some_and(ToolContext::is_aborted);
+    if let Some(invocation) = context
+        .as_ref()
+        .and_then(|ctx| ctx.resource_invocation.as_ref())
+    {
+        let outcome = serde_json::to_value(status).unwrap();
+        if let Err(failure) = invocation.settle(outcome.as_str().unwrap()).await {
+            error = Some(format!(
+                "RESOURCE_RECEIPT_UNKNOWN: execution ended, evidence write failed; do not replay: {failure}"
+            ));
+        }
+    }
     let background = {
         let table = jobs.upgrade();
         let mut retained = table.as_ref().map(|table| table.lock().unwrap());
@@ -911,7 +947,7 @@ async fn run(
         background
     };
     if !background
-        && let Some(ctx) = &job.context
+        && let Some(ctx) = &context
         && let Some(sink) = &ctx.progress
     {
         sink.send_event(gewu_core::types::AgentEvent::BashForegroundEnded {
@@ -926,7 +962,7 @@ async fn run(
             output: format!("Read the output with bash_output(job_id={id})."),
         };
         // Failed cancellation cleanup can display Failed; it must not resume work.
-        if *cancel.borrow() {
+        if aborted || *cancel.borrow() {
             inbox.notify_passive(notification);
         } else {
             inbox.notify(notification);
@@ -1136,8 +1172,17 @@ tail'"#,
     #[tokio::test]
     async fn cleanup_retry_keeps_capacity_when_original_identity_cannot_be_verified() {
         let manager = BashJobs::default();
-        let (id, mut job, scope, _) =
-            BashJobs::spawn("s", command("sleep 60"), true, None, false, None, None).unwrap();
+        let (id, mut job, scope, _) = BashJobs::spawn(
+            "s",
+            command("sleep 60"),
+            true,
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let original = job.receipt.clone();
         Arc::get_mut(&mut job)
             .unwrap()
@@ -1164,8 +1209,17 @@ tail'"#,
     #[tokio::test]
     async fn failed_cleanup_keeps_the_owned_scope_and_capacity_until_a_retry_confirms_exit() {
         let manager = BashJobs::default();
-        let (id, job, scope, _) =
-            BashJobs::spawn("owner", command("sleep 60"), true, None, false, None, None).unwrap();
+        let (id, job, scope, _) = BashJobs::spawn(
+            "owner",
+            command("sleep 60"),
+            true,
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(cleanup_scope(&job, scope, Duration::ZERO).await.is_some());
         {
             let mut state = job.state.lock().unwrap();

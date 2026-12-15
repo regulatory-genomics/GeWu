@@ -89,6 +89,10 @@ type ProfileBundle = (Vec<Arc<dyn Tool>>, String, Arc<dyn ToolRegistry>);
 pub fn list_available_agents() -> Vec<AgentConfig> {
     vec![
         AgentConfig {
+            name: "agent".to_string(),
+            description: "Domain-neutral agent for knowledge retrieval and analysis.".to_string(),
+        },
+        AgentConfig {
             name: "build".to_string(),
             description: "The default agent. Executes tools based on configured permissions.".to_string(),
         },
@@ -113,6 +117,20 @@ pub fn list_agent_names() -> Vec<String> {
         .into_iter()
         .map(|a| a.name)
         .collect()
+}
+
+pub fn list_primary_agents(agents: &BTreeMap<String, AgentEntry>) -> Vec<AgentConfig> {
+    let mut available = list_available_agents();
+    available.extend(
+        agents
+            .iter()
+            .filter(|(_, entry)| entry.primary)
+            .map(|(name, entry)| AgentConfig {
+                name: name.clone(),
+                description: entry.description.clone(),
+            }),
+    );
+    available
 }
 
 /// The execution policy for a profile or config-defined agent.
@@ -558,7 +576,7 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
     } = inputs;
     let policy = tool_policy::policy_for(name);
     let mut tools: Vec<Box<dyn Tool>> = match *name {
-        "build" | "plan" | "general" => {
+        "agent" | "build" | "plan" | "general" => {
             let factory = agent_factory(
                 inputs.model_catalog.clone(),
                 provider.clone(),
@@ -720,33 +738,42 @@ fn build_custom_agent_tools(
 ) -> Result<Vec<Arc<dyn Tool>>> {
     // Rebuild the base profile's tool set to narrow against. The base name
     // is validated at config load, so this resolves a built-in. Subagents
-    // never receive MCP/additional tools.
+    // receive no MCP/additional tools. Primary server sessions keep their host context.
+    let primary_session = entry.primary && inputs.question_broker.is_some();
     let (_, base_tools) = build_tool_registry_and_list(&ProfileInputs {
+        bash_jobs: inputs.bash_jobs.clone(),
         model_catalog: inputs.model_catalog.clone(),
         name: &entry.base,
         provider: inputs.provider.clone(),
         pool: inputs.pool.clone(),
         working_directory: inputs.working_directory.clone(),
-        additional_tools: Vec::new(),
+        additional_tools: if primary_session {
+            inputs.additional_tools.clone()
+        } else {
+            Vec::new()
+        },
         skills: inputs.skills.clone(),
         enforcement: inputs.enforcement,
         image_limits: inputs.image_limits,
         context_limit: inputs.context_limit,
         agents: inputs.agents.clone(),
         workflow_progress: inputs.workflow_progress.clone(),
-        question_broker: None,
-        bash_jobs: inputs.bash_jobs.clone(),
-        task_host: None,
+        question_broker: if primary_session {
+            inputs.question_broker.clone()
+        } else {
+            None
+        },
+        task_host: inputs.task_host.clone(),
         session_id: inputs.session_id,
     })?;
     let tools: Vec<Arc<dyn Tool>> = match &entry.tools {
         None => base_tools
             .into_iter()
-            .filter(|tool| tool.name() != "task")
+            .filter(|tool| primary_session || tool.name() != "task")
             .collect(),
         Some(requested) => {
             anyhow::ensure!(
-                !requested.iter().any(|tool| tool == "task"),
+                primary_session || !requested.iter().any(|tool| tool == "task"),
                 "agent tool list cannot include 'task' (subagents cannot delegate)"
             );
             let known: std::collections::HashSet<_> =
@@ -917,11 +944,111 @@ pub fn agent_profile(inputs: ProfileInputs) -> Result<ProfileBundle> {
     Ok((tools_arc, system_prompt, registry))
 }
 
-/// The built-in system prompt for a profile name. `build` and `plan` share
-/// one prompt so switching modes keeps the system prefix stable; workflow
-/// guidance lives in the `workflow_start` tool description instead.
-fn base_profile_prompt(name: &str) -> Result<String> {
+/// Runtime bundle for a resolved chat profile.
+pub struct ChatBundleRequest<'a> {
+    pub base: &'a str,
+    pub native_tools: Option<&'a [String]>,
+    pub instructions: &'a crate::experts::InstructionsMode,
+    pub skill_infos: Vec<SkillInfo>,
+    pub extra_tools: Vec<Arc<dyn Tool>>,
+    /// Effective host network policy; `None` is a legacy unscoped profile.
+    pub scope_network: Option<bool>,
+}
+
+/// Build the tools and system prompt for a resolved chat profile, sharing the
+/// builtin tool registry while narrowing to the declared native tools.
+pub fn chat_profile_bundle(
+    inputs: ProfileInputs<'_>,
+    request: ChatBundleRequest<'_>,
+) -> Result<ProfileBundle> {
+    let working_directory = inputs.working_directory.clone();
+    let host_skills = inputs.skills.clone();
+    let (_, mut tools_arc) = build_tool_registry_and_list(&ProfileInputs {
+        bash_jobs: inputs.bash_jobs.clone(),
+        model_catalog: inputs.model_catalog.clone(),
+        name: request.base,
+        provider: inputs.provider.clone(),
+        pool: inputs.pool.clone(),
+        working_directory: working_directory.clone(),
+        additional_tools: request.extra_tools.clone(),
+        // Package skills are staged by the profile adapter, not host-global.
+        skills: if matches!(
+            request.instructions,
+            crate::experts::InstructionsMode::Append(_)
+        ) {
+            Vec::new()
+        } else {
+            host_skills.clone()
+        },
+        enforcement: inputs.enforcement,
+        image_limits: inputs.image_limits,
+        context_limit: inputs.context_limit,
+        agents: inputs.agents.clone(),
+        workflow_progress: inputs.workflow_progress.clone(),
+        question_broker: inputs.question_broker.clone(),
+        task_host: inputs.task_host.clone(),
+        session_id: inputs.session_id,
+    })?;
+
+    if !request.skill_infos.is_empty() && !tools_arc.iter().any(|tool| tool.name() == "skill") {
+        tools_arc.push(Arc::new(SkillTool::new(request.skill_infos.clone())));
+    }
+
+    if let Some(requested) = request.native_tools {
+        let known = tools_arc
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect::<std::collections::HashSet<_>>();
+        for name in requested {
+            anyhow::ensure!(
+                known.contains(name),
+                "UNSUPPORTED_CAPABILITY: tool '{name}' is not provided by the base profile"
+            );
+        }
+        tools_arc.retain(|tool| requested.iter().any(|name| name == tool.name()));
+    }
+    if let Some(network) = request.scope_network {
+        if request.native_tools.is_some() {
+            for tool in &tools_arc {
+                tool_policy::check_scoped_tool(tool.name(), network)?;
+            }
+        } else {
+            tools_arc.retain(|tool| tool_policy::check_scoped_tool(tool.name(), network).is_ok());
+        }
+    }
+
+    let skills = if matches!(
+        request.instructions,
+        crate::experts::InstructionsMode::Append(_)
+    ) {
+        request.skill_infos.as_slice()
+    } else {
+        host_skills.as_slice()
+    };
+    let skills_section =
+        (!skills.is_empty()).then(|| gewu_tools::skill::available_skills_section(skills));
+    let mut system_prompt = crate::experts::system_prompt(
+        &base_profile_prompt(request.base)?,
+        skills_section.as_deref(),
+        request.instructions,
+    );
+    if tools_arc.iter().any(|tool| tool.name() == "resources") {
+        system_prompt.push_str(
+            "\n\nWorkspace data is discovered with the read-only resources tool. \
+             Inspect exact references before use, and pass them on the data-consuming \
+             tool call; never guess host paths or assume a dataset is mounted.",
+        );
+    }
+
+    let registry: Arc<dyn ToolRegistry> = Arc::new(ToolRegistryImpl {
+        tools: Arc::new(tools_arc.clone()),
+    });
+    Ok((tools_arc, system_prompt, registry))
+}
+
+pub(crate) fn base_profile_prompt(name: &str) -> Result<String> {
     Ok(match name {
+        "agent" => include_str!("prompts/agent.txt").to_string(),
         "build" | "plan" => include_str!("prompts/build.txt").to_string(),
         "explore" => include_str!("prompts/explore.txt").to_string(),
         "general" => include_str!("prompts/general.txt").to_string(),
@@ -1156,10 +1283,40 @@ mod tests {
     /// A config-defined agent entry for tests.
     fn custom_entry(base: &str, instructions: Option<&str>, tools: Option<&[&str]>) -> AgentEntry {
         AgentEntry {
+            primary: false,
             base: base.to_string(),
             description: "test agent".to_string(),
             instructions: instructions.map(str::to_string),
             tools: tools.map(|list| list.iter().map(|t| t.to_string()).collect()),
+        }
+    }
+
+    #[tokio::test]
+    async fn primary_profile_keeps_host_tools_without_granting_them_to_subagents() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = SqlitePool::connect_lazy("sqlite::memory:").unwrap();
+        let mut entry = custom_entry("build", None, None);
+        entry.primary = true;
+        for (primary_session, expected) in [(false, false), (true, true)] {
+            let mut inputs = test_inputs(
+                "benchmark",
+                Arc::new(DummyLlm),
+                pool.clone(),
+                directory.path().into(),
+                vec![Arc::new(NamedTool("host_tool"))],
+                vec![],
+                "session",
+            );
+            inputs.agents = Arc::new(BTreeMap::from([("benchmark".into(), entry.clone())]));
+            if primary_session {
+                inputs.question_broker = Some(Arc::new(QuestionBroker::new()));
+            }
+            let tools = build_custom_agent_tools(&inputs, &entry).unwrap();
+            assert_eq!(
+                tools.iter().any(|tool| tool.name() == "host_tool"),
+                expected
+            );
+            assert_eq!(tools.iter().any(|tool| tool.name() == "task"), expected);
         }
     }
 

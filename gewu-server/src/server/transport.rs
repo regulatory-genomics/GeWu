@@ -139,6 +139,7 @@ async fn tcp_reader<R: AsyncRead + Unpin>(
                 "line exceeds the maximum of {} bytes; skipped",
                 MAX_LINE_BYTES
             ),
+            details: None,
         }
         .to_line()
     };
@@ -170,6 +171,7 @@ async fn tcp_reader<R: AsyncRead + Unpin>(
                     let msg = ServerMessage::Error {
                         id: None,
                         error: "line is not valid UTF-8; skipped".to_string(),
+                        details: None,
                     }
                     .to_line();
                     if err_tx.send(msg).await.is_err() {

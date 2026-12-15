@@ -603,6 +603,13 @@ import {mountChat} from '/chat-ui/chat.js';
     return true;
   }
 
+  const agentProfilesLoaded = new Set();
+  function loadAgentProfiles(tab) {
+    if (!tab || agentProfilesLoaded.has(tab)) return;
+    agentProfilesLoaded.add(tab);
+    send({op: "list_profiles", tab});
+  }
+
   const pluginPending = new Map();
   let pluginRequest = 0;
   let pluginTabs = [];
@@ -714,6 +721,15 @@ import {mountChat} from '/chat-ui/chat.js';
       if (!available) setCanvasFocus(false);
     },
     onMaximize: () => setCanvasFocus(!el.app.classList.contains('canvas-focus')),
+    onExpert: (expert, tab) => expertRequest(expert, tab),
+    onExpertInstalled: (tab) => send({op: 'list_profiles', tab}),
+    onSelectExpert: (reference, tab) => {
+      // The prepared reference is host-issued and validated by the server; the
+      // panel refreshes profiles so the status picker shows it as selected.
+      const base = document.querySelector(`[data-mode-picker][data-tab="${tab}"]`)?.value || 'build';
+      send({op: 'switch_agent', tab, agent: reference, base});
+      send({op: 'list_profiles', tab});
+    },
     onShow: () => {
       setSidebarOpen(true, false);
       setSidebarTab("preview");
@@ -844,6 +860,7 @@ import {mountChat} from '/chat-ui/chat.js';
         setSessionSidebarHtml(message.session_sidebar);
         setBusy(message.tabs.some((tab) => tab.id === message.active && tab.busy));
         syncPanels(message);
+        loadAgentProfiles(message.active);
         break;
       case "tabs": {
         if (observation?.tab && observation.tab !== message.active) closeObservation();
@@ -914,6 +931,9 @@ import {mountChat} from '/chat-ui/chat.js';
       }
       case 'workflow':
         coreWorkflowReply(message);
+        break;
+      case 'expert':
+        expertReply(message);
         break;
       case "bash_detached":
         pendingDetach.delete(`${message.tab}:${message.invocation_id}`);
@@ -1505,7 +1525,7 @@ import {mountChat} from '/chat-ui/chat.js';
   // keep the latest HTML and apply it once focus leaves the picker.
   let pendingStatus = null;
   function setStatus(html) {
-    if (el.status.querySelector("[data-model-picker]:focus, [data-effort-picker]:focus")) {
+    if (el.status.querySelector("[data-model-picker]:focus, [data-effort-picker]:focus, [data-agent-picker]:focus, [data-expert-picker]:focus")) {
       pendingStatus = html;
       syncJobsChip();
       return;
@@ -1517,7 +1537,7 @@ import {mountChat} from '/chat-ui/chat.js';
     if (refocus && !el.jobsChip.hidden) el.jobsChip.focus();
   }
   el.status.addEventListener("focusout", (event) => {
-    if (pendingStatus === null || !event.target.closest("[data-model-picker], [data-effort-picker]")) return;
+    if (pendingStatus === null || !event.target.closest("[data-model-picker], [data-effort-picker], [data-agent-picker], [data-expert-picker]")) return;
     const html = pendingStatus;
     requestAnimationFrame(() => {
       if (!el.status.querySelector("select:focus")) setStatus(html);
@@ -1739,6 +1759,24 @@ import {mountChat} from '/chat-ui/chat.js';
     if(message.error || !message.result?.ok) pending.reject(Error(message.error??message.result?.error?.message??'Workflow unavailable'));
     else pending.resolve(message);
     return true;
+  }
+  let expertId=1000000000;
+  const expertPending=new Map();
+  /// Expert browse/ensure runs on the host: a middle selection downloads and
+  /// verifies archives, so the wait is longer than an ordinary op.
+  function expertRequest(expert,tab=state.active) {
+    return new Promise((resolve,reject)=>{
+      const request=expertId++;
+      const timer=setTimeout(()=>{expertPending.delete(request);reject(Error('Expert request timed out; the host may still be finishing the install'));},180000);
+      expertPending.set(request,{resolve,reject,timer});
+      if(!send({op:'expert',tab,request,expert})) {clearTimeout(timer);expertPending.delete(request);reject(Error('Disconnected'));}
+    });
+  }
+  function expertReply(message) {
+    const pending=expertPending.get(message.request);if(!pending)return;
+    expertPending.delete(message.request);clearTimeout(pending.timer);
+    if(message.error || !message.result?.ok) pending.reject(Error(message.error??message.result?.error?.message??'Expert operation failed'));
+    else pending.resolve(message.result);
   }
   const workflowCompletionSeen=new Set();
   const pendingDetach = new Set();
@@ -2022,15 +2060,22 @@ import {mountChat} from '/chat-ui/chat.js';
   new MutationObserver(()=>{if(workflowCardsQueued)return;workflowCardsQueued=true;requestAnimationFrame(()=>{workflowCardsQueued=false;hydrateWorkflowCards();});}).observe(document.body,{childList:true,subtree:true});
   setInterval(()=>{if(!document.hidden)hydrateWorkflowCards();},1500);
   el.filesExpand.addEventListener("click", toggleSidebar);
-  el.status.addEventListener("mousedown", (event) => {
-    if (event.target.closest("[data-mode]")) event.preventDefault();
-  });
   el.status.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-mode]");
-    if (button) send({ op: "switch_agent", tab: state.active, agent: button.dataset.mode });
-    if (!event.target.closest("[data-model-picker]") && !event.target.closest("[data-effort-picker]") && !event.target.closest("#jobs-chip")) el.prompt.focus();
+    if (!event.target.closest("[data-model-picker]") && !event.target.closest("[data-effort-picker]") && !event.target.closest("[data-agent-picker]") && !event.target.closest("[data-expert-picker]") && !event.target.closest("#jobs-chip")) el.prompt.focus();
   });
   el.status.addEventListener("change", (event) => {
+    const agent = event.target.closest("[data-agent-picker], [data-expert-picker]");
+    if (agent) {
+      const tab = Number(agent.dataset.tab);
+      const modePicker = document.querySelector(`[data-mode-picker][data-tab="${tab}"]`);
+      const expertPicker = document.querySelector(`[data-expert-picker][data-tab="${tab}"]`);
+      const isExpert = agent.matches("[data-expert-picker]");
+      const target = isExpert
+        ? (agent.value || modePicker?.value || "build")
+        : (expertPicker?.value || agent.value);
+      const base = target === modePicker?.value ? null : (modePicker?.value || null);
+      send({op:"switch_agent", tab, agent:target, base});
+    }
     const picker = event.target.closest("[data-model-picker]");
     if (picker) send({ op: "switch_model", tab: Number(picker.dataset.tab), model: picker.value });
     const effort = event.target.closest("[data-effort-picker]");

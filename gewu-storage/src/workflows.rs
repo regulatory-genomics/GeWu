@@ -23,6 +23,7 @@ pub async fn init(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query("CREATE TABLE IF NOT EXISTS workflow_driver_errors (run_id TEXT PRIMARY KEY REFERENCES workflow_runs(run_id),message TEXT NOT NULL)").execute(pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS workflow_definitions(owner TEXT NOT NULL,workflow_id TEXT NOT NULL,head_revision INTEGER NOT NULL,created_ms INTEGER NOT NULL,updated_ms INTEGER NOT NULL,PRIMARY KEY(owner,workflow_id))").execute(pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS workflow_definition_revisions(owner TEXT NOT NULL,workflow_id TEXT NOT NULL,revision INTEGER NOT NULL,parent_revision INTEGER NOT NULL,source_path TEXT NOT NULL,base_dir TEXT NOT NULL,source TEXT NOT NULL,source_digest TEXT NOT NULL,created_ms INTEGER NOT NULL,invocation_json TEXT NOT NULL,PRIMARY KEY(owner,workflow_id,revision))").execute(pool).await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS workflow_definition_preparations(owner TEXT NOT NULL,workflow_id TEXT NOT NULL,revision INTEGER NOT NULL,digest TEXT NOT NULL,content TEXT NOT NULL,PRIMARY KEY(owner,workflow_id,revision),FOREIGN KEY(owner,workflow_id,revision) REFERENCES workflow_definition_revisions(owner,workflow_id,revision))").execute(pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS workflow_run_definitions(run_id TEXT PRIMARY KEY REFERENCES workflow_runs(run_id),owner TEXT NOT NULL,workflow_id TEXT NOT NULL,revision INTEGER NOT NULL)").execute(pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS workflow_notifications(notification_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,session_id TEXT NOT NULL,payload TEXT NOT NULL,created_ms INTEGER NOT NULL,read_ms INTEGER)").execute(pool).await?;
     sqlx::query("CREATE INDEX IF NOT EXISTS workflow_notifications_unread ON workflow_notifications(session_id,read_ms,created_ms)").execute(pool).await?;
@@ -128,6 +129,42 @@ pub async fn apply_definition(
     pool: &SqlitePool,
     draft: &DefinitionRevision,
 ) -> anyhow::Result<u32> {
+    apply_definition_prepared(pool, draft, None).await
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
+pub struct DefinitionPreparation {
+    pub digest: String,
+    pub content: String,
+}
+
+pub async fn preparation(
+    pool: &SqlitePool,
+    owner: &str,
+    id: &str,
+    revision: u32,
+) -> Result<Option<DefinitionPreparation>, sqlx::Error> {
+    sqlx::query_as("SELECT digest,content FROM workflow_definition_preparations WHERE owner=? AND workflow_id=? AND revision=?").bind(owner).bind(id).bind(revision).fetch_optional(pool).await
+}
+
+pub async fn apply_definition_prepared(
+    pool: &SqlitePool,
+    draft: &DefinitionRevision,
+    preparation: Option<&DefinitionPreparation>,
+) -> anyhow::Result<u32> {
+    if let Some(prepared) = preparation {
+        anyhow::ensure!(
+            prepared.content.len() <= 16 * 1024 * 1024,
+            "Preparation exceeds 16 MiB"
+        );
+        let value: serde_json::Value = serde_json::from_str(&prepared.content)?;
+        anyhow::ensure!(
+            value.is_object()
+                && gewu_protocol::expert::canonical_digest(&value)? == prepared.digest,
+            "DIGEST_MISMATCH: invalid preparation content"
+        );
+    }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let head: Option<u32> = sqlx::query_scalar(
         "SELECT head_revision FROM workflow_definitions WHERE owner=? AND workflow_id=?",
@@ -138,6 +175,10 @@ pub async fn apply_definition(
     .await?;
     let repeated: Option<u32>=sqlx::query_scalar("SELECT revision FROM workflow_definition_revisions WHERE owner=? AND workflow_id=? AND parent_revision=? AND source_path=? AND source=?").bind(&draft.owner).bind(&draft.workflow_id).bind(draft.parent_revision).bind(&draft.source_path).bind(&draft.source).fetch_optional(&mut *tx).await?;
     if let Some(revision) = repeated {
+        let digest:Option<String>=sqlx::query_scalar("SELECT digest FROM workflow_definition_preparations WHERE owner=? AND workflow_id=? AND revision=?").bind(&draft.owner).bind(&draft.workflow_id).bind(revision).fetch_optional(&mut *tx).await?;
+        if digest.as_deref() != preparation.map(|p| p.digest.as_str()) {
+            return Err(RevisionConflict(head.unwrap_or(0)).into());
+        }
         return Ok(revision);
     }
     let current = head.unwrap_or(0);
@@ -148,6 +189,9 @@ pub async fn apply_definition(
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("Revision limit exceeded"))?;
     sqlx::query("INSERT INTO workflow_definition_revisions(owner,workflow_id,revision,parent_revision,source_path,base_dir,source,source_digest,created_ms,invocation_json) VALUES(?,?,?,?,?,?,?,?,?,?)").bind(&draft.owner).bind(&draft.workflow_id).bind(revision).bind(current).bind(&draft.source_path).bind(&draft.base_dir).bind(&draft.source).bind(&draft.source_digest).bind(draft.created_ms).bind(&draft.invocation_json).execute(&mut *tx).await?;
+    if let Some(preparation) = preparation {
+        sqlx::query("INSERT INTO workflow_definition_preparations(owner,workflow_id,revision,digest,content) VALUES(?,?,?,?,?)").bind(&draft.owner).bind(&draft.workflow_id).bind(revision).bind(&preparation.digest).bind(&preparation.content).execute(&mut *tx).await?;
+    }
     sqlx::query("INSERT INTO workflow_definitions(owner,workflow_id,head_revision,created_ms,updated_ms) VALUES(?,?,?,?,?) ON CONFLICT(owner,workflow_id) DO UPDATE SET head_revision=excluded.head_revision,updated_ms=excluded.updated_ms").bind(&draft.owner).bind(&draft.workflow_id).bind(revision).bind(draft.created_ms).bind(draft.created_ms).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(revision)

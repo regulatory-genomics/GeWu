@@ -181,7 +181,11 @@ impl ServerState {
             self.settle_task_period(
                 session,
                 &crate::bootstrap::new_session_id(),
-                Some(&ServerMessage::Error { id: None, error }),
+                Some(&ServerMessage::Error {
+                    id: None,
+                    error,
+                    details: None,
+                }),
             )
             .await;
             self.publish_task_state(&session.session_id).await;
@@ -522,6 +526,7 @@ impl ServerState {
             context_limit: parent.context_limit,
             tools,
             tools_unavailable: parent.tools_unavailable.clone(),
+            profile_error: None,
             workspace: parent.workspace.clone(),
             inbox: Arc::new(inbox),
         };

@@ -5,6 +5,148 @@ use tokio::{
     process::{Child, Command},
 };
 
+/// Construct a process inside the host's environment without changing supervision.
+pub fn environment_command(
+    environment: Option<&gewu_core::types::ProcessEnvironment>,
+    scope: Option<&gewu_core::filesystem::FilesystemScope>,
+    program: impl AsRef<std::ffi::OsStr>,
+    work: &std::path::Path,
+) -> anyhow::Result<Command> {
+    anyhow::ensure!(
+        scope.map(|s| s.id()) == environment.map(|e| e.filesystem_scope_id),
+        "Scoped process requires its matching host launch plan; unconfined fallback is forbidden"
+    );
+    if let Some(environment) = environment {
+        let mut command = Command::new(&environment.launcher);
+        #[cfg(target_os = "linux")]
+        let close_sources = {
+            use std::os::fd::AsRawFd;
+            let sources = environment.source_handles.clone();
+            let close = sources
+                .iter()
+                .map(|f| format!("{}<&-", f.as_raw_fd()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            // SAFETY: only async-signal-safe fcntl calls on retained descriptors.
+            unsafe {
+                command.pre_exec(move || {
+                    for file in &sources {
+                        let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFD);
+                        if flags < 0
+                            || libc::fcntl(
+                                file.as_raw_fd(),
+                                libc::F_SETFD,
+                                flags & !libc::FD_CLOEXEC,
+                            ) < 0
+                        {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            format!("exec {close}; exec \"$@\"")
+        };
+        #[cfg(not(target_os = "linux"))]
+        anyhow::bail!("Scoped processes require Linux");
+        #[cfg(target_os = "linux")]
+        command
+            .args(&environment.args)
+            .arg("--chdir")
+            .arg(work)
+            .arg("--")
+            .args(["/bin/bash", "--noprofile", "--norc", "-p", "-c"])
+            .arg(close_sources)
+            .arg("gewu-scope-gate")
+            .arg(program);
+        command.env_clear().envs(&environment.variables);
+        command.current_dir("/");
+        Ok(command)
+    } else {
+        let mut command = Command::new(program);
+        command.current_dir(work);
+        Ok(command)
+    }
+}
+
+/// Compile the same immutable grants used by file tools into a process namespace.
+pub fn scoped_environment(
+    scope: &gewu_core::filesystem::FilesystemScope,
+    network: bool,
+    variables: std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<std::sync::Arc<gewu_core::types::ProcessEnvironment>> {
+    use gewu_core::filesystem::PathAccess;
+    use std::{ffi::OsString, path::Path, sync::Arc};
+    anyhow::ensure!(
+        cfg!(target_os = "linux"),
+        "Scoped processes require Linux bubblewrap"
+    );
+    scope
+        .resolve(Path::new("/"), Path::new("/bin/bash"), PathAccess::Read)
+        .map_err(|e| anyhow::anyhow!("Scoped process bootstrap needs granted /bin/bash: {e}"))?;
+    let mut args: Vec<OsString> = [
+        "--die-with-parent",
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--cap-drop",
+        "ALL",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    if !network {
+        args.push("--unshare-net".into());
+    }
+    let mut source_handles = Vec::new();
+    for (index, grant) in scope.grants().iter().enumerate() {
+        for special in ["/proc", "/dev"] {
+            anyhow::ensure!(
+                !grant.target.starts_with(special)
+                    && !Path::new(special).starts_with(&grant.target)
+                    && !grant.source.starts_with(special),
+                "Filesystem grants cannot expose or replace host proc/dev facilities"
+            );
+        }
+        let file = Arc::new(scope.source_handle(index).try_clone()?);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let source = format!("/proc/self/fd/{}", file.as_raw_fd());
+            args.extend([
+                OsString::from(if grant.access == PathAccess::Read {
+                    "--ro-bind"
+                } else {
+                    "--bind"
+                }),
+                source.into(),
+                grant.target.as_os_str().into(),
+            ]);
+        }
+        source_handles.push(file);
+    }
+    let mut defaults = std::collections::BTreeMap::from([
+        ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
+        ("LANG".into(), "C.UTF-8".into()),
+        ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
+    ]);
+    defaults.extend(variables);
+    Ok(Arc::new(gewu_core::types::ProcessEnvironment {
+        launcher: "/usr/bin/bwrap".into(),
+        args,
+        variables: defaults,
+        filesystem_scope_id: scope.id(),
+        source_handles,
+    }))
+}
+
 #[cfg(not(target_os = "linux"))]
 fn own_group(command: &mut Command) {
     #[cfg(unix)]

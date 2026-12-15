@@ -13,7 +13,7 @@
 //! - hidden files searched while `.git` directories are excluded,
 //! - a file `path` scopes the search to that single file.
 
-use crate::fs_utils::{into_tool_error, resolve_read_path};
+use crate::fs_utils::{context_read_path, into_tool_error};
 use anyhow::Result;
 use async_trait::async_trait;
 use gewu_core::traits::Tool;
@@ -132,9 +132,23 @@ impl Tool for GrepTool {
 
         let search_path_str = input.path.as_deref().unwrap_or(".");
         let working_directory = ctx.active_working_directory(&self.working_directory);
-        let search_path = resolve_read_path(working_directory, search_path_str, ctx.enforcement)
+        let search_path = context_read_path(working_directory, search_path_str, ctx)
             .await
             .map_err(into_tool_error)?;
+        let scope = ctx.filesystem_scope.clone();
+        let display_path = scope
+            .as_ref()
+            .map(|s| {
+                s.resolve(
+                    working_directory,
+                    std::path::Path::new(search_path_str),
+                    gewu_core::filesystem::PathAccess::Read,
+                )
+                .map(|p| p.visible)
+            })
+            .transpose()
+            .map_err(into_tool_error)?
+            .unwrap_or_else(|| search_path.clone());
 
         if input.limit == 0 {
             return Err(into_tool_error(anyhow::anyhow!(
@@ -145,12 +159,55 @@ impl Tool for GrepTool {
         let pattern = input.pattern;
         let pattern_for_task = pattern.clone();
         let limit = input.limit;
+        let invocation = ctx.resource_invocation.clone();
         let (output, total, truncated) = tokio::task::spawn_blocking(move || {
+            if let Some(scope) = scope {
+                let matcher = RegexMatcher::new(&pattern_for_task).map_err(into_tool_error)?;
+                let include = input
+                    .include
+                    .as_deref()
+                    .map(|inc| build_include_override(&display_path, inc))
+                    .transpose()?;
+                let matches = Arc::new(Mutex::new(Vec::new()));
+                crate::scoped_fs::walk(&scope, &display_path, true, |file| {
+                    if include
+                        .as_ref()
+                        .is_some_and(|inc| inc.matched(&file.visible, false).is_ignore())
+                    {
+                        return Ok(true);
+                    }
+                    let sink = MatchSink {
+                        matches: matches.clone(),
+                        path: file.visible.clone(),
+                        limit,
+                    };
+                    SearcherBuilder::new()
+                        .binary_detection(BinaryDetection::quit(b'\x00'))
+                        .build()
+                        .search_reader(
+                            &matcher,
+                            ObservedReader {
+                                file: file.file,
+                                path: file.visible,
+                                invocation: invocation.clone(),
+                            },
+                            sink,
+                        )?;
+                    Ok(!cap_reached(&matches, limit))
+                })
+                .map_err(into_tool_error)?;
+                let mut found = matches
+                    .lock()
+                    .map_err(|_| into_tool_error(anyhow::anyhow!("grep match lock poisoned")))?;
+                found.sort_by(|a, b| a.path.cmp(&b.path).then(a.line_number.cmp(&b.line_number)));
+                return Ok(present_matches(&found, limit));
+            }
             run_search(
                 &pattern_for_task,
                 input.include.as_deref(),
                 &search_path,
                 limit,
+                &display_path,
             )
         })
         .await
@@ -168,6 +225,24 @@ impl Tool for GrepTool {
             truncated,
             output_path: None,
         })
+    }
+}
+
+struct ObservedReader {
+    file: std::fs::File,
+    path: std::path::PathBuf,
+    invocation: Option<Arc<dyn gewu_core::types::ResourceInvocation>>,
+}
+
+impl std::io::Read for ObservedReader {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let count = std::io::Read::read(&mut self.file, bytes)?;
+        if count > 0
+            && let Some(invocation) = &self.invocation
+        {
+            invocation.record(&self.path, gewu_core::types::ResourceAccess::ConfirmedRead);
+        }
+        Ok(count)
     }
 }
 
@@ -244,6 +319,26 @@ fn present_matches(matches: &[Match], limit: usize) -> (String, usize, bool) {
     )
 }
 
+fn display_matches(
+    matches: &mut [Match],
+    source: &std::path::Path,
+    display: &std::path::Path,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    for item in matches {
+        let tail = std::path::Path::new(&item.path)
+            .strip_prefix(source)
+            .map_err(into_tool_error)?;
+        item.path = if tail.as_os_str().is_empty() {
+            display.to_path_buf()
+        } else {
+            display.join(tail)
+        }
+        .to_string_lossy()
+        .into_owned();
+    }
+    Ok(())
+}
+
 /// Runs the parallel walk + search and formats results grouped by file.
 ///
 /// Mirrors opencode v2's ripgrep invocation: hidden files are searched
@@ -255,6 +350,7 @@ fn run_search(
     include: Option<&str>,
     search_path: &std::path::Path,
     limit: usize,
+    display_path: &std::path::Path,
 ) -> Result<(String, usize, bool), Box<dyn Error + Send + Sync>> {
     let matcher = RegexMatcher::new(pattern).map_err(into_tool_error)?;
     let matches = Arc::new(Mutex::new(Vec::new()));
@@ -274,6 +370,7 @@ fn run_search(
             .map_err(|_| into_tool_error(anyhow::anyhow!("grep match lock poisoned")))?;
         let mut sorted = guard.clone();
         sorted.sort_by_key(|m| m.line_number);
+        display_matches(&mut sorted, search_path, display_path)?;
         return Ok(present_matches(&sorted, limit));
     }
 
@@ -330,6 +427,7 @@ fn run_search(
         .lock()
         .map_err(|_| into_tool_error(anyhow::anyhow!("grep match lock poisoned")))?;
     matches_guard.sort_by(|a, b| a.path.cmp(&b.path).then(a.line_number.cmp(&b.line_number)));
+    display_matches(&mut matches_guard, search_path, display_path)?;
 
     Ok(present_matches(&matches_guard, limit))
 }

@@ -127,6 +127,13 @@ the bound set, plus an `unavailable` list naming declared tools the profile coul
 not offer (for example `skill` when no skills are loaded). Asking the same
 session for a different set is rejected rather than silently widening it.
 
+### Domain Experts
+
+Package domain instructions, custom skills and custom tools as a versioned
+Expert. Install once from the **Experts** panel or `gewu expert install`, then
+choose the installed version in the Agent picker or reference it in a Workflow.
+See [Experts](docs/experts.md) for authoring, market configuration and host setup.
+
 ### YAML workflows
 
 Write, review and share agent workflows as readable YAML—or ask the Build agent

@@ -23,6 +23,41 @@ pub fn binding(id: &str) -> BindingRef {
 }
 
 pub fn compile(definition: &WorkflowDefinition) -> Result<GraphPlan, PlanError> {
+    if !definition.definitions.is_empty()
+        || !definition.exports.is_empty()
+        || definition.parameters.is_some()
+        || definition
+            .nodes
+            .iter()
+            .any(|node| node.subgraph.is_some() || node.settle_failure || node.expert.is_some())
+    {
+        return Err(diagnostic(
+            "UNSUPPORTED_SCHEMA",
+            "definition",
+            "Prepare Expert nodes before compiling; nested workflow definitions are not supported by this host",
+        ));
+    }
+    if definition.schema_version == 4
+        || definition.nodes.iter().any(|node| {
+            matches!(
+                node.uses.as_str(),
+                "@basic_agent@1" | "@evaluation@1" | "@script@1"
+            )
+        })
+    {
+        let mut native = definition.clone();
+        if native.schema_version == 4 {
+            native.schema_version = 1;
+        }
+        for node in &mut native.nodes {
+            node.uses = match node.uses.as_str() {
+                "@basic_agent@1" => "@basic_agent".into(),
+                "@evaluation@1" | "@script@1" => "@script".into(),
+                _ => node.uses.clone(),
+            };
+        }
+        return compile(&native);
+    }
     if definition.schema_version != 1 {
         return Err(diagnostic(
             "UNSUPPORTED_VERSION",

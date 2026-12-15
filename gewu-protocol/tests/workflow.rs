@@ -39,3 +39,19 @@ fn workflow_actions_reject_unknown_fields_and_mutating_shortcuts() {
         assert!(serde_json::from_value::<WorkflowAction>(action).is_err());
     }
 }
+
+#[test]
+fn checked_inline_submit_is_additive_and_omitted_digest_preserves_legacy_wire_shape() {
+    let legacy =
+        json!({"action":"submit","run_id":"r","source":"schema_version: 1","base_dir":null});
+    let parsed: WorkflowAction = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+    let mut checked = legacy;
+    checked["expected_package_digest"] = json!("a".repeat(64));
+    let parsed = serde_json::from_value::<WorkflowAction>(checked.clone());
+    assert!(
+        parsed.is_ok(),
+        "Native clients need a checked submission boundary: {parsed:?}"
+    );
+    assert_eq!(serde_json::to_value(parsed.unwrap()).unwrap(), checked);
+}

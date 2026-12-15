@@ -85,6 +85,7 @@ async fn common_operations_keep_checks_read_only_and_page_workspace_owned_runs()
                 "workspace",
                 root.path(),
                 WorkflowAction::Submit {
+                    expected_package_digest: None,
                     run_id: id.into(),
                     source: source.into(),
                     base_dir: None,
@@ -197,6 +198,7 @@ async fn legal_large_workflows_stay_inspectable() {
             "workspace",
             root.path(),
             WorkflowAction::Submit {
+                expected_package_digest: None,
                 run_id: "large".into(),
                 source,
                 base_dir: None,

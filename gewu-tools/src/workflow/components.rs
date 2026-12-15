@@ -20,12 +20,41 @@ pub struct AgentParameters {
     pub tools: Option<Vec<String>>,
     #[serde(default)]
     pub skills: Vec<String>,
-    /// Frozen source bundles staged read-only under `inputs/sources`.
     #[serde(default)]
     pub sources: Vec<String>,
+    #[serde(default)]
+    pub environment: Environment,
 }
+
 fn default_base() -> String {
     "build".into()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalEnvironment {
+    #[default]
+    Local,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Environment {
+    Local(LocalEnvironment),
+    Bound(BoundEnvironment),
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self::Local(LocalEnvironment::Local)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BoundEnvironment {
+    pub binding: String,
+    pub resources: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -35,9 +64,10 @@ pub struct ScriptParameters {
     pub script: String,
     #[serde(default)]
     pub args: Vec<String>,
-    /// Frozen source bundles staged read-only under `inputs/sources`.
     #[serde(default)]
     pub sources: Vec<String>,
+    #[serde(default)]
+    pub environment: Environment,
 }
 
 #[derive(Debug, Serialize)]

@@ -23,6 +23,7 @@ async fn runs_captured_script_with_structured_input_and_keeps_negative_scores() 
             script: "score.py".into(),
             args: vec![],
             sources: vec![],
+            environment: Default::default(),
         },
         root.path(),
     )
@@ -49,6 +50,7 @@ async fn malformed_oversized_and_nonzero_script_output_are_execution_errors() {
                 script: "bad.py".into(),
                 args: vec![],
                 sources: vec![],
+                environment: Default::default(),
             },
             root.path(),
         )
@@ -75,6 +77,7 @@ async fn cancellation_drains_the_script_process_before_returning() {
             script: "wait.py".into(),
             args: vec![],
             sources: vec![],
+            environment: Default::default(),
         },
         root.path(),
     )
@@ -115,6 +118,7 @@ async fn checking_a_fifo_resource_fails_without_waiting_for_a_writer() {
                 script: "script.py".into(),
                 args: vec![],
                 sources: vec![],
+                environment: Default::default(),
             },
             &source_root,
         )

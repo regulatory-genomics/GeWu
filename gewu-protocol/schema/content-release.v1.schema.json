@@ -1,0 +1,119 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "ContentArtifact": {
+      "additionalProperties": false,
+      "properties": {
+        "bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bytes",
+        "sha256",
+        "url"
+      ],
+      "type": "object"
+    },
+    "ContentFileIdentity": {
+      "additionalProperties": false,
+      "properties": {
+        "bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "mode": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bytes",
+        "mode",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "ContentKind": {
+      "enum": [
+        "expert",
+        "skill"
+      ],
+      "type": "string"
+    },
+    "ContentPin": {
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref",
+        "sha256"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "artifact": {
+      "$ref": "#/definitions/ContentArtifact"
+    },
+    "compatibility": true,
+    "dependencies": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/ContentPin"
+      },
+      "type": "array"
+    },
+    "id": {
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/definitions/ContentKind"
+    },
+    "manifest": {
+      "additionalProperties": {
+        "$ref": "#/definitions/ContentFileIdentity"
+      },
+      "type": "object"
+    },
+    "provenance": true,
+    "schema": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "artifact",
+    "compatibility",
+    "id",
+    "kind",
+    "manifest",
+    "provenance",
+    "schema",
+    "version"
+  ],
+  "title": "ContentRelease",
+  "type": "object"
+}

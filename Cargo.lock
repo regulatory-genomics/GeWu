@@ -1172,6 +1172,7 @@ dependencies = [
  "futures",
  "gewu-providers",
  "gewu-tools",
+ "libc",
  "schemars",
  "serde",
  "serde_json",
@@ -1252,6 +1253,8 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2",
+ "url",
 ]
 
 [[package]]
@@ -1304,6 +1307,7 @@ dependencies = [
  "reqwest",
  "ring",
  "schemars",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -1327,6 +1331,7 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "futures-util",
  "gewu-core",
  "gewu-protocol",
  "serde",
@@ -1347,6 +1352,7 @@ dependencies = [
  "futures-util",
  "gewu-core",
  "gewu-graph",
+ "gewu-protocol",
  "glob",
  "grep",
  "html2md",

@@ -13,10 +13,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::Command,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +62,26 @@ pub fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, std::io::Error> 
     if bytes.len() as u64 > limit {
         return Err(std::io::Error::other("Resource exceeds byte limit"));
     }
+    Ok(bytes)
+}
+
+/// Read a bounded window from a file whose whole-file receipt was just verified.
+pub fn read_range(path: &Path, offset: u64, limit: u64) -> Result<Vec<u8>, std::io::Error> {
+    use std::io::{Seek, SeekFrom};
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("Resource is not a regular file"));
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -160,6 +177,16 @@ pub async fn run_script(
     input: &Value,
     context: &NodeContext,
 ) -> Result<Value, NodeError> {
+    run_script_in_environment(script, input, context, None, None).await
+}
+
+pub async fn run_script_in_environment(
+    script: &ResolvedScript,
+    input: &Value,
+    context: &NodeContext,
+    environment: Option<&gewu_core::types::ProcessEnvironment>,
+    scope: Option<&gewu_core::filesystem::FilesystemScope>,
+) -> Result<Value, NodeError> {
     script.verify()?;
     let root = context
         .work_dir
@@ -176,7 +203,8 @@ pub async fn run_script(
             .to_string_lossy()
     ));
     fs::write(&script_path, &script.source).map_err(|e| failure(e.to_string()))?;
-    let mut command = Command::new("/bin/sh");
+    let mut command = crate::process::environment_command(environment, scope, "/bin/sh", root)
+        .map_err(|e| failure(e.to_string()))?;
     command
         .args([
             "-c",

@@ -93,6 +93,10 @@ pub enum ClientMsg {
         tab: u64,
         cursor: Option<i64>,
     },
+    /// Refresh the installed/selectable profile list for a tab.
+    ListProfiles {
+        tab: u64,
+    },
     /// Hide a parent's child list and release its child views.
     CollapseChildren {
         tab: u64,
@@ -123,6 +127,13 @@ pub enum ClientMsg {
         request: u64,
         workflow: gewu_protocol::workflow::WorkflowAction,
     },
+    /// Browse and install Experts through the signed market. Long-running on
+    /// the host (download, verify, prepare), so it answers asynchronously.
+    Expert {
+        tab: u64,
+        request: u64,
+        expert: gewu_protocol::expert::ExpertAction,
+    },
     Plugin {
         tab: u64,
         request: u64,
@@ -136,6 +147,8 @@ pub enum ClientMsg {
     SwitchAgent {
         tab: u64,
         agent: String,
+        #[serde(default)]
+        base: Option<String>,
     },
     /// Switch the tab's LLM model (an `endpoint/model` selector).
     SwitchModel {
@@ -350,6 +363,11 @@ pub enum ServerMsg {
         graph: Option<String>,
         error: Option<String>,
     },
+    Expert {
+        request: u64,
+        result: Option<serde_json::Value>,
+        error: Option<String>,
+    },
     Plugin {
         request: u64,
         result: Option<serde_json::Value>,
@@ -496,6 +514,37 @@ pub enum ServerMsg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expert_browse_round_trips_through_the_panel_op() {
+        let msg = serde_json::from_str::<ClientMsg>(
+            r#"{"op":"expert","tab":3,"request":7,
+                "expert":{"action":"browse","query":"dataset","limit":100}}"#,
+        )
+        .unwrap();
+        match msg {
+            ClientMsg::Expert {
+                tab,
+                request,
+                expert,
+            } => {
+                assert_eq!((tab, request), (3, 7));
+                assert_eq!(
+                    serde_json::to_value(&expert).unwrap()["action"],
+                    serde_json::json!("browse")
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let reply = ServerMsg::Expert {
+            request: 7,
+            result: Some(serde_json::json!({"items":[]})),
+            error: None,
+        };
+        let json = serde_json::to_value(&reply).unwrap();
+        assert_eq!(json["type"], "expert");
+        assert_eq!(json["request"], 7);
+    }
 
     #[test]
     fn open_views_accept_children_with_or_without_a_parent() {
