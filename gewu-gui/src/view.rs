@@ -207,8 +207,7 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
         .profiles
         .iter()
         .filter(|profile| {
-            profile.selectable
-                && profile.source_kind != gewu_protocol::ProfileSourceKind::Builtin
+            profile.selectable && profile.source_kind != gewu_protocol::ProfileSourceKind::Builtin
         })
         .map(|profile| {
             let mut label = profile.label.clone();
@@ -245,13 +244,10 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
         if tab.busy() { " disabled" } else { "" }
     );
     for (reference, label) in &expert_rows {
-        let selected = tab
-            .profile
-            .as_ref()
-            .is_some_and(|active| {
-                active.source_kind != gewu_protocol::ProfileSourceKind::Builtin
-                    && active.reference == *reference
-            });
+        let selected = tab.profile.as_ref().is_some_and(|active| {
+            active.source_kind != gewu_protocol::ProfileSourceKind::Builtin
+                && active.reference == *reference
+        });
         let _ = write!(
             out,
             "<option value=\"{}\"{}>{}</option>",
@@ -3114,7 +3110,10 @@ mod tests {
             initial.contains("data-mode=\"build\" aria-pressed=\"true\""),
             "{initial}"
         );
-        assert!(initial.contains("</svg><select class=\"expert-picker\" data-expert-picker"), "{initial}");
+        assert!(
+            initial.contains("</svg><select class=\"expert-picker\" data-expert-picker"),
+            "{initial}"
+        );
         assert!(initial.contains("</select></label><template data-composer-model>"));
         assert!(initial.contains(">Basic</option>"), "{initial}");
         let tab = ws.tab_mut(id).unwrap();

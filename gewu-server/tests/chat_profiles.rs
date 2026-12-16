@@ -75,7 +75,6 @@ fn builtin_and_config_do_not_accept_expert_bindings() {
     );
 }
 
-
 #[test]
 fn expert_can_be_composed_over_a_different_chat_mode() {
     let temp = tempfile::tempdir().unwrap();
