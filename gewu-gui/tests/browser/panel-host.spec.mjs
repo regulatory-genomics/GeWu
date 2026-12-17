@@ -3,6 +3,34 @@ import {appendFile,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {openPreview,startFixture} from './fixtures.mjs';
 
+test('switching sessions keeps a closed application panel closed', async ({page})=>{
+  const fixture=await startFixture();
+  const showSessions=async()=>{
+    const button=page.getByRole('button',{name:'Open sidebar',exact:true});
+    if(await button.isVisible())await button.click();
+  };
+  try {
+    await page.goto(fixture.url);
+    await expect(page.getByRole('textbox',{name:'Message'})).toBeEnabled();
+    await openPreview(page);
+    await page.locator('.plugin-row').filter({hasText:'Demo adapter'}).getByRole('button',{name:'Open…',exact:true}).click();
+    await expect(page.frameLocator('iframe[title="Demo View"]').getByRole('heading')).toHaveText('GeWu connected');
+    await page.getByRole('button',{name:'Hide files',exact:true}).click();
+    await expect(page.locator('#sidebar')).toBeHidden();
+    await showSessions();
+    const original=await page.locator('[data-session-tab][aria-selected="true"], [data-session-tab]').first().getAttribute('data-session-tab');
+    await page.locator('[data-session-new]').click();
+    await page.locator('[data-new-session-create]').first().click();
+    await expect(page.locator('[data-session-tab]')).toHaveCount(2);
+    await page.locator(`[data-session-tab="${original}"]`).click();
+    await expect(page.locator('iframe[title="Demo View"]')).toHaveCount(1);
+    await expect(page.locator('#sidebar')).toBeHidden();
+    await page.getByRole('button',{name:'Show files',exact:true}).click();
+    await page.getByRole('tab',{name:'PREVIEW'}).click();
+    await expect(page.frameLocator('iframe[title="Demo View"]').getByRole('heading')).toHaveText('GeWu connected');
+  } finally {await fixture.close();}
+});
+
 test('view calls wait without blocking other requests, resolve in bulk and reject unknown methods', async ({page})=>{
   const fixture=await startFixture();
   try {

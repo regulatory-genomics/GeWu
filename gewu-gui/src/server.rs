@@ -2415,7 +2415,7 @@ mod tests {
             match value["type"].as_str().unwrap_or("") {
                 "status" => {
                     if html.contains("class=\"phase waiting\"") && html.contains("Waiting…") {
-                        assert!(!html.contains("Thinking…"), "{html}");
+                        assert!(!html.contains("Busy"), "{html}");
                         waiting = true;
                     } else if waiting && html.contains(">Idle</span>") {
                         back_to_idle = true;

@@ -89,7 +89,7 @@ pub struct Tab {
     /// Background Bash jobs of this tab's session, keyed by job id.
     pub bash_jobs: BTreeMap<String, gewu_protocol::BashJobSummary>,
     /// Active provider retry backoff for this tab's running turn, so the
-    /// status line can count it down instead of showing "Thinking…".
+    /// status line can count it down instead of showing "Busy".
     pub retry_wait: Option<RetryWaitState>,
     /// First block index currently rendered in the transcript window.
     pub transcript_start: usize,

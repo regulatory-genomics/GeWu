@@ -278,6 +278,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize, 
   let tabEpoch = 0;
   let listing = null;
   let instanceEpoch = 0;
+  let restoring = false;
   const panels = new Map();
   const tabs = node('nav');
   tabs.setAttribute('aria-label', 'Application views');
@@ -383,7 +384,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize, 
     return panel;
   }
 
-  async function openView(instance, view, resource, {reveal = true} = {}) {
+  async function openView(instance, view, resource, {reveal = true, automatic = false} = {}) {
     const id = `${instance.id}/${view.id}`;
     const sidebar = view.placement === 'sidebar' && ['webview', 'webapp'].includes(view.kind);
     if (panels.has(id)) { if (reveal && !sidebar) { active = id; render(); } return; }
@@ -416,7 +417,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize, 
       await openView(instance, view, resource, {reveal: active === id});
       render();
     };
-    if (reveal && !sidebar) { active = id; render(); onShow?.(); }
+    if (reveal && !sidebar) { active = id; render(); onShow?.({automatic}); }
     else if (sidebar) render();
     const state = read(savedKey, {});
     try {
@@ -1000,6 +1001,8 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize, 
   /// detaches; it never opens an instance.
   function sync(fresh = false) {
     if (!scope?.session_id || syncing) return syncing;
+    const automatic = restoring;
+    restoring = false;
     const request = requestFor();
     const epoch = tabEpoch;
     const instancesAt = instanceEpoch;
@@ -1042,7 +1045,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize, 
           if (panels.has(`${instance.id}/${view.id}`)) continue;
           // Reattaching a live app must not steal the file or result the user is viewing.
           const reveal = active !== 'changes' && (!panels.has(active) || !!panels.get(active).instanceId);
-          await openView(instance, view, undefined, {reveal});
+          await openView(instance, view, undefined, {reveal, automatic});
         }
         if (tabEpoch !== epoch) return;
         render();
@@ -1378,6 +1381,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize, 
     // The first sync binds the dock to a session: keep the pane the reader
     // already picked (Marketplace/Experts) instead of resetting to Plugins.
     const firstBind = !scope;
+    restoring = Boolean(next.session_id);
     for (const cancel of installWatches) cancel();
     installWatches.clear();
     scope = next;

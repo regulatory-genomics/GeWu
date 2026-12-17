@@ -348,11 +348,11 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
     match (&tab.model.phase, tab.model.status.as_deref()) {
         (Phase::Idle, _) => out.push_str("<span class=\"phase\"><i class=\"dot\"></i>Idle</span>"),
         // A pending `question` form blocks the turn on the user: show it as a
-        // distinct phase instead of "Thinking…".
+        // distinct phase instead of "Busy".
         (Phase::Busy, _) if tab.model.has_pending_question() => {
             out.push_str("<span class=\"phase waiting\"><i class=\"dot\"></i>Waiting…</span>");
         }
-        // A provider retry backoff replaces "Thinking…" with a live countdown
+        // A provider retry backoff replaces "Busy" with a live countdown
         // that the browser ticks down alongside the retry notice.
         (Phase::Busy, _) if retry_remaining.is_some() => {
             let remaining = retry_remaining.unwrap_or_default();
@@ -363,12 +363,12 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
             );
         }
         // A transient status (e.g. compaction) replaces the plain
-        // "Thinking…" so the wait is visible in the browser.
+        // "Busy" so the wait is visible in the browser.
         (Phase::Busy, Some(status)) => {
             let label = if status == "Compacting context…" {
                 "Compacting…".to_string()
             } else {
-                format!("Thinking… {}", escape(status))
+                format!("Busy {}", escape(status))
             };
             let _ = write!(
                 out,
@@ -376,7 +376,7 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
             );
         }
         (Phase::Busy, None) => {
-            out.push_str("<span class=\"phase busy\"><i class=\"dot\"></i>Thinking…</span>");
+            out.push_str("<span class=\"phase busy\"><i class=\"dot\"></i>Busy</span>");
         }
     }
     out.push_str(&render::usage_html(
@@ -2069,14 +2069,14 @@ mod tests {
     }
 
     #[test]
-    fn compacting_status_has_no_thinking_prefix() {
+    fn compacting_status_has_no_busy_prefix() {
         let (mut ws, id) = tab_with_blocks(vec![]);
         let tab = ws.tab_mut(id).unwrap();
         tab.model.phase = Phase::Busy;
         tab.model.status = Some("Compacting context…".into());
         let html = status_html(tab, &[]);
         assert!(html.contains("Compacting…"), "{html}");
-        assert!(!html.contains("Thinking…"), "{html}");
+        assert!(!html.contains("Busy"), "{html}");
     }
 
     #[test]
@@ -3433,16 +3433,16 @@ mod tests {
     }
 
     #[test]
-    fn busy_status_shows_thinking_phase() {
+    fn busy_status_shows_busy_phase() {
         let (mut ws, id) = tab_with_blocks(vec![]);
         ws.tab_mut(id).unwrap().model.submit("go".into());
         let html = status_html(ws.tab(id).unwrap(), &[]);
-        assert!(html.contains("Thinking…"), "{html}");
+        assert!(html.contains("Busy"), "{html}");
         assert!(!html.contains("Esc interrupt"), "{html}");
     }
 
     #[test]
-    fn busy_status_shows_retry_countdown_instead_of_thinking() {
+    fn busy_status_shows_retry_countdown_instead_of_busy() {
         let (mut ws, id) = tab_with_blocks(vec![]);
         let tab = ws.tab_mut(id).unwrap();
         tab.model.submit("go".into());
@@ -3451,17 +3451,17 @@ mod tests {
         assert!(html.contains("class=\"phase busy retry\""), "{html}");
         assert!(html.contains("data-retry-remaining=\"144\""), "{html}");
         assert!(html.contains("Retry in 144s"), "{html}");
-        assert!(!html.contains("Thinking…"), "{html}");
+        assert!(!html.contains("Busy"), "{html}");
     }
 
     #[test]
-    fn expired_retry_falls_back_to_thinking() {
+    fn expired_retry_falls_back_to_busy() {
         let (mut ws, id) = tab_with_blocks(vec![]);
         let tab = ws.tab_mut(id).unwrap();
         tab.model.submit("go".into());
         tab.retry_wait = Some(RetryWaitState::after(std::time::Duration::ZERO));
         let html = status_html(tab, &[]);
-        assert!(html.contains("Thinking…"), "{html}");
+        assert!(html.contains("Busy"), "{html}");
         assert!(!html.contains("data-retry-remaining"), "{html}");
     }
 
@@ -3476,11 +3476,11 @@ mod tests {
         let html = status_html(ws.tab(id).unwrap(), &[]);
         assert!(html.contains("class=\"phase waiting\""), "{html}");
         assert!(html.contains("Waiting…"), "{html}");
-        assert!(!html.contains("Thinking…"), "{html}");
+        assert!(!html.contains("Busy"), "{html}");
     }
 
     #[test]
-    fn answered_or_dismissed_question_restores_the_thinking_phase() {
+    fn answered_or_dismissed_question_restores_the_busy_phase() {
         for state in [
             QuestionState::Answered {
                 request_id: "que_1".into(),
@@ -3496,7 +3496,7 @@ mod tests {
             ws.tab_mut(id).unwrap().model.submit("ask me".into());
             let html = status_html(ws.tab(id).unwrap(), &[]);
             assert!(html.contains("class=\"phase busy\""), "{html}");
-            assert!(html.contains("Thinking…"), "{html}");
+            assert!(html.contains("Busy"), "{html}");
             assert!(!html.contains("Waiting…"), "{html}");
         }
     }

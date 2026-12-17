@@ -169,10 +169,10 @@ The usage figure is anchored to the prompt size the provider reported for the
 last request (the change since is estimated); before any provider report it is
 a purely local estimate and is prefixed with `~`.
 While the agent is blocked on a `question` form the phase reads `Waiting…` in
-amber; answering or dismissing the form restores the usual `Thinking…`.
+amber; answering or dismissing the form restores the usual `Busy`.
 While the provider is backing off after a failed request the phase reads
 `Retry in Ns` in red, counting down with the retry notice; once the request
-restarts it returns to `Thinking…`.
+restarts it returns to `Busy`.
 Models that support reasoning effort get an `effort` picker next to the model
 (`low`, `medium`, `high`, `max`). It starts at the model's configured effort;
 `default` leaves the effort to the provider (no effort is sent), so a

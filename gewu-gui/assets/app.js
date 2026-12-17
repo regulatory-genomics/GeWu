@@ -732,7 +732,8 @@ import {mountChat} from '/chat-ui/chat.js';
       send({op: 'switch_agent', tab, agent: reference, base});
       send({op: 'list_profiles', tab});
     },
-    onShow: () => {
+    onShow: ({automatic = false} = {}) => {
+      if (automatic && el.app.classList.contains("sidebar-collapsed")) return;
       setSidebarOpen(true, false);
       setSidebarTab("preview");
       // An application needs room: at the default Files width its canvas is
@@ -3342,11 +3343,11 @@ import {mountChat} from '/chat-ui/chat.js';
       if (phase) {
         const remaining = Number(phase.dataset.retryRemaining) - 1;
         if (remaining <= 0) {
-          // The wait is over and the request restarts; back to thinking.
+          // The wait is over and the request restarts; back to busy.
           const dot = phase.querySelector(".dot");
           phase.className = "phase busy";
           delete phase.dataset.retryRemaining;
-          phase.replaceChildren(...(dot ? [dot] : []), "Thinking…");
+          phase.replaceChildren(...(dot ? [dot] : []), "Busy");
         } else {
           phase.dataset.retryRemaining = String(remaining);
           const label = phase.querySelector("[data-retry-label]");
