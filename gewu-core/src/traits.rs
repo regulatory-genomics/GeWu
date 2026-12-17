@@ -354,6 +354,39 @@ fn record_response_timing<'a>(
     Box::pin(wrapped)
 }
 
+/// Per-request hints that are not part of the conversation, such as a
+/// prompt-cache key.
+///
+/// The agent builds one for each model request. Providers with explicit
+/// prompt-cache controls read it; providers without them ignore it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProviderRequestContext<'a> {
+    /// Stable identifier of the conversation the request belongs to.
+    /// Providers derive an opaque prompt-cache routing key from it rather
+    /// than sending the session id verbatim.
+    pub session_id: Option<&'a str>,
+    /// Whether reusable prompt prefixes may be marked for provider caching.
+    /// One-off requests (session titles, compaction summaries) leave this off
+    /// because their prompt will not be sent again.
+    pub prompt_cache: bool,
+    /// Whether the request carries request-scoped context injected into a
+    /// message outside stored history (for example live application state).
+    /// Such text can differ between requests, so providers leave message-tail
+    /// cache breakpoints off while keeping static-prefix caching.
+    pub request_scoped_context: bool,
+}
+
+impl<'a> ProviderRequestContext<'a> {
+    /// Context for a cacheable request from `session_id`.
+    pub fn for_session(session_id: &'a str) -> Self {
+        Self {
+            session_id: Some(session_id),
+            prompt_cache: true,
+            request_scoped_context: false,
+        }
+    }
+}
+
 /// Provides access to a language model for generating responses.
 ///
 /// The `LlmProvider` trait abstracts over different LLM backends (OpenAI, Anthropic, etc.).
@@ -362,7 +395,8 @@ fn record_response_timing<'a>(
 /// Message building and message sending are isolated: `build` converts core
 /// messages and tools into the provider's wire request, and `send` delivers it.
 /// `stream_response` is generic across providers: it builds the request, logs
-/// it when a request log is supplied, then sends it.
+/// it when a request log is supplied, then sends it. Per-request hints that are
+/// not part of the conversation arrive through [`ProviderRequestContext`].
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     /// Initializes the provider (optional).
@@ -385,6 +419,20 @@ pub trait LlmProvider: Send + Sync {
         messages: &[Message],
         tools: &[Arc<dyn Tool>],
     ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>>;
+
+    /// Builds the wire request with per-request provider hints.
+    ///
+    /// Defaults to [`Self::build`]; providers with explicit prompt-cache
+    /// controls override this to attach them when `context.prompt_cache` is set.
+    fn build_with_context(
+        &self,
+        messages: &[Message],
+        tools: &[Arc<dyn Tool>],
+        context: &ProviderRequestContext<'_>,
+    ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
+        let _ = context;
+        self.build(messages, tools)
+    }
 
     /// Sends a built wire request and streams the provider's response.
     async fn send<'a>(
@@ -418,7 +466,22 @@ pub trait LlmProvider: Send + Sync {
         BoxStream<'a, Result<ProviderEvent, Box<dyn Error + Send + Sync>>>,
         Box<dyn Error + Send + Sync>,
     > {
-        let request = self.build(messages, tools)?;
+        self.stream_response_with_context(messages, tools, log, &ProviderRequestContext::default())
+            .await
+    }
+
+    /// Like [`Self::stream_response`], with per-request provider hints.
+    async fn stream_response_with_context<'a>(
+        &'a self,
+        messages: &[Message],
+        tools: &[Arc<dyn Tool>],
+        log: Option<&RequestLog>,
+        context: &ProviderRequestContext<'_>,
+    ) -> Result<
+        BoxStream<'a, Result<ProviderEvent, Box<dyn Error + Send + Sync>>>,
+        Box<dyn Error + Send + Sync>,
+    > {
+        let request = self.build_with_context(messages, tools, context)?;
         let request_id = Uuid::new_v4().to_string();
         if let Some(log) = log {
             log_wire_request(log, &request_id, &request);
@@ -538,5 +601,86 @@ impl Memory for Vec<Message> {
 
     async fn replace(&mut self, messages: Vec<Message>) {
         *self = messages;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ContextProbe {
+        seen: Mutex<Option<(Option<String>, bool, bool)>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for ContextProbe {
+        fn build(
+            &self,
+            _messages: &[Message],
+            _tools: &[Arc<dyn Tool>],
+        ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
+            Ok(serde_json::json!({"kind": "plain"}))
+        }
+
+        fn build_with_context(
+            &self,
+            _messages: &[Message],
+            _tools: &[Arc<dyn Tool>],
+            context: &ProviderRequestContext<'_>,
+        ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
+            *self.seen.lock().unwrap() = Some((
+                context.session_id.map(str::to_string),
+                context.prompt_cache,
+                context.request_scoped_context,
+            ));
+            Ok(serde_json::json!({"kind": "contextual"}))
+        }
+
+        async fn send<'a>(
+            &'a self,
+            request: serde_json::Value,
+        ) -> Result<
+            BoxStream<'a, Result<ProviderEvent, Box<dyn Error + Send + Sync>>>,
+            Box<dyn Error + Send + Sync>,
+        > {
+            assert_eq!(request["kind"], "contextual");
+            Ok(
+                futures::stream::empty::<Result<ProviderEvent, Box<dyn Error + Send + Sync>>>()
+                    .boxed(),
+            )
+        }
+
+        async fn list_models(&self) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_response_with_context_forwards_hints_to_build() {
+        let provider = ContextProbe {
+            seen: Mutex::new(None),
+        };
+        let messages: Vec<Message> = Vec::new();
+        let tools: Vec<Arc<dyn Tool>> = Vec::new();
+        let context = ProviderRequestContext {
+            request_scoped_context: true,
+            ..ProviderRequestContext::for_session("session-1")
+        };
+
+        let mut stream = provider
+            .stream_response_with_context(&messages, &tools, None, &context)
+            .await
+            .unwrap();
+        assert!(stream.next().await.is_none());
+        assert_eq!(
+            *provider.seen.lock().unwrap(),
+            Some((Some("session-1".to_string()), true, true))
+        );
+
+        let _ = provider
+            .stream_response(&messages, &tools, None)
+            .await
+            .unwrap();
+        assert_eq!(*provider.seen.lock().unwrap(), Some((None, false, false)));
     }
 }

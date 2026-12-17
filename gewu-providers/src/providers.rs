@@ -22,9 +22,10 @@
 
 use crate::anthropic::{
     AnthropicChunk, AnthropicConfig, AnthropicError, AnthropicMessage, AnthropicStream,
-    AnthropicTool, AssistantMessage as AnthropicAssistantMessage, Client as AnthropicClient,
-    ContentBlock, ContentBlockDeltaChunk, ContentBlockStart, ContentBlockStartChunk, ContentDelta,
-    CreateMessageRequest, MessageStartChunk, SourceBlock, UserMessage,
+    AnthropicTool, AssistantMessage as AnthropicAssistantMessage, CacheControl,
+    Client as AnthropicClient, ContentBlock, ContentBlockDeltaChunk, ContentBlockStart,
+    ContentBlockStartChunk, ContentDelta, CreateMessageRequest, MessageStartChunk, SourceBlock,
+    SystemBlock, SystemContent, UserMessage,
 };
 use crate::openai::{
     AssistantMessage as OpenAIAssistantMessage, ChatCompletionMessageToolCall,
@@ -40,7 +41,7 @@ use crate::openai::{
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use gewu_core::traits::{LlmProvider, StatusSink, Tool};
+use gewu_core::traits::{LlmProvider, ProviderRequestContext, StatusSink, Tool};
 use gewu_core::types::{
     Capabilities, ContentPart, Message, ProviderEvent, ReasoningReplay, TokenUsage,
 };
@@ -908,6 +909,9 @@ pub struct AnthropicProvider {
     retry_max_wait: Duration,
     /// Output token budget sent as `max_tokens` on every request.
     max_tokens: u32,
+    /// Whether requests may carry prompt-cache markers. Cleared for
+    /// Anthropic-compatible endpoints that reject `cache_control`.
+    prompt_cache: bool,
     /// Sink for transient status messages (retry backoff), registered by
     /// the agent layer so frontends can show progress during waits.
     status_sink: Mutex<Option<StatusSink>>,
@@ -941,6 +945,7 @@ impl AnthropicProvider {
             retry_backoff: crate::http::RETRY_BACKOFF,
             retry_max_wait: crate::http::MAX_RETRY_WAIT,
             max_tokens: Self::default_max_tokens_for_model(model),
+            prompt_cache: true,
             reasoning_effort: None,
             status_sink: Mutex::new(None),
         }
@@ -966,6 +971,7 @@ impl AnthropicProvider {
             retry_backoff: crate::http::RETRY_BACKOFF,
             retry_max_wait: crate::http::MAX_RETRY_WAIT,
             max_tokens: Self::default_max_tokens_for_model(model),
+            prompt_cache: true,
             reasoning_effort: None,
             status_sink: Mutex::new(None),
         }
@@ -1005,6 +1011,15 @@ impl AnthropicProvider {
 
     pub fn with_reasoning_effort(mut self, effort: &str) -> Self {
         self.reasoning_effort = Some(effort.to_owned());
+        self
+    }
+
+    /// Enables or disables prompt-cache markers on requests.
+    ///
+    /// Disable for Anthropic-compatible proxies or gateways that reject
+    /// `cache_control` fields.
+    pub fn with_prompt_cache(mut self, enabled: bool) -> Self {
+        self.prompt_cache = enabled;
         self
     }
 
@@ -1049,7 +1064,10 @@ impl AnthropicProvider {
     fn convert_content_part(&self, part: &ContentPart) -> Option<ContentBlock> {
         match part {
             ContentPart::Text { text } | ContentPart::Reminder { text } => {
-                Some(ContentBlock::Text { text: text.clone() })
+                Some(ContentBlock::Text {
+                    text: text.clone(),
+                    cache_control: None,
+                })
             }
             ContentPart::Image { data, mime_type } => Some(ContentBlock::Image {
                 source: SourceBlock {
@@ -1057,12 +1075,15 @@ impl AnthropicProvider {
                     media_type: mime_type.clone(),
                     data: data.clone(),
                 },
+                cache_control: None,
             }),
             ContentPart::Audio { mime_type, .. } => Some(ContentBlock::Text {
                 text: format!("[Audio file: {} - not supported by this model]", mime_type),
+                cache_control: None,
             }),
             ContentPart::Video { mime_type, .. } => Some(ContentBlock::Text {
                 text: format!("[Video file: {} - not supported by this model]", mime_type),
+                cache_control: None,
             }),
             ContentPart::File { data, mime_type } if mime_type == "application/pdf" => {
                 Some(ContentBlock::Document {
@@ -1071,11 +1092,13 @@ impl AnthropicProvider {
                         media_type: mime_type.clone(),
                         data: data.clone(),
                     },
+                    cache_control: None,
                 })
             }
             ContentPart::File { mime_type, .. } if mime_type != "application/pdf" => {
                 Some(ContentBlock::Text {
                     text: format!("[File: {} - not supported by this model]", mime_type),
+                    cache_control: None,
                 })
             }
             ContentPart::File { .. } => None,
@@ -1142,12 +1165,18 @@ impl AnthropicProvider {
                 }
                 let mut blocks: Vec<ContentBlock> = Vec::new();
                 if let Some(text) = reasoning.as_ref().filter(|text| !text.is_empty()) {
-                    blocks.push(ContentBlock::Text { text: text.clone() });
+                    blocks.push(ContentBlock::Text {
+                        text: text.clone(),
+                        cache_control: None,
+                    });
                 }
                 if let Some(text) = content
                     && !text.is_empty()
                 {
-                    blocks.push(ContentBlock::Text { text: text.clone() });
+                    blocks.push(ContentBlock::Text {
+                        text: text.clone(),
+                        cache_control: None,
+                    });
                 }
                 if let Some(calls) = tool_calls {
                     for call in calls {
@@ -1169,6 +1198,7 @@ impl AnthropicProvider {
                             id: call.id.clone(),
                             name: call.function.name.clone(),
                             input,
+                            cache_control: None,
                         });
                     }
                 }
@@ -1194,6 +1224,7 @@ impl AnthropicProvider {
                     tool_use_id: tool_call_id.clone(),
                     content: content.clone(),
                     is_error: None,
+                    cache_control: None,
                 });
                 for part in media {
                     if let Some(block) = self.convert_content_part(part) {
@@ -1219,6 +1250,7 @@ impl AnthropicProvider {
                 name: tool.name().to_string(),
                 description: tool.description().to_string(),
                 input_schema: parameters,
+                cache_control: None,
             });
         }
         Ok(anthropic_tools)
@@ -1229,6 +1261,25 @@ impl AnthropicProvider {
         &self,
         messages: &[Message],
         tools: &[Arc<dyn Tool>],
+    ) -> Result<CreateMessageRequest, Box<dyn Error + Send + Sync>> {
+        self.build_typed_with_cache(messages, tools, false, false)
+    }
+
+    /// Builds the typed request, optionally marking prompt-cache breakpoints.
+    ///
+    /// With caching on, ephemeral breakpoints sit at the end of the static
+    /// prefix (last tool, then system) and at the end of the last two
+    /// messages, so instructions and the growing history are written once and
+    /// read on later requests. `cache_messages` is off when the request
+    /// carries injected request-scoped context, because a cache entry behind
+    /// text that may change between requests would only be rewritten. The
+    /// Messages API allows up to four breakpoints per request.
+    fn build_typed_with_cache(
+        &self,
+        messages: &[Message],
+        tools: &[Arc<dyn Tool>],
+        prompt_cache: bool,
+        cache_messages: bool,
     ) -> Result<CreateMessageRequest, Box<dyn Error + Send + Sync>> {
         let mut anthropic_messages: Vec<AnthropicMessage> = Vec::new();
         let mut system_prompt = String::new();
@@ -1245,7 +1296,15 @@ impl AnthropicProvider {
             }
         }
 
-        let anthropic_tools = self.convert_tools(tools)?;
+        let mut anthropic_tools = self.convert_tools(tools)?;
+        if prompt_cache {
+            if let Some(tool) = anthropic_tools.last_mut() {
+                tool.cache_control = Some(CacheControl::ephemeral());
+            }
+            if cache_messages {
+                mark_message_cache_breakpoints(&mut anthropic_messages);
+            }
+        }
 
         Ok(CreateMessageRequest {
             output_config: self
@@ -1256,8 +1315,14 @@ impl AnthropicProvider {
             messages: anthropic_messages,
             system: if system_prompt.is_empty() {
                 None
+            } else if prompt_cache {
+                Some(SystemContent::Blocks(vec![SystemBlock {
+                    block_type: "text".to_string(),
+                    text: system_prompt,
+                    cache_control: Some(CacheControl::ephemeral()),
+                }]))
             } else {
-                Some(system_prompt)
+                Some(SystemContent::Text(system_prompt))
             },
             tools: if anthropic_tools.is_empty() {
                 None
@@ -1267,6 +1332,41 @@ impl AnthropicProvider {
             stream: true,
             max_tokens: Some(self.max_tokens),
         })
+    }
+}
+
+/// Marks the last cacheable content block of each of the last two messages
+/// that contain one. Two tail breakpoints keep the previous turn's prefix
+/// reachable when a turn appends many blocks (large tool batches), where a
+/// single moving marker can fall outside the cache's lookback window. With
+/// the tool and system breakpoints this stays within the four the Messages
+/// API allows. Thinking blocks are skipped because the API does not accept
+/// the marker on them.
+fn mark_message_cache_breakpoints(messages: &mut [AnthropicMessage]) {
+    let mut remaining = 2;
+    for message in messages.iter_mut().rev() {
+        let blocks = match message {
+            AnthropicMessage::User(user) => &mut user.content,
+            AnthropicMessage::Assistant(assistant) => match assistant.content.as_mut() {
+                Some(blocks) => blocks,
+                None => continue,
+            },
+        };
+        let Some(cache_control) = blocks.iter_mut().rev().find_map(|block| match block {
+            ContentBlock::Text { cache_control, .. }
+            | ContentBlock::Image { cache_control, .. }
+            | ContentBlock::Document { cache_control, .. }
+            | ContentBlock::ToolUse { cache_control, .. }
+            | ContentBlock::ToolResult { cache_control, .. } => Some(cache_control),
+            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => None,
+        }) else {
+            continue;
+        };
+        *cache_control = Some(CacheControl::ephemeral());
+        remaining -= 1;
+        if remaining == 0 {
+            return;
+        }
     }
 }
 
@@ -1604,6 +1704,18 @@ impl LlmProvider for AnthropicProvider {
         serde_json::to_value(&request).map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)
     }
 
+    fn build_with_context(
+        &self,
+        messages: &[Message],
+        tools: &[Arc<dyn Tool>],
+        context: &ProviderRequestContext<'_>,
+    ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
+        let prompt_cache = self.prompt_cache && context.prompt_cache;
+        let cache_messages = prompt_cache && !context.request_scoped_context;
+        let request = self.build_typed_with_cache(messages, tools, prompt_cache, cache_messages)?;
+        serde_json::to_value(&request).map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)
+    }
+
     async fn send<'a>(
         &'a self,
         request: serde_json::Value,
@@ -1926,11 +2038,9 @@ mod tests {
         let AnthropicMessage::User(UserMessage { content }) = &anthropic.messages[0] else {
             panic!("expected a user message");
         };
-        assert!(
-            content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::Text { text } if text == reminder_text))
-        );
+        assert!(content.iter().any(
+            |block| matches!(block, ContentBlock::Text { text, .. } if text == reminder_text)
+        ));
     }
 
     #[test]
@@ -2273,7 +2383,9 @@ mod tests {
         match &converted[0] {
             AnthropicMessage::Assistant(message) => match message.content.as_ref().unwrap().first()
             {
-                Some(ContentBlock::ToolUse { id, name, input }) => {
+                Some(ContentBlock::ToolUse {
+                    id, name, input, ..
+                }) => {
                     assert_eq!(id, "toolu_1");
                     assert_eq!(name, "websearch");
                     assert_eq!(input["query"], "Kai Zhang");
@@ -2303,6 +2415,7 @@ mod tests {
                     tool_use_id,
                     content,
                     is_error,
+                    ..
                 }) => {
                     assert_eq!(tool_use_id, "toolu_1");
                     assert_eq!(content, "Search results");
@@ -2482,6 +2595,141 @@ mod tests {
             wire_tools[1]["input_schema"]["required"],
             serde_json::json!([])
         );
+    }
+
+    fn anthropic_cache_fixture() -> Vec<Message> {
+        vec![
+            Message::System {
+                content: "system prompt".to_string(),
+            },
+            Message::User {
+                content: vec![ContentPart::Text {
+                    text: "first".to_string(),
+                }],
+            },
+            Message::Assistant {
+                content: Some("answer".to_string()),
+                reasoning: None,
+                replay: None,
+                tool_calls: None,
+            },
+            Message::User {
+                content: vec![ContentPart::Text {
+                    text: "second".to_string(),
+                }],
+            },
+        ]
+    }
+
+    #[test]
+    fn anthropic_prompt_cache_marks_tools_system_and_last_two_messages() {
+        let provider = AnthropicProvider::new("test-key", "claude-3-5-sonnet");
+        let messages = anthropic_cache_fixture();
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(MockTool::new("get_weather", "Get weather"))];
+
+        let request = provider
+            .build_with_context(
+                &messages,
+                &tools,
+                &ProviderRequestContext::for_session("session-1"),
+            )
+            .expect("build success");
+
+        assert_eq!(request["system"][0]["type"], "text");
+        assert_eq!(request["system"][0]["text"], "system prompt");
+        assert_eq!(request["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(request["tools"][0]["cache_control"]["type"], "ephemeral");
+
+        let wire_messages = request["messages"].as_array().unwrap();
+        // The last two messages carry tail breakpoints; the earlier message
+        // stays unmarked so the request uses exactly four breakpoints.
+        for message in &wire_messages[1..] {
+            assert_eq!(message["content"][0]["cache_control"]["type"], "ephemeral");
+        }
+        assert!(
+            wire_messages[0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn anthropic_request_scoped_context_skips_message_cache_breakpoints() {
+        let provider = AnthropicProvider::new("test-key", "claude-3-5-sonnet");
+        let messages = anthropic_cache_fixture();
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(MockTool::new("get_weather", "Get weather"))];
+        let context = ProviderRequestContext {
+            request_scoped_context: true,
+            ..ProviderRequestContext::for_session("session-1")
+        };
+
+        let request = provider
+            .build_with_context(&messages, &tools, &context)
+            .expect("build success");
+
+        assert_eq!(request["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(request["tools"][0]["cache_control"]["type"], "ephemeral");
+        for message in request["messages"].as_array().unwrap() {
+            for block in message["content"].as_array().unwrap() {
+                assert!(
+                    block.get("cache_control").is_none(),
+                    "unexpected cache breakpoint: {block}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anthropic_build_without_context_omits_prompt_cache() {
+        let provider = AnthropicProvider::new("test-key", "claude-3-5-sonnet");
+        let messages = vec![
+            Message::System {
+                content: "system prompt".to_string(),
+            },
+            Message::User {
+                content: vec![ContentPart::Text {
+                    text: "hello".to_string(),
+                }],
+            },
+        ];
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(MockTool::new("get_weather", "Get weather"))];
+
+        let request = provider.build(&messages, &tools).expect("build success");
+
+        assert_eq!(request["system"], "system prompt");
+        assert!(request["tools"][0].get("cache_control").is_none());
+        assert!(
+            request["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn anthropic_prompt_cache_disabled_omits_markers_for_session_requests() {
+        let provider =
+            AnthropicProvider::new("test-key", "claude-3-5-sonnet").with_prompt_cache(false);
+        let messages = anthropic_cache_fixture();
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(MockTool::new("get_weather", "Get weather"))];
+
+        let request = provider
+            .build_with_context(
+                &messages,
+                &tools,
+                &ProviderRequestContext::for_session("session-1"),
+            )
+            .expect("build success");
+
+        assert_eq!(request["system"], "system prompt");
+        assert!(request["tools"][0].get("cache_control").is_none());
+        for message in request["messages"].as_array().unwrap() {
+            for block in message["content"].as_array().unwrap() {
+                assert!(
+                    block.get("cache_control").is_none(),
+                    "unexpected cache breakpoint: {block}"
+                );
+            }
+        }
     }
 
     /// A request-log handle over a shared in-memory buffer.

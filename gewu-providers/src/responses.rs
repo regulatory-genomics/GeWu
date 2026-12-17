@@ -2,7 +2,7 @@
 use async_trait::async_trait;
 use futures::{StreamExt, stream::BoxStream};
 use gewu_core::{
-    traits::{LlmProvider, StatusSink, Tool},
+    traits::{LlmProvider, ProviderRequestContext, StatusSink, Tool},
     types::{ContentPart, Message, ProviderEvent, ReasoningReplay, TokenUsage},
 };
 use serde_json::{Value, json};
@@ -117,6 +117,7 @@ pub struct OpenAIProvider {
     max_output_tokens: Option<u32>,
     effort: Option<String>,
     reasoning_summary: bool,
+    prompt_cache: bool,
     backoff: Duration,
     max_wait: Duration,
     status: Mutex<Option<StatusSink>>,
@@ -585,6 +586,53 @@ mod tests {
         });
         assert!(matches!(classify_failure(&permanent), RetryDecision::No));
     }
+
+    #[test]
+    fn prompt_cache_key_is_sent_only_with_a_cache_context() {
+        let provider = OpenAIProvider::new("key", "m");
+        let messages = [Message::User {
+            content: vec![ContentPart::Text {
+                text: "hello".into(),
+            }],
+        }];
+
+        let plain = provider.build(&messages, &[]).unwrap();
+        assert!(plain.get("prompt_cache_key").is_none());
+
+        let session_id = "client-supplied/user@example.com/session-1";
+        let cached = provider
+            .build_with_context(
+                &messages,
+                &[],
+                &ProviderRequestContext::for_session(session_id),
+            )
+            .unwrap();
+        let key = cached["prompt_cache_key"].as_str().unwrap();
+        assert_eq!(key, prompt_cache_key(session_id));
+        assert_eq!(key.len(), 32);
+        assert!(!key.contains("example.com"));
+        assert_ne!(key, prompt_cache_key("another-session"));
+    }
+
+    #[test]
+    fn prompt_cache_opt_out_suppresses_cache_key() {
+        let provider = OpenAIProvider::new("key", "m").with_prompt_cache(false);
+        let messages = [Message::User {
+            content: vec![ContentPart::Text {
+                text: "hello".into(),
+            }],
+        }];
+
+        let request = provider
+            .build_with_context(
+                &messages,
+                &[],
+                &ProviderRequestContext::for_session("session-1"),
+            )
+            .unwrap();
+
+        assert!(request.get("prompt_cache_key").is_none());
+    }
 }
 
 impl OpenAIProvider {
@@ -601,6 +649,7 @@ impl OpenAIProvider {
             max_output_tokens: None,
             effort: None,
             reasoning_summary: true,
+            prompt_cache: true,
             backoff: crate::http::RETRY_BACKOFF,
             max_wait: crate::http::MAX_RETRY_WAIT,
             status: Mutex::new(None),
@@ -621,6 +670,14 @@ impl OpenAIProvider {
     /// Request a visible reasoning summary without overriding model effort.
     pub fn with_reasoning_summary(mut self, enabled: bool) -> Self {
         self.reasoning_summary = enabled;
+        self
+    }
+
+    /// Enables or disables `prompt_cache_key` on requests.
+    ///
+    /// Disable for OpenAI-compatible gateways that reject unknown fields.
+    pub fn with_prompt_cache(mut self, enabled: bool) -> Self {
+        self.prompt_cache = enabled;
         self
     }
 
@@ -680,9 +737,37 @@ fn content(parts: &[ContentPart]) -> Result<Vec<Value>, Failure> {
     })).collect()
 }
 
+/// Derives the opaque, fixed-size key sent as `prompt_cache_key`.
+///
+/// Session ids may be chosen by clients and are not validated for length or
+/// content, so they are never sent verbatim. A truncated SHA-256 is stable
+/// per conversation, reveals nothing about the session id, and stays within
+/// provider field limits.
+fn prompt_cache_key(session_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let digest = Sha256::digest(format!("gewu.prompt-cache.v1:{session_id}").as_bytes());
+    let mut key = String::with_capacity(32);
+    for &byte in &digest[..16] {
+        key.push(HEX[usize::from(byte >> 4)] as char);
+        key.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    key
+}
+
 #[async_trait]
 impl LlmProvider for OpenAIProvider {
     fn build(&self, messages: &[Message], tools: &[Arc<dyn Tool>]) -> Result<Value, Failure> {
+        self.build_with_context(messages, tools, &ProviderRequestContext::default())
+    }
+
+    fn build_with_context(
+        &self,
+        messages: &[Message],
+        tools: &[Arc<dyn Tool>],
+        context: &ProviderRequestContext<'_>,
+    ) -> Result<Value, Failure> {
         let mut input = Vec::new();
         let mut instructions = Vec::new();
         for message in messages {
@@ -786,6 +871,12 @@ impl LlmProvider for OpenAIProvider {
         }
         if !reasoning.is_empty() {
             request["reasoning"] = Value::Object(reasoning);
+        }
+        if self.prompt_cache
+            && context.prompt_cache
+            && let Some(session_id) = context.session_id.filter(|id| !id.is_empty())
+        {
+            request["prompt_cache_key"] = prompt_cache_key(session_id).into();
         }
         Ok(request)
     }

@@ -14,6 +14,10 @@ pub struct ModelConfig {
     pub reasoning_effort: Option<String>,
     /// Request visible reasoning summaries (OpenAI Responses only; default true).
     pub reasoning_summary: Option<bool>,
+    /// Send prompt-cache controls to the endpoint (Anthropic `cache_control`,
+    /// OpenAI `prompt_cache_key`); default true. Set false for proxies or
+    /// gateways that reject these fields.
+    pub prompt_cache: Option<bool>,
     /// Output budget, including reasoning tokens.
     pub max_tokens: Option<u32>,
     /// Context window used by history compaction.
@@ -285,6 +289,15 @@ impl Config {
                     anyhow::ensure!(
                         model.provider == ProviderProfile::Openai,
                         "reasoning_summary is only supported by openai models ({endpoint}/{name})"
+                    );
+                }
+                if model.prompt_cache.is_some() {
+                    anyhow::ensure!(
+                        matches!(
+                            model.provider,
+                            ProviderProfile::Anthropic | ProviderProfile::Openai
+                        ),
+                        "prompt_cache is only supported by anthropic and openai models ({endpoint}/{name})"
                     );
                 }
             }
@@ -594,6 +607,33 @@ mod tests {
         assert_eq!(config.context_limit, Some(131_072));
         let config: ModelConfig = serde_json::from_str(r#"{"provider":"glm"}"#).unwrap();
         assert_eq!(config.context_limit, None);
+    }
+
+    #[test]
+    fn prompt_cache_only_applies_to_anthropic_and_openai_models() {
+        for (provider, expected) in [
+            ("anthropic", true),
+            ("openai", true),
+            ("deepseek", false),
+            ("openai-compatible", false),
+        ] {
+            let config: Config = serde_json::from_value(serde_json::json!({
+                "endpoints": {"relay": {
+                    "base_url": "https://example.com/v1",
+                    "models": {"m": {"provider": provider, "prompt_cache": false}}
+                }}
+            }))
+            .unwrap();
+            assert_eq!(config.validate().is_ok(), expected, "{provider}");
+        }
+        let defaults: Config = serde_json::from_value(serde_json::json!({
+            "endpoints": {"relay": {
+                "base_url": "https://example.com/v1",
+                "models": {"m": {"provider": "anthropic"}}
+            }}
+        }))
+        .unwrap();
+        assert_eq!(defaults.endpoints["relay"].models["m"].prompt_cache, None);
     }
 
     #[test]

@@ -55,7 +55,7 @@ pub use tools::execute_tool_with_panic_recovery;
 
 use crate::filesystem::FilesystemScope;
 use crate::middleware::TruncationService;
-use crate::traits::{LlmProvider, Memory, RequestLog, Tool, ToolRegistry};
+use crate::traits::{LlmProvider, Memory, ProviderRequestContext, RequestLog, Tool, ToolRegistry};
 use crate::types::{
     AgentEvent, ContentPart, Message, PathEnforcement, ProcessEnvironment, ProviderEvent,
     SessionState, TokenUsage, ToolContext, ToolResult,
@@ -561,8 +561,9 @@ impl Agent {
                 // One snapshot per request. It is transient: it never enters
                 // memory, and its metadata is pinned to every tool call the
                 // request produces so an action cannot drift to newer state.
+                let request_scoped_context = !snapshot.text.trim().is_empty();
                 let inference_metadata = snapshot.metadata;
-                if !snapshot.text.trim().is_empty() {
+                if request_scoped_context {
                     attach_inference_context(&mut messages, &snapshot.text);
                 }
                 trace!("LLM request messages: {:?}", messages);
@@ -573,9 +574,14 @@ impl Agent {
                 // or the ask ends; `status_open` prevents a closed channel
                 // from busy-looping the select.
                 let mut status_open = true;
-                let stream_fut = self
-                    .llm
-                    .stream_response(&messages, tools_clone.as_slice(), self.log.as_ref());
+                let mut request_context = ProviderRequestContext::for_session(&self.session_id);
+                request_context.request_scoped_context = request_scoped_context;
+                let stream_fut = self.llm.stream_response_with_context(
+                    &messages,
+                    tools_clone.as_slice(),
+                    self.log.as_ref(),
+                    &request_context,
+                );
                 tokio::pin!(stream_fut);
                 let stream_result: Option<Result<_, _>> = loop {
                     tokio::select! {

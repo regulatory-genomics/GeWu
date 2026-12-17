@@ -285,17 +285,24 @@ pub fn build_provider(
 
     let provider_name = profile.id().to_string();
 
-    let provider = construct_provider(
-        profile,
-        &api_key,
-        &base_url,
-        &model,
+    let tuning = ProviderTuning {
         max_tokens,
-        entry.and_then(|entry| entry.reasoning_effort.as_deref()),
-        entry.and_then(|entry| entry.reasoning_summary),
-    )?;
+        reasoning_effort: entry.and_then(|entry| entry.reasoning_effort.as_deref()),
+        reasoning_summary: entry.and_then(|entry| entry.reasoning_summary),
+        prompt_cache: entry.and_then(|entry| entry.prompt_cache),
+    };
+    let provider = construct_provider(profile, &api_key, &base_url, &model, &tuning)?;
 
     Ok((provider, provider_name, model))
+}
+
+/// Optional per-model overrides applied while constructing a provider.
+#[derive(Clone, Copy, Default)]
+struct ProviderTuning<'a> {
+    max_tokens: Option<u32>,
+    reasoning_effort: Option<&'a str>,
+    reasoning_summary: Option<bool>,
+    prompt_cache: Option<bool>,
 }
 
 /// Construct the provider for one resolved model entry.
@@ -304,10 +311,14 @@ fn construct_provider(
     api_key: &str,
     base_url: &str,
     model: &str,
-    max_tokens: Option<u32>,
-    reasoning_effort: Option<&str>,
-    reasoning_summary: Option<bool>,
+    tuning: &ProviderTuning<'_>,
 ) -> Result<Arc<dyn LlmProvider>> {
+    let ProviderTuning {
+        max_tokens,
+        reasoning_effort,
+        reasoning_summary,
+        prompt_cache,
+    } = *tuning;
     let provider: Arc<dyn LlmProvider> = match profile {
         ProviderProfile::Anthropic => {
             let mut builder = AnthropicProvider::new_with_endpoint(api_key, base_url, model);
@@ -316,6 +327,9 @@ fn construct_provider(
             }
             if let Some(max_tokens) = max_tokens {
                 builder = builder.with_max_tokens(max_tokens);
+            }
+            if let Some(enabled) = prompt_cache {
+                builder = builder.with_prompt_cache(enabled);
             }
             info!(
                 "Anthropic max_tokens: {} (override with `max_tokens` in the config file)",
@@ -351,6 +365,9 @@ fn construct_provider(
             let mut provider = OpenAIProvider::new_with_endpoint(api_key, base_url, model);
             if let Some(enabled) = reasoning_summary {
                 provider = provider.with_reasoning_summary(enabled);
+            }
+            if let Some(enabled) = prompt_cache {
+                provider = provider.with_prompt_cache(enabled);
             }
             if let Some(limit) = max_tokens {
                 provider = provider.with_max_output_tokens(limit)?;
@@ -424,15 +441,13 @@ pub fn build_model_catalog(
                 .reasoning_effort
                 .as_deref()
                 .filter(|effort| *effort != PROVIDER_DEFAULT_EFFORT);
-            match construct_provider(
-                profile,
-                &api_key,
-                &settings.base_url,
-                &label,
-                model_config.max_tokens,
-                configured_effort,
-                model_config.reasoning_summary,
-            ) {
+            let tuning = ProviderTuning {
+                max_tokens: model_config.max_tokens,
+                reasoning_effort: configured_effort,
+                reasoning_summary: model_config.reasoning_summary,
+                prompt_cache: model_config.prompt_cache,
+            };
+            match construct_provider(profile, &api_key, &settings.base_url, &label, &tuning) {
                 Ok(provider) => {
                     let default_effort = configured_effort.map(str::to_string);
                     // OpenAI-family and Anthropic models expose the control
@@ -451,9 +466,10 @@ pub fn build_model_catalog(
                             &api_key,
                             &settings.base_url,
                             &label,
-                            model_config.max_tokens,
-                            None,
-                            model_config.reasoning_summary,
+                            &ProviderTuning {
+                                reasoning_effort: None,
+                                ..tuning
+                            },
                         ) {
                             effort_providers.insert(PROVIDER_DEFAULT_EFFORT.to_string(), provider);
                         }
@@ -463,9 +479,10 @@ pub fn build_model_catalog(
                                 &api_key,
                                 &settings.base_url,
                                 &label,
-                                model_config.max_tokens,
-                                Some(*effort),
-                                model_config.reasoning_summary,
+                                &ProviderTuning {
+                                    reasoning_effort: Some(*effort),
+                                    ..tuning
+                                },
                             ) {
                                 Ok(provider) => {
                                     effort_providers.insert((*effort).to_string(), provider);
@@ -924,9 +941,10 @@ mod tests {
                     "key",
                     "https://example.com/v1",
                     "model",
-                    None,
-                    Some(effort),
-                    None,
+                    &ProviderTuning {
+                        reasoning_effort: Some(effort),
+                        ..ProviderTuning::default()
+                    },
                 )
                 .unwrap();
                 let body = provider.build(&[], &[]).unwrap();
@@ -965,6 +983,53 @@ mod tests {
         }))
         .unwrap();
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn prompt_cache_opt_out_reaches_default_and_catalog_providers() {
+        let messages = [
+            gewu_core::types::Message::System {
+                content: "system".into(),
+            },
+            gewu_core::types::Message::User {
+                content: vec![gewu_core::types::ContentPart::Text { text: "hi".into() }],
+            },
+        ];
+        let assert_disabled = |provider: &dyn LlmProvider, profile: &str| {
+            let context = gewu_core::traits::ProviderRequestContext::for_session("session-1");
+            let payload = provider
+                .build_with_context(&messages, &[], &context)
+                .unwrap();
+            if profile == "anthropic" {
+                assert_eq!(payload["system"], "system");
+            } else {
+                assert!(payload.get("prompt_cache_key").is_none());
+            }
+        };
+
+        for (profile, model_key) in [("anthropic", "claude"), ("openai", "gpt")] {
+            let mut models = serde_json::Map::new();
+            models.insert(
+                model_key.to_string(),
+                serde_json::json!({"provider": profile, "prompt_cache": false}),
+            );
+            let selector = format!("relay/{model_key}");
+            let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+                "model": selector,
+                "endpoints": {"relay": {
+                    "base_url": "https://example.com/v1",
+                    "api_key": "test-key",
+                    "models": models
+                }}
+            }))
+            .unwrap();
+            config.validate().unwrap();
+            let args = CommonArgs::default();
+            let (provider, _, _) = build_provider(&args, &config).unwrap();
+            assert_disabled(provider.as_ref(), profile);
+            let catalog = build_model_catalog(&args, &config);
+            assert_disabled(catalog[&selector].provider.as_ref(), profile);
+        }
     }
 
     #[test]

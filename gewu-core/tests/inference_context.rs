@@ -9,7 +9,9 @@ use std::sync::{
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use gewu_core::traits::{InferenceContext, InferenceContextSource, LlmProvider, Tool};
+use gewu_core::traits::{
+    InferenceContext, InferenceContextSource, LlmProvider, ProviderRequestContext, Tool,
+};
 use gewu_core::types::{AgentEvent, Message, ProviderEvent, ToolContext, ToolResult};
 use schemars::schema::RootSchema;
 use serde_json::{Value, json};
@@ -69,6 +71,7 @@ impl Tool for RefTool {
 /// Calls the tool once, then answers. Records every request's messages.
 struct ScriptedLlm {
     requests: Arc<Mutex<Vec<Vec<Message>>>>,
+    contexts: Arc<Mutex<Vec<(bool, bool, bool)>>>,
     round: AtomicUsize,
 }
 
@@ -81,6 +84,20 @@ impl LlmProvider for ScriptedLlm {
     ) -> Result<Value, Box<dyn Error + Send + Sync>> {
         self.requests.lock().unwrap().push(messages.to_vec());
         Ok(json!({}))
+    }
+
+    fn build_with_context(
+        &self,
+        messages: &[Message],
+        tools: &[Arc<dyn Tool>],
+        context: &ProviderRequestContext<'_>,
+    ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+        self.contexts.lock().unwrap().push((
+            context.session_id.is_some(),
+            context.prompt_cache,
+            context.request_scoped_context,
+        ));
+        self.build(messages, tools)
     }
 
     async fn send<'a>(
@@ -131,9 +148,11 @@ async fn each_request_gets_one_transient_context_and_pinned_metadata() {
     });
     let observed = Arc::new(Mutex::new(Vec::new()));
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let contexts = Arc::new(Mutex::new(Vec::new()));
     let mut agent = gewu_core::Agent::builder()
         .llm(Arc::new(ScriptedLlm {
             requests: requests.clone(),
+            contexts: contexts.clone(),
             round: AtomicUsize::new(0),
         }))
         .with_tools(vec![Arc::new(RefTool {
@@ -174,6 +193,14 @@ async fn each_request_gets_one_transient_context_and_pinned_metadata() {
         }
     }
     assert_eq!(revisions, vec!["revision 0", "revision 1"]);
+
+    // Both requests are cacheable, carry the session, and mark that they
+    // hold injected request-scoped context so message-tail breakpoints stay
+    // off.
+    assert_eq!(
+        contexts.lock().unwrap().as_slice(),
+        &[(true, true, true), (true, true, true)]
+    );
 
     // The tool saw the revision of the request that produced it.
     assert_eq!(
@@ -227,6 +254,7 @@ impl IntoLlm for Vec<ProviderEvent> {
     fn into_llm(self) -> ScriptedLlm {
         ScriptedLlm {
             requests: Arc::new(Mutex::new(Vec::new())),
+            contexts: Arc::new(Mutex::new(Vec::new())),
             round: AtomicUsize::new(0),
         }
     }

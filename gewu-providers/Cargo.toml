@@ -17,6 +17,7 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 async-stream = "0.3.6"
 schemars = "0.8"
+sha2 = "0.10"
 
 [dev-dependencies]
 schemars = "0.8"
