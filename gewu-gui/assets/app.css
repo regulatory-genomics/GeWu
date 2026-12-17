@@ -1292,7 +1292,10 @@ body {
 .composer {
   container-type: inline-size;
   --chat-focus-border: var(--accent-dim);
-  --composer-control: 32px;
+  --composer-control: 28px;
+  --composer-input: 32px;
+  --composer-line: 18px;
+  --composer-control-offset: calc((var(--composer-input) - var(--composer-control)) / 2);
   display: flex;
   align-items: flex-end;
   gap: 6px;
@@ -1361,6 +1364,8 @@ body {
 
 .prompt-glyph {
   align-self: flex-start;
+  padding-block: 0;
+  margin-top: var(--composer-control-offset);
   font-size: 14px;
   line-height: var(--composer-control);
 }
@@ -1370,9 +1375,9 @@ body {
   flex: 1;
   resize: none;
   outline: 0;
-  line-height: 18px;
-  padding: calc((var(--composer-control) - 18px) / 2) 0;
-  min-height: var(--composer-control);
+  line-height: var(--composer-line);
+  padding: calc((var(--composer-input) - var(--composer-line)) / 2) 0;
+  min-height: var(--composer-input);
   max-height: 220px;
 }
 
@@ -1385,6 +1390,11 @@ body {
   color: var(--text-faint);
   font-family: var(--mono);
   font-size: 13px;
+}
+
+.composer > button {
+  align-self: flex-end;
+  margin-bottom: var(--composer-control-offset);
 }
 
 .composer :is(.icon-button, .send) {
