@@ -1195,8 +1195,7 @@ body {
   align-items: center;
   gap: 7px;
   color: var(--text-dim);
-  text-transform: uppercase;
-  letter-spacing: 0.14em;
+  letter-spacing: 0.06em;
   font-size: 10px;
 }
 
@@ -1226,6 +1225,16 @@ body {
   background: var(--accent);
   box-shadow: 0 0 8px var(--accent);
   animation: pulse 1s ease-in-out infinite;
+}
+
+.status .phase.retry {
+  color: var(--error);
+}
+
+.status .phase.retry .dot {
+  background: var(--error);
+  box-shadow: 0 0 8px var(--error);
+  animation: pulse 0.8s ease-in-out infinite;
 }
 
 .status .phase.waiting {

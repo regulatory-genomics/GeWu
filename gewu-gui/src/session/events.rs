@@ -4,7 +4,7 @@ use gewu_client::session::{Block, Phase};
 use gewu_protocol::{AgentEvent, ServerMessage};
 
 use crate::view;
-use crate::workspace::Workspace;
+use crate::workspace::{RetryWaitState, Workspace};
 
 use super::{Conn, STREAM_INTERVAL, ZoomTarget, tool_run_start};
 
@@ -373,7 +373,15 @@ pub(super) fn apply_tab_event(
                 }
             }
             Some(Ok(ServerMessage::Event { event, .. })) => {
-                match serde_json::from_value::<AgentEvent>(event) {
+                let event = serde_json::from_value::<AgentEvent>(event);
+                if !matches!(
+                    &event,
+                    Ok(AgentEvent::Status { .. } | AgentEvent::Retrying { .. })
+                ) && tab.retry_wait.take().is_some()
+                {
+                    effects.status_updated = true;
+                }
+                match event {
                     Ok(AgentEvent::ContentDelta { delta: text }) => {
                         let affected = tab
                             .model
@@ -442,6 +450,10 @@ pub(super) fn apply_tab_event(
                         attempt,
                         delay_secs,
                     }) => {
+                        tab.retry_wait = Some(RetryWaitState::after(
+                            std::time::Duration::from_secs(delay_secs),
+                        ));
+                        effects.status_updated = true;
                         effects.retry_wait = Some(RetryWaitEffect {
                             key: format!("retry:{kind}"),
                             prefix: AgentEvent::retry_prefix(&message),
@@ -596,6 +608,9 @@ pub(super) fn apply_tab_event(
         if effects.terminal {
             effects.pending_applied = tab.pending_selection;
             tab.pending_selection = false;
+            if tab.retry_wait.take().is_some() {
+                effects.status_updated = true;
+            }
             tab.model.finish_ask();
             if effects.recover_prompt {
                 // The interrupt/failure cleared the steering inbox without
@@ -1395,6 +1410,49 @@ mod tests {
         let tab = workspace.tab(tab_id).unwrap();
         assert!(tab.pending_steers.is_empty());
         assert!(!tab.recovery_expected);
+    }
+
+    #[test]
+    fn retry_wait_sets_and_clears_the_status_countdown() {
+        let mut workspace = Workspace::new();
+        let tab_id = workspace.open_blank();
+        workspace.tab_mut(tab_id).unwrap().model.submit("hi".into());
+        let event = |event: serde_json::Value| {
+            Ok(ServerMessage::Event {
+                id: serde_json::Value::Null,
+                request_id: "request".into(),
+                event,
+            })
+        };
+
+        let effects = apply_frame(
+            &mut workspace,
+            tab_id,
+            event(serde_json::json!({
+                "type": "retrying",
+                "kind": "rate-limit",
+                "message": "slow down",
+                "attempt": 1,
+                "delay_secs": 4,
+            })),
+            TabSource::Ask,
+        );
+        assert!(effects.status_updated);
+        assert!(effects.retry_wait.is_some());
+        let tab = workspace.tab(tab_id).unwrap();
+        assert!(
+            tab.retry_wait
+                .is_some_and(|retry| retry.remaining_secs() > 0)
+        );
+
+        let effects = apply_frame(
+            &mut workspace,
+            tab_id,
+            event(serde_json::json!({"type": "content_delta", "delta": "ok"})),
+            TabSource::Ask,
+        );
+        assert!(effects.status_updated);
+        assert!(workspace.tab(tab_id).unwrap().retry_wait.is_none());
     }
 
     #[test]

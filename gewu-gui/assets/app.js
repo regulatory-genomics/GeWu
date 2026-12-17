@@ -1653,6 +1653,7 @@ import {mountChat} from '/chat-ui/chat.js';
     const refocus = document.activeElement === el.jobsChip;
     el.status.replaceChildren(content);
     syncJobsChip();
+    if (el.status.querySelector(".phase[data-retry-remaining]")) startRetryTicker();
     if (refocus && !el.jobsChip.hidden) el.jobsChip.focus();
   }
   el.status.addEventListener("focusout", (event) => {
@@ -3337,7 +3338,23 @@ import {mountChat} from '/chat-ui/chat.js';
           renderRetryWait(entry);
         }
       }
-      if (!el.alerts.querySelector(".alert[data-retry-remaining]")) {
+      const phase = el.status.querySelector(".phase[data-retry-remaining]");
+      if (phase) {
+        const remaining = Number(phase.dataset.retryRemaining) - 1;
+        if (remaining <= 0) {
+          // The wait is over and the request restarts; back to thinking.
+          const dot = phase.querySelector(".dot");
+          phase.className = "phase busy";
+          delete phase.dataset.retryRemaining;
+          phase.replaceChildren(...(dot ? [dot] : []), "Thinking…");
+        } else {
+          phase.dataset.retryRemaining = String(remaining);
+          const label = phase.querySelector("[data-retry-label]");
+          if (label) label.textContent = `Retry in ${remaining}s`;
+        }
+      }
+      if (!el.alerts.querySelector(".alert[data-retry-remaining]") &&
+          !el.status.querySelector(".phase[data-retry-remaining]")) {
         clearInterval(retryTicker);
         retryTicker = null;
       }

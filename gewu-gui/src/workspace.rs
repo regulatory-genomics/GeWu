@@ -88,6 +88,9 @@ pub struct Tab {
     pub workflows: BTreeMap<String, WfSnapshot>,
     /// Background Bash jobs of this tab's session, keyed by job id.
     pub bash_jobs: BTreeMap<String, gewu_protocol::BashJobSummary>,
+    /// Active provider retry backoff for this tab's running turn, so the
+    /// status line can count it down instead of showing "Thinking…".
+    pub retry_wait: Option<RetryWaitState>,
     /// First block index currently rendered in the transcript window.
     pub transcript_start: usize,
     /// Whether the browser is following output at the bottom of the transcript.
@@ -98,6 +101,29 @@ pub struct Tab {
     pub pending_history: bool,
     /// A draft: no conversation yet, so other browsers do not open it.
     pub local: bool,
+}
+
+/// Deadline of a provider retry wait; renders as `Retry in Ns` until it
+/// passes, after which the status line falls back to its normal phase.
+#[derive(Debug, Clone, Copy)]
+pub struct RetryWaitState {
+    until: std::time::Instant,
+}
+
+impl RetryWaitState {
+    pub fn after(delay: std::time::Duration) -> Self {
+        Self {
+            until: std::time::Instant::now() + delay,
+        }
+    }
+
+    /// Whole seconds left, rounded up so the label does not reach zero early.
+    pub fn remaining_secs(&self) -> u64 {
+        let remaining = self
+            .until
+            .saturating_duration_since(std::time::Instant::now());
+        remaining.as_millis().div_ceil(1000) as u64
+    }
 }
 
 /// Storage cursors and public replay for one view, not a second conversation model.
@@ -148,6 +174,7 @@ impl Tab {
             recovered_steer_blocks: Vec::new(),
             workflows: BTreeMap::new(),
             bash_jobs: BTreeMap::new(),
+            retry_wait: None,
             transcript_start: 0,
             follow: true,
             updated_at_ms: now_ms(),

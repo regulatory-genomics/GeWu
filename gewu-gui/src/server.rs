@@ -2414,10 +2414,10 @@ mod tests {
             let html = value["html"].as_str().unwrap_or("");
             match value["type"].as_str().unwrap_or("") {
                 "status" => {
-                    if html.contains("class=\"phase waiting\"") && html.contains("waiting…") {
-                        assert!(!html.contains("thinking…"), "{html}");
+                    if html.contains("class=\"phase waiting\"") && html.contains("Waiting…") {
+                        assert!(!html.contains("Thinking…"), "{html}");
                         waiting = true;
-                    } else if waiting && html.contains(">idle</span>") {
+                    } else if waiting && html.contains(">Idle</span>") {
                         back_to_idle = true;
                     }
                 }

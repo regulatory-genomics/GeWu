@@ -340,20 +340,35 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
              <span class=\"v\">next turn</span></span>",
         );
     }
+    let retry_remaining = tab
+        .retry_wait
+        .as_ref()
+        .map(|retry| retry.remaining_secs())
+        .filter(|remaining| *remaining > 0);
     match (&tab.model.phase, tab.model.status.as_deref()) {
-        (Phase::Idle, _) => out.push_str("<span class=\"phase\"><i class=\"dot\"></i>idle</span>"),
+        (Phase::Idle, _) => out.push_str("<span class=\"phase\"><i class=\"dot\"></i>Idle</span>"),
         // A pending `question` form blocks the turn on the user: show it as a
-        // distinct phase instead of "thinking…".
+        // distinct phase instead of "Thinking…".
         (Phase::Busy, _) if tab.model.has_pending_question() => {
-            out.push_str("<span class=\"phase waiting\"><i class=\"dot\"></i>waiting…</span>");
+            out.push_str("<span class=\"phase waiting\"><i class=\"dot\"></i>Waiting…</span>");
         }
-        // A transient status (e.g. LLM retry backoff) replaces the plain
-        // "thinking…" so a rate-limit wait is visible in the browser.
+        // A provider retry backoff replaces "Thinking…" with a live countdown
+        // that the browser ticks down alongside the retry notice.
+        (Phase::Busy, _) if retry_remaining.is_some() => {
+            let remaining = retry_remaining.unwrap_or_default();
+            let _ = write!(
+                out,
+                "<span class=\"phase busy retry\" data-retry-remaining=\"{remaining}\">\
+                 <i class=\"dot\"></i><span data-retry-label>Retry in {remaining}s</span></span>"
+            );
+        }
+        // A transient status (e.g. compaction) replaces the plain
+        // "Thinking…" so the wait is visible in the browser.
         (Phase::Busy, Some(status)) => {
             let label = if status == "Compacting context…" {
-                "COMPACTING...".to_string()
+                "Compacting…".to_string()
             } else {
-                format!("thinking… {}", escape(status))
+                format!("Thinking… {}", escape(status))
             };
             let _ = write!(
                 out,
@@ -361,7 +376,7 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
             );
         }
         (Phase::Busy, None) => {
-            out.push_str("<span class=\"phase busy\"><i class=\"dot\"></i>thinking…</span>");
+            out.push_str("<span class=\"phase busy\"><i class=\"dot\"></i>Thinking…</span>");
         }
     }
     out.push_str(&render::usage_html(
@@ -1160,7 +1175,7 @@ mod tests {
             assert!(html.contains("data-plugin-result"), "{html}");
         }
     }
-    use crate::workspace::{TRANSCRIPT_WINDOW_BLOCKS, Workspace};
+    use crate::workspace::{RetryWaitState, TRANSCRIPT_WINDOW_BLOCKS, Workspace};
     use gewu_protocol::AgentEvent;
     use gewu_protocol::TokenUsage;
 
@@ -2060,8 +2075,8 @@ mod tests {
         tab.model.phase = Phase::Busy;
         tab.model.status = Some("Compacting context…".into());
         let html = status_html(tab, &[]);
-        assert!(html.contains("COMPACTING..."), "{html}");
-        assert!(!html.contains("thinking…"), "{html}");
+        assert!(html.contains("Compacting…"), "{html}");
+        assert!(!html.contains("Thinking…"), "{html}");
     }
 
     #[test]
@@ -3422,8 +3437,32 @@ mod tests {
         let (mut ws, id) = tab_with_blocks(vec![]);
         ws.tab_mut(id).unwrap().model.submit("go".into());
         let html = status_html(ws.tab(id).unwrap(), &[]);
-        assert!(html.contains("thinking…"), "{html}");
+        assert!(html.contains("Thinking…"), "{html}");
         assert!(!html.contains("Esc interrupt"), "{html}");
+    }
+
+    #[test]
+    fn busy_status_shows_retry_countdown_instead_of_thinking() {
+        let (mut ws, id) = tab_with_blocks(vec![]);
+        let tab = ws.tab_mut(id).unwrap();
+        tab.model.submit("go".into());
+        tab.retry_wait = Some(RetryWaitState::after(std::time::Duration::from_secs(144)));
+        let html = status_html(tab, &[]);
+        assert!(html.contains("class=\"phase busy retry\""), "{html}");
+        assert!(html.contains("data-retry-remaining=\"144\""), "{html}");
+        assert!(html.contains("Retry in 144s"), "{html}");
+        assert!(!html.contains("Thinking…"), "{html}");
+    }
+
+    #[test]
+    fn expired_retry_falls_back_to_thinking() {
+        let (mut ws, id) = tab_with_blocks(vec![]);
+        let tab = ws.tab_mut(id).unwrap();
+        tab.model.submit("go".into());
+        tab.retry_wait = Some(RetryWaitState::after(std::time::Duration::ZERO));
+        let html = status_html(tab, &[]);
+        assert!(html.contains("Thinking…"), "{html}");
+        assert!(!html.contains("data-retry-remaining"), "{html}");
     }
 
     #[test]
@@ -3436,8 +3475,8 @@ mod tests {
         ws.tab_mut(id).unwrap().model.submit("ask me".into());
         let html = status_html(ws.tab(id).unwrap(), &[]);
         assert!(html.contains("class=\"phase waiting\""), "{html}");
-        assert!(html.contains("waiting…"), "{html}");
-        assert!(!html.contains("thinking…"), "{html}");
+        assert!(html.contains("Waiting…"), "{html}");
+        assert!(!html.contains("Thinking…"), "{html}");
     }
 
     #[test]
@@ -3457,8 +3496,8 @@ mod tests {
             ws.tab_mut(id).unwrap().model.submit("ask me".into());
             let html = status_html(ws.tab(id).unwrap(), &[]);
             assert!(html.contains("class=\"phase busy\""), "{html}");
-            assert!(html.contains("thinking…"), "{html}");
-            assert!(!html.contains("waiting…"), "{html}");
+            assert!(html.contains("Thinking…"), "{html}");
+            assert!(!html.contains("Waiting…"), "{html}");
         }
     }
 
@@ -3470,8 +3509,8 @@ mod tests {
         };
         let (ws, id) = tab_with_blocks(vec![question_block(state)]);
         let html = status_html(ws.tab(id).unwrap(), &[]);
-        assert!(html.contains("idle"), "{html}");
-        assert!(!html.contains("waiting…"), "{html}");
+        assert!(html.contains(">Idle</span>"), "{html}");
+        assert!(!html.contains("Waiting…"), "{html}");
     }
 
     #[test]
