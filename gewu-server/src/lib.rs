@@ -13,5 +13,9 @@ pub mod workflows;
 
 pub use bootstrap::Bootstrap;
 pub use config::LoadedConfig;
-pub use registry::{AgentConfig, create_agent, list_agent_names, list_available_agents};
+pub use registry::{
+    AgentConfig, AgentFactoryConfig, ModelCatalog, ProfileInputs, SqliteAgentFactory,
+    agent_profile, create_agent, list_agent_names, list_available_agents, task_tool,
+    workflow_manager,
+};
 pub use server::serve;

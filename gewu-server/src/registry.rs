@@ -179,7 +179,7 @@ impl ToolRegistry for ToolRegistryImpl {
 /// spawning only supplies the per-session pieces. The parent conversation
 /// arrives per call (from the task tool's [`ToolContext`]) so subagent
 /// lineage is recorded without the factory holding any session state.
-struct SqliteAgentFactory {
+pub struct SqliteAgentFactory {
     bash_jobs: Option<Arc<gewu_tools::bash_jobs::BashJobs>>,
     model_catalog: Option<ModelCatalog>,
     provider: Arc<dyn LlmProvider>,
@@ -197,6 +197,26 @@ struct SqliteAgentFactory {
     /// Cached per-profile templates: the expensive tool-registry/prompt
     /// build runs once per profile, spawns clone it.
     templates: Mutex<HashMap<String, AgentTemplate>>,
+}
+
+/// Inputs for constructing a [`SqliteAgentFactory`].
+///
+/// These are the values the server's profile pipeline uses to build agents, so
+/// embedding crates can spawn subagents and workflows through the same
+/// registry path.
+#[derive(Clone)]
+pub struct AgentFactoryConfig {
+    pub bash_jobs: Option<Arc<gewu_tools::bash_jobs::BashJobs>>,
+    pub model_catalog: Option<ModelCatalog>,
+    pub provider: Arc<dyn LlmProvider>,
+    pub pool: SqlitePool,
+    pub skills: Vec<SkillInfo>,
+    pub working_directory: std::path::PathBuf,
+    pub enforcement: PathEnforcement,
+    pub image_limits: ImageLimits,
+    pub context_limit: Option<usize>,
+    pub agents: Arc<BTreeMap<String, AgentEntry>>,
+    pub workflow_progress: Option<tokio::sync::broadcast::Sender<RunProgress>>,
 }
 
 /// How deep `task` calls may nest: a top-level session may spawn subagents,
@@ -297,6 +317,24 @@ fn apply_overrides(
 }
 
 impl SqliteAgentFactory {
+    /// Builds a factory that spawns subagents through this registry.
+    pub fn new(config: AgentFactoryConfig) -> Arc<Self> {
+        Arc::new(Self {
+            bash_jobs: config.bash_jobs,
+            model_catalog: config.model_catalog,
+            provider: config.provider,
+            pool: config.pool,
+            skills: config.skills,
+            working_directory: config.working_directory,
+            enforcement: config.enforcement,
+            image_limits: config.image_limits,
+            context_limit: config.context_limit,
+            agents: config.agents,
+            workflow_progress: config.workflow_progress,
+            templates: Mutex::new(HashMap::new()),
+        })
+    }
+
     /// Shared spawn path for `create` and `create_with`: depth check,
     /// model resolution, session bookkeeping, reminder restore, then
     /// spawning the profile template with `adjust` applied to it.
@@ -453,55 +491,24 @@ impl SqliteAgentFactory {
     }
 }
 
-/// Builds the agent factory shared by the task tool and the workflow
-/// manager: both spawn subagents through the same registry pipeline.
-#[allow(clippy::too_many_arguments)]
-fn agent_factory(
-    model_catalog: Option<ModelCatalog>,
-    provider: Arc<dyn LlmProvider>,
-    pool: SqlitePool,
-    skills: Vec<SkillInfo>,
-    working_directory: std::path::PathBuf,
-    enforcement: PathEnforcement,
-    image_limits: ImageLimits,
-    context_limit: Option<usize>,
-    agents: Arc<BTreeMap<String, AgentEntry>>,
-    workflow_progress: Option<tokio::sync::broadcast::Sender<RunProgress>>,
-) -> Arc<SqliteAgentFactory> {
-    Arc::new(SqliteAgentFactory {
-        bash_jobs: None,
-        model_catalog,
-        provider,
-        pool,
-        skills,
-        working_directory,
-        enforcement,
-        image_limits,
-        context_limit,
-        agents: agents.clone(),
-        workflow_progress,
-        templates: Mutex::new(HashMap::new()),
-    })
-}
-
 pub(crate) async fn create_hosted_task(
     inputs: ProfileInputs<'_>,
     resume: String,
     parent: &str,
 ) -> Result<(Agent, String)> {
-    let mut factory = agent_factory(
-        inputs.model_catalog,
-        inputs.provider,
-        inputs.pool,
-        inputs.skills,
-        inputs.working_directory,
-        inputs.enforcement,
-        inputs.image_limits,
-        inputs.context_limit,
-        inputs.agents,
-        inputs.workflow_progress,
-    );
-    Arc::get_mut(&mut factory).expect("new factory").bash_jobs = inputs.bash_jobs;
+    let factory = SqliteAgentFactory::new(AgentFactoryConfig {
+        bash_jobs: inputs.bash_jobs,
+        model_catalog: inputs.model_catalog,
+        provider: inputs.provider,
+        pool: inputs.pool,
+        skills: inputs.skills,
+        working_directory: inputs.working_directory,
+        enforcement: inputs.enforcement,
+        image_limits: inputs.image_limits,
+        context_limit: inputs.context_limit,
+        agents: inputs.agents,
+        workflow_progress: inputs.workflow_progress,
+    });
     factory
         .spawn_agent(inputs.name, Some(resume), parent, |template| {
             let tools = template
@@ -521,7 +528,7 @@ pub(crate) async fn create_hosted_task(
 /// Every mode advertises the same subagents (built-in and config-defined) so
 /// the tool definition stays mode-independent; `allowlist` restricts which of
 /// them may actually be spawned, with `None` allowing all.
-fn task_tool(
+pub fn task_tool(
     factory: Arc<SqliteAgentFactory>,
     agents: Arc<BTreeMap<String, AgentEntry>>,
     allowlist: Option<&[&str]>,
@@ -547,7 +554,7 @@ fn task_tool(
 /// answers status/cancel for the workflow tools. Agents derive from the
 /// same factory the task tool uses, so delegation stays one level deep
 /// (composed agents never receive `task` or `workflow_*` tools).
-fn workflow_manager(
+pub fn workflow_manager(
     factory: Arc<SqliteAgentFactory>,
     progress: Option<tokio::sync::broadcast::Sender<RunProgress>>,
 ) -> Arc<WorkflowManager> {
@@ -577,18 +584,19 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
     let policy = tool_policy::policy_for(name);
     let mut tools: Vec<Box<dyn Tool>> = match *name {
         "agent" | "build" | "plan" | "general" => {
-            let factory = agent_factory(
-                inputs.model_catalog.clone(),
-                provider.clone(),
-                pool.clone(),
-                skills.clone(),
-                working_directory.clone(),
-                *enforcement,
-                *image_limits,
-                *context_limit,
-                agents.clone(),
-                workflow_progress.clone(),
-            );
+            let factory = SqliteAgentFactory::new(AgentFactoryConfig {
+                bash_jobs: None,
+                model_catalog: inputs.model_catalog.clone(),
+                provider: provider.clone(),
+                pool: pool.clone(),
+                skills: skills.clone(),
+                working_directory: working_directory.clone(),
+                enforcement: *enforcement,
+                image_limits: *image_limits,
+                context_limit: *context_limit,
+                agents: agents.clone(),
+                workflow_progress: workflow_progress.clone(),
+            });
             let workflows = workflow_manager(factory.clone(), workflow_progress.clone());
             vec![
                 Box::new(
@@ -2262,18 +2270,19 @@ mod tests {
             .await
             .unwrap();
         let provider: Arc<dyn LlmProvider> = Arc::new(DummyLlm);
-        let factory = agent_factory(
-            None,
+        let factory = SqliteAgentFactory::new(AgentFactoryConfig {
+            bash_jobs: None,
+            model_catalog: None,
             provider,
             pool,
-            Vec::new(),
-            std::env::current_dir().unwrap(),
-            PathEnforcement::None,
-            ImageLimits::default(),
-            None,
-            Arc::new(BTreeMap::new()),
-            None,
-        );
+            skills: Vec::new(),
+            working_directory: std::env::current_dir().unwrap(),
+            enforcement: PathEnforcement::None,
+            image_limits: ImageLimits::default(),
+            context_limit: None,
+            agents: Arc::new(BTreeMap::new()),
+            workflow_progress: None,
+        });
 
         // A workflow agent derived from build never carries the delegation
         // tools, so delegation stays one level deep.
@@ -2335,18 +2344,19 @@ mod tests {
             .await
             .unwrap();
         let provider: Arc<dyn LlmProvider> = Arc::new(DummyLlm);
-        let factory = agent_factory(
-            None,
+        let factory = SqliteAgentFactory::new(AgentFactoryConfig {
+            bash_jobs: None,
+            model_catalog: None,
             provider,
             pool,
-            Vec::new(),
-            std::env::current_dir().unwrap(),
-            PathEnforcement::None,
-            ImageLimits::default(),
-            None,
-            Arc::new(BTreeMap::new()),
-            None,
-        );
+            skills: Vec::new(),
+            working_directory: std::env::current_dir().unwrap(),
+            enforcement: PathEnforcement::None,
+            image_limits: ImageLimits::default(),
+            context_limit: None,
+            agents: Arc::new(BTreeMap::new()),
+            workflow_progress: None,
+        });
 
         let (agent, _) = factory
             .create_with(
