@@ -1483,6 +1483,67 @@ pub async fn load_session(pool: &SqlitePool, session_id: &str) -> Result<Vec<Sto
         .collect()
 }
 
+pub async fn load_session_page(
+    pool: &SqlitePool,
+    session_id: &str,
+    before_id: Option<i64>,
+    limit: u32,
+) -> Result<(Vec<StoredMessage>, Option<i64>)> {
+    if !memory_table_exists(pool).await? {
+        return Ok((Vec::new(), None));
+    }
+    const BUDGET: usize = 4 * 1024 * 1024;
+    let limit = limit.clamp(1, 100) as usize;
+    let rows = sqlx::query(
+        "SELECT id, length(CAST(content AS BLOB)) FROM memory_messages WHERE session_id = ? AND id < ? ORDER BY id DESC LIMIT ?",
+    )
+    .bind(session_id)
+    .bind(before_id.unwrap_or(i64::MAX))
+    .bind((limit + 1) as i64)
+    .fetch_all(pool)
+    .await?;
+    let mut ids = Vec::new();
+    let mut bytes = 0usize;
+    let mut next_cursor = None;
+    for (index, row) in rows.iter().enumerate() {
+        let id: i64 = row.try_get(0)?;
+        let size = row.try_get::<i64, _>(1)? as usize;
+        if index == limit || (!ids.is_empty() && bytes + size > BUDGET) {
+            next_cursor = ids.last().copied();
+            break;
+        }
+        bytes += size;
+        ids.push(id);
+    }
+    let Some(lowest) = ids.last().copied() else {
+        return Ok((Vec::new(), None));
+    };
+    let rows = sqlx::query(
+        "SELECT id, datetime(created_at, 'unixepoch', 'localtime') AS created_at, content FROM memory_messages WHERE session_id = ? AND id <= ? AND id >= ? ORDER BY id ASC",
+    )
+    .bind(session_id)
+    .bind(ids[0])
+    .bind(lowest)
+    .fetch_all(pool)
+    .await?;
+    let messages = rows
+        .into_iter()
+        .map(|row| {
+            let id: i64 = row.try_get("id")?;
+            let content: String = row.try_get("content")?;
+            Ok(StoredMessage {
+                id,
+                created_at: row
+                    .try_get::<Option<String>, _>("created_at")?
+                    .unwrap_or_else(|| "unknown".into()),
+                message: decode_stored_message(&content)
+                    .with_context(|| format!("Failed to deserialize memory message {}", id))?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((messages, next_cursor))
+}
+
 /// Parses one stored row and scrubs credentials from it.
 ///
 /// Rows written before the redactor existed, by an older binary, or restored

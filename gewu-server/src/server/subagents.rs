@@ -209,9 +209,19 @@ pub(super) async fn snapshot(
             vec![],
         )
     } else {
+        let messages = if live.busy {
+            super::bounded_snapshot_messages(&live.messages)
+        } else {
+            match gewu_storage::load_session_page(&state.bootstrap.pool, session_id, None, 100)
+                .await
+            {
+                Ok((rows, _)) => rows.into_iter().map(|row| row.message).collect(),
+                Err(_) => super::bounded_snapshot_messages(&live.messages),
+            }
+        };
         (
-            live.messages.clone(),
-            live.frames.clone(),
+            messages,
+            super::bounded_snapshot_frames(&live.frames),
             None,
             state.bash_jobs.summaries(session_id),
         )

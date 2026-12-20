@@ -156,6 +156,53 @@ struct LiveView {
 /// memory.
 const MAX_TURN_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SNAPSHOT_MESSAGES: usize = 200;
+
+pub(crate) fn bounded_snapshot_messages(messages: &[Message]) -> Vec<Message> {
+    let mut selected = Vec::new();
+    let mut bytes = 0;
+    for message in messages.iter().rev().take(MAX_SNAPSHOT_MESSAGES) {
+        let size = serde_json::to_vec(message).map_or(MAX_SNAPSHOT_BYTES, |value| value.len());
+        if size > MAX_SNAPSHOT_BYTES {
+            selected.push(Message::Assistant {
+                content: Some(
+                    "[Message omitted from reconnect snapshot; saved history is available.]".into(),
+                ),
+                reasoning: None,
+                replay: None,
+                tool_calls: None,
+            });
+            break;
+        }
+        if !selected.is_empty() && bytes + size > MAX_SNAPSHOT_BYTES {
+            break;
+        }
+        bytes += size;
+        selected.push(message.clone());
+    }
+    selected.reverse();
+    selected
+}
+
+pub(crate) fn bounded_snapshot_frames(frames: &[ServerMessage]) -> Vec<ServerMessage> {
+    let mut selected = Vec::new();
+    let mut bytes = 0;
+    for frame in frames.iter().rev() {
+        let size = serde_json::to_vec(frame).map_or(MAX_SNAPSHOT_BYTES, |value| value.len());
+        if size > MAX_SNAPSHOT_BYTES {
+            continue;
+        }
+        if !selected.is_empty() && bytes + size > MAX_SNAPSHOT_BYTES {
+            break;
+        }
+        bytes += size;
+        selected.push(frame.clone());
+    }
+    selected.reverse();
+    selected
+}
+
 /// How often a running turn is probed for progress.
 const TURN_STALL_PROBE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -370,7 +417,7 @@ async fn publish_idle_snapshot(state: &ServerState, session_id: &str, messages: 
     let seq = live.seq + 1;
     let model = live.model.clone();
     let reasoning_effort = live.reasoning_effort.clone();
-    let messages = live.messages.clone();
+    let messages = bounded_snapshot_messages(&live.messages);
     live.publish(ServerMessage::SessionSnapshot {
         child: None,
         bash_jobs: state.bash_jobs.summaries(session_id),
@@ -3869,13 +3916,41 @@ async fn handle_request(
                     "op 'get_session' requires a 'session_id' string".to_string(),
                 ));
             };
-            let stored = gewu_storage::load_session(&state.bootstrap.pool, &session_id)
-                .await
-                .map_err(|e| RequestError::Failed(e.to_string()))?;
+            let (stored, _) =
+                gewu_storage::load_session_page(&state.bootstrap.pool, &session_id, None, 200)
+                    .await
+                    .map_err(|e| RequestError::Failed(e.to_string()))?;
             Ok(Handled::Reply(ServerMessage::Session {
                 id: request.id,
                 session_id,
+                messages: bounded_snapshot_messages(
+                    &stored
+                        .into_iter()
+                        .map(|stored| stored.message)
+                        .collect::<Vec<_>>(),
+                ),
+            }))
+        }
+
+        Op::GetSessionPage => {
+            let Some(session_id) = request.session_id else {
+                return Err(RequestError::Invalid(
+                    "op 'get_session_page' requires a 'session_id' string".to_string(),
+                ));
+            };
+            let (stored, next_cursor) = gewu_storage::load_session_page(
+                &state.bootstrap.pool,
+                &session_id,
+                request.before_id,
+                request.page_limit.unwrap_or(100),
+            )
+            .await
+            .map_err(|e| RequestError::Failed(e.to_string()))?;
+            Ok(Handled::Reply(ServerMessage::SessionPage {
+                id: request.id,
+                session_id,
                 messages: stored.into_iter().map(|stored| stored.message).collect(),
+                next_cursor,
             }))
         }
 
@@ -4634,7 +4709,7 @@ async fn start_session_turn(
                     let seq = live.seq + 1;
                     let model = live.model.clone();
                     let reasoning_effort = live.reasoning_effort.clone();
-                    let messages = live.messages.clone();
+                    let messages = bounded_snapshot_messages(&live.messages);
                     live.publish(ServerMessage::SessionSnapshot {
                         child: None,
                         bash_jobs: state.bash_jobs.summaries(&session.session_id),
@@ -5089,6 +5164,33 @@ mod tests {
     use std::collections::BTreeMap;
     use std::error::Error;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn reconnect_snapshot_is_bounded_by_bytes_and_messages() {
+        let messages = (0..250)
+            .map(|index| Message::User {
+                content: vec![gewu_core::types::ContentPart::Text {
+                    text: format!("message-{index}"),
+                }],
+            })
+            .collect::<Vec<_>>();
+        let snapshot = bounded_snapshot_messages(&messages);
+        assert!(snapshot.len() <= MAX_SNAPSHOT_MESSAGES);
+        assert!(serde_json::to_vec(&snapshot).unwrap().len() <= MAX_SNAPSHOT_BYTES);
+        assert_eq!(snapshot.last(), messages.last());
+    }
+
+    #[test]
+    fn reconnect_snapshot_replaces_an_oversized_message() {
+        let messages = vec![Message::User {
+            content: vec![gewu_core::types::ContentPart::Text {
+                text: "x".repeat(MAX_SNAPSHOT_BYTES * 2),
+            }],
+        }];
+        let snapshot = bounded_snapshot_messages(&messages);
+        assert_eq!(snapshot.len(), 1);
+        assert!(serde_json::to_vec(&snapshot).unwrap().len() < MAX_SNAPSHOT_BYTES);
+    }
 
     #[cfg(unix)]
     mod bash_completion;

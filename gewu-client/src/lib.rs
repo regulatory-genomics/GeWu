@@ -724,6 +724,8 @@ impl Client {
             id: self.next_correlation_id().into(),
             op: gewu_protocol::Op::Plugin(action),
             session_id: None,
+            before_id: None,
+            page_limit: None,
             agent: None,
             workspace: Some(workspace),
             attachments: Vec::new(),
@@ -839,6 +841,28 @@ impl Client {
         match self.request(request).await? {
             ServerMessage::Session { messages, .. } => Ok(messages),
             other => Err(unexpected(other, "session")),
+        }
+    }
+
+    pub async fn get_session_page(
+        &self,
+        session_id: impl Into<String>,
+        before_id: Option<i64>,
+        limit: u32,
+    ) -> Result<(Vec<Message>, Option<i64>)> {
+        let request = ClientRequest::get_session_page(
+            self.next_correlation_id(),
+            session_id,
+            before_id,
+            limit,
+        );
+        match self.request(request).await? {
+            ServerMessage::SessionPage {
+                messages,
+                next_cursor,
+                ..
+            } => Ok((messages, next_cursor)),
+            other => Err(unexpected(other, "session_page")),
         }
     }
 

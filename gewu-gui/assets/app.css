@@ -415,7 +415,6 @@ body {
   background: var(--bg-panel);
   color: var(--text-dim);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
-  font: 13px/1 var(--mono);
   cursor: pointer;
   transition:
     background 0.15s var(--ease),
@@ -423,6 +422,11 @@ body {
     color 0.15s var(--ease),
     opacity 0.16s var(--ease),
     visibility 0s linear 0s;
+}
+
+.floating-toggle svg {
+  width: 16px;
+  height: 16px;
 }
 
 .floating-toggle:hover {
@@ -2232,8 +2236,13 @@ body {
   background: transparent;
   color: var(--text-faint);
   cursor: pointer;
-  font: 16px var(--mono);
   line-height: 1;
+}
+
+.session-workspace-menu-trigger svg {
+  display: block;
+  width: 16px;
+  height: 16px;
 }
 
 .session-workspace-menu-trigger:hover {
@@ -2386,9 +2395,10 @@ body {
   cursor: pointer;
 }
 .session-compose svg { width: 18px; height: 18px; }
+.session-menu-trigger svg { width: 16px; height: 16px; }
 .session-compose:hover,
 .session-menu-trigger:hover { color: var(--accent); background: var(--accent-soft); }
-.session-menu-trigger { opacity: 0; font: 17px var(--sans); }
+.session-menu-trigger { opacity: 0; }
 .session-row:hover .session-menu-trigger,
 .session-row:focus-within .session-menu-trigger,
 .session-menu-trigger[aria-expanded="true"] { opacity: 1; }
@@ -2496,17 +2506,34 @@ body {
 }
 
 .sidebar-head .sidebar-collapse {
+  display: grid;
+  place-items: center;
+  flex: 0 0 32px;
+  width: 32px;
+  min-height: 32px;
   margin-left: auto;
-  padding: 7px 9px;
+  padding: 0;
+  border-radius: 7px;
   border: 0;
   background: transparent;
   color: var(--text-faint);
-  font: 16px var(--mono);
   cursor: pointer;
+  transition: background 0.12s var(--ease), color 0.12s var(--ease);
 }
 
 .sidebar-head .sidebar-collapse:hover {
+  background: var(--bg-hover);
   color: var(--accent);
+}
+
+.sidebar-head .sidebar-collapse:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sidebar-head .sidebar-collapse svg {
+  width: 17px;
+  height: 17px;
 }
 
 .sidebar-panel[hidden] {

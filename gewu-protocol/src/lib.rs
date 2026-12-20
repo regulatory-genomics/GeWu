@@ -196,6 +196,7 @@ pub enum Op {
     /// Load one persisted session's messages. The session id is carried in
     /// [`ClientRequest::session_id`].
     GetSession,
+    GetSessionPage,
     /// Delete one persisted session's messages. The session id is carried in
     /// [`ClientRequest::session_id`].
     DeleteSession,
@@ -421,6 +422,8 @@ pub struct ClientRequest {
     pub op: Op,
     /// Optional session ID, honored when the connection session is created.
     pub session_id: Option<String>,
+    pub before_id: Option<i64>,
+    pub page_limit: Option<u32>,
     /// Optional agent profile name, honored when the connection session is
     /// created (defaults to `build`).
     pub agent: Option<String>,
@@ -642,6 +645,7 @@ impl Serialize for ClientRequest {
             Op::ListModels => map.serialize_entry("op", "list_models")?,
             Op::ListSessions => map.serialize_entry("op", "list_sessions")?,
             Op::GetSession => map.serialize_entry("op", "get_session")?,
+            Op::GetSessionPage => map.serialize_entry("op", "get_session_page")?,
             Op::DeleteSession => map.serialize_entry("op", "delete_session")?,
             Op::CloseSession => map.serialize_entry("op", "close_session")?,
             Op::Info => map.serialize_entry("op", "info")?,
@@ -650,6 +654,12 @@ impl Serialize for ClientRequest {
         }
         if let Some(session_id) = &self.session_id {
             map.serialize_entry("session_id", session_id)?;
+        }
+        if let Some(before_id) = self.before_id {
+            map.serialize_entry("before_id", &before_id)?;
+        }
+        if let Some(page_limit) = self.page_limit {
+            map.serialize_entry("limit", &page_limit)?;
         }
         if let Some(agent) = &self.agent {
             map.serialize_entry("agent", agent)?;
@@ -759,6 +769,8 @@ impl ClientRequest {
                 tools: None,
             },
             session_id: None,
+            before_id: None,
+            page_limit: None,
             agent: None,
             workspace: None,
             attachments: Vec::new(),
@@ -906,6 +918,8 @@ impl ClientRequest {
             id: id.into(),
             op: Op::ListFiles { path: path.into() },
             session_id: None,
+            before_id: None,
+            page_limit: None,
             agent: None,
             workspace: None,
             attachments: Vec::new(),
@@ -921,6 +935,8 @@ impl ClientRequest {
             id: id.into(),
             op: Op::ReadFile { path: path.into() },
             session_id: None,
+            before_id: None,
+            page_limit: None,
             agent: None,
             workspace: None,
             attachments: Vec::new(),
@@ -946,6 +962,8 @@ impl ClientRequest {
                 content_base64: content_base64.into(),
             },
             session_id: None,
+            before_id: None,
+            page_limit: None,
             agent: None,
             workspace: None,
             attachments: Vec::new(),
@@ -970,6 +988,8 @@ impl ClientRequest {
                 content_base64: content_base64.into(),
             },
             session_id: None,
+            before_id: None,
+            page_limit: None,
             agent: None,
             workspace: None,
             attachments: Vec::new(),
@@ -999,6 +1019,18 @@ impl ClientRequest {
     /// Build a `get_session` request (one stored conversation).
     pub fn get_session(id: impl Into<Value>, session_id: impl Into<String>) -> Self {
         Self::simple(id, Op::GetSession).with_session(session_id)
+    }
+
+    pub fn get_session_page(
+        id: impl Into<Value>,
+        session_id: impl Into<String>,
+        before_id: Option<i64>,
+        limit: u32,
+    ) -> Self {
+        let mut request = Self::simple(id, Op::GetSessionPage).with_session(session_id);
+        request.before_id = before_id;
+        request.page_limit = Some(limit);
+        request
     }
 
     /// Build a `delete_session` request (remove a stored conversation). The
@@ -1038,6 +1070,8 @@ impl ClientRequest {
                 token: token.into(),
             },
             session_id: None,
+            before_id: None,
+            page_limit: None,
             agent: None,
             workspace: None,
             attachments: Vec::new(),
@@ -1053,6 +1087,8 @@ impl ClientRequest {
             id: id.into(),
             op,
             session_id: None,
+            before_id: None,
+            page_limit: None,
             agent: None,
             workspace: None,
             attachments: Vec::new(),
@@ -1493,6 +1529,14 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
             }
             Op::GetSession
         }
+        "get_session_page" => {
+            if obj.get("session_id").and_then(Value::as_str).is_none() {
+                return Err(RequestError::Invalid(
+                    "op 'get_session_page' requires a 'session_id' string".to_string(),
+                ));
+            }
+            Op::GetSessionPage
+        }
         "delete_session" => {
             if obj.get("session_id").and_then(Value::as_str).is_none() {
                 return Err(RequestError::Invalid(
@@ -1602,6 +1646,11 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
         id,
         op,
         session_id,
+        before_id: obj.get("before_id").and_then(Value::as_i64),
+        page_limit: obj
+            .get("limit")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok()),
         agent,
         workspace,
         attachments,
@@ -2188,6 +2237,12 @@ pub enum ServerMessage {
         /// Stored messages, oldest first.
         messages: Vec<Message>,
     },
+    SessionPage {
+        id: Value,
+        session_id: String,
+        messages: Vec<Message>,
+        next_cursor: Option<i64>,
+    },
     /// Reply to a `delete_session` request: the session's messages were
     /// removed from the store.
     Deleted {
@@ -2254,6 +2309,7 @@ impl ServerMessage {
             ServerMessage::Models { .. } => "models",
             ServerMessage::Sessions { .. } => "sessions",
             ServerMessage::Session { .. } => "session",
+            ServerMessage::SessionPage { .. } => "session_page",
             ServerMessage::Deleted { .. } => "deleted",
         }
     }
@@ -2297,6 +2353,7 @@ impl ServerMessage {
             | ServerMessage::Models { id, .. }
             | ServerMessage::Sessions { id, .. }
             | ServerMessage::Session { id, .. }
+            | ServerMessage::SessionPage { id, .. }
             | ServerMessage::Deleted { id, .. } => Some(id),
             ServerMessage::Interrupted { id, .. } | ServerMessage::Error { id, .. } => id.as_ref(),
             ServerMessage::Steered { id, .. } => Some(id),

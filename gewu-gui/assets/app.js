@@ -160,6 +160,8 @@ import {mountChat} from '/chat-ui/chat.js';
     if (!open) setCanvasFocus(false);
     el.app.classList.toggle("sidebar-collapsed", !open);
     el.filesExpand.setAttribute("aria-expanded", String(open));
+    el.filesExpand.setAttribute("aria-label", open ? "Hide files" : "Show files");
+    el.filesExpand.title = open ? "Hide files (Ctrl+B)" : "Show files (Ctrl+B)";
     if (open && !narrowScreen()) setPanelWidth(loadPanelWidth(), false);
     if (!remember) return;
     try {
@@ -309,6 +311,7 @@ import {mountChat} from '/chat-ui/chat.js';
   function setSessionsOpen(open, remember) {
     el.app.classList.toggle("sessions-collapsed", !open);
     el.sessionsExpand.setAttribute("aria-expanded", String(open));
+    el.sessionsExpand.setAttribute("aria-label", open ? "Close sidebar" : "Open sidebar");
     setSessionsWidth(open ? loadSessionsWidth() : 0, false);
     if (!narrowScreen() && !el.app.classList.contains("sidebar-collapsed")
         && !el.app.classList.contains("canvas-focus")) setPanelWidth(loadPanelWidth(), false);

@@ -99,6 +99,8 @@ pub struct Tab {
     pub title: Option<String>,
     pub pending_prompt: Option<String>,
     pub pending_history: bool,
+    pub history_cursor: Option<i64>,
+    pub history_messages: Vec<Message>,
     /// A draft: no conversation yet, so other browsers do not open it.
     pub local: bool,
 }
@@ -181,6 +183,8 @@ impl Tab {
             title: None,
             pending_prompt: None,
             pending_history: false,
+            history_cursor: None,
+            history_messages: Vec::new(),
             local: false,
         }
     }

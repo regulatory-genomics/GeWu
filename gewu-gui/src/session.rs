@@ -1087,13 +1087,18 @@ impl GuiSession {
             return Ok(());
         };
         let loaded = match self.admin_client().await {
-            Ok(admin) => admin.get_session(&session_id).await,
+            Ok(admin) => admin
+                .get_session_page(&session_id, None, 100)
+                .await
+                .map(|(messages, cursor)| (messages, cursor)),
             Err(error) => Err(error),
         };
         let tab = self.workspace.tab_mut(tab_id).expect("known tab");
         tab.pending_prompt = None;
         match loaded {
-            Ok(messages) => {
+            Ok((messages, cursor)) => {
+                tab.history_cursor = cursor;
+                tab.history_messages = messages.clone();
                 tab.model.load_history(&messages);
                 tab.reset_transcript_window();
             }
@@ -2804,6 +2809,28 @@ impl GuiSession {
                 send_msg(sender, &ServerMsg::CloseWorkflowZoom).await?;
             }
             ClientMsg::LoadEarlier { tab } => {
+                if self.workspace.active_id() == tab
+                    && let Some(cursor) = self.workspace.tab(tab).and_then(|tab| tab.history_cursor)
+                {
+                    let session_id = self
+                        .workspace
+                        .tab(tab)
+                        .and_then(|tab| tab.model.session_id.clone())
+                        .expect("paged history has a session");
+                    let page = self
+                        .admin_client()
+                        .await?
+                        .get_session_page(&session_id, Some(cursor), 100)
+                        .await?;
+                    let tab_state = self.workspace.tab_mut(tab).expect("known tab");
+                    tab_state.history_cursor = page.1;
+                    let mut messages = page.0;
+                    messages.append(&mut tab_state.history_messages);
+                    tab_state.history_messages = messages.clone();
+                    tab_state.model.load_history(&messages);
+                    tab_state.reset_transcript_window();
+                    return self.send_transcript(sender).await;
+                }
                 let page = if self.workspace.active_id() == tab {
                     self.workspace
                         .tab_mut(tab)
