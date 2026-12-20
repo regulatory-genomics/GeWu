@@ -95,6 +95,21 @@ pub struct NodeError {
     pub message: String,
     /// Whether repeating the same input could succeed.
     pub retryable: bool,
+    /// Structured stream-interruption details, when the failure came from a
+    /// provider stream. Kept as plain strings so the graph state format stays
+    /// independent of provider crates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interruption: Option<Box<NodeInterruption>>,
+}
+
+/// Machine-readable description of a stream interruption surfaced at a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInterruption {
+    pub phase: String,
+    pub cause: String,
+    pub retryable: bool,
+    pub partial_output: bool,
+    pub continuation: String,
 }
 
 impl NodeError {
@@ -103,7 +118,13 @@ impl NodeError {
             code: code.into(),
             message: message.into(),
             retryable,
+            interruption: None,
         }
+    }
+
+    pub fn with_interruption(mut self, interruption: NodeInterruption) -> Self {
+        self.interruption = Some(Box::new(interruption));
+        self
     }
 }
 

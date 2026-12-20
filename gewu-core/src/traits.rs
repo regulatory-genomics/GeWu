@@ -219,13 +219,26 @@ pub trait RetryClassify {
     fn retry_kind(&self) -> crate::types::RetryKind {
         crate::types::RetryKind::Other
     }
+
+    /// The underlying stream failure category, when one exists.
+    fn stream_cause(&self) -> crate::types::StreamCause {
+        crate::types::StreamCause::Other
+    }
 }
 
 impl RetryClassify for String {}
 
 // The generic retry loops are also exercised with boxed and plain-string
 // test errors; both classify as [`crate::types::RetryKind::Other`].
-impl<T: RetryClassify + ?Sized> RetryClassify for Box<T> {}
+impl<T: RetryClassify + ?Sized> RetryClassify for Box<T> {
+    fn retry_kind(&self) -> crate::types::RetryKind {
+        (**self).retry_kind()
+    }
+
+    fn stream_cause(&self) -> crate::types::StreamCause {
+        (**self).stream_cause()
+    }
+}
 impl RetryClassify for dyn std::error::Error + Send + Sync {}
 
 /// Callback for transient provider status updates (retry backoff).

@@ -89,8 +89,8 @@ pub use channels::{
     NamedBarrierChannel, TopicChannel,
 };
 pub use graph::{
-    CompiledGraph, GraphError, GraphSend, GraphTool, NodeError, NodeResult, StateGraph, StreamMode,
-    StreamOutput, StreamWriter,
+    CompiledGraph, GraphError, GraphSend, GraphTool, NodeError, NodeInterruption, NodeResult,
+    StateGraph, StreamMode, StreamOutput, StreamWriter,
 };
 pub use state::{Append, LastValue, Reducer, State, Sum};
 

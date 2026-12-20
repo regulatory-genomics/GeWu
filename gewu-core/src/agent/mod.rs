@@ -57,8 +57,9 @@ use crate::filesystem::FilesystemScope;
 use crate::middleware::TruncationService;
 use crate::traits::{LlmProvider, Memory, ProviderRequestContext, RequestLog, Tool, ToolRegistry};
 use crate::types::{
-    AgentEvent, ContentPart, Message, PathEnforcement, ProcessEnvironment, ProviderEvent,
-    SessionState, TokenUsage, ToolContext, ToolResult,
+    AgentEvent, ContentPart, ContinuationState, Message, PathEnforcement, ProcessEnvironment,
+    ProviderEvent, SessionState, StreamInterruption, StreamPhase, TokenUsage, ToolContext,
+    ToolResult,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -73,10 +74,32 @@ use tracing::{info, trace, warn};
 use uuid::Uuid;
 
 use self::execution::{
-    DoomLoopDetector, LlmResponseAggregator, TurnDisposition, attach_inference_context,
-    classify_turn, prepare_provider_messages,
+    AggregatedResponse, DoomLoopDetector, LlmResponseAggregator, TurnDisposition,
+    attach_inference_context, classify_turn, merge_continuation, prepare_provider_messages,
 };
 use self::tool_batch::{ToolBatch, ToolExecution};
+
+const CONTINUATION_PROMPT: &str = "Your previous response was interrupted by the provider \
+after partial output. Continue the same response from where it stopped. Do not repeat text \
+already produced, and do not re-run tools that already succeeded.";
+
+/// Keeps the text/reasoning that arrived before a stream was interrupted.
+/// Partial tool calls are deliberately dropped: they were never executed,
+/// and recording them without matching tool results would make the
+/// transcript invalid for strict providers.
+async fn persist_interrupted_partial(memory: &mut dyn Memory, partial: &AggregatedResponse) {
+    if partial.content.is_empty() && partial.reasoning.is_empty() {
+        return;
+    }
+    memory
+        .add_message(Message::Assistant {
+            replay: partial.replay.clone(),
+            content: (!partial.content.is_empty()).then(|| partial.content.clone()),
+            reasoning: (!partial.reasoning.is_empty()).then(|| partial.reasoning.clone()),
+            tool_calls: None,
+        })
+        .await;
+}
 
 /// Session-state key the context meter's anchor is persisted under.
 const PROMPT_MEASUREMENT_KEY: &str = "gewu.session.prompt_measurement";
@@ -550,7 +573,6 @@ impl Agent {
                     yield self.usage_event();
                 }
 
-                let mut aggregator = LlmResponseAggregator::new();
                 // Boundary for the context meter: the provider measures
                 // exactly this prefix. Anything appended later (this
                 // turn's output, tool results) is reported as an estimate.
@@ -574,113 +596,207 @@ impl Agent {
                 // or the ask ends; `status_open` prevents a closed channel
                 // from busy-looping the select.
                 let mut status_open = true;
-                let mut request_context = ProviderRequestContext::for_session(&self.session_id);
-                request_context.request_scoped_context = request_scoped_context;
-                let stream_fut = self.llm.stream_response_with_context(
-                    &messages,
-                    tools_clone.as_slice(),
-                    self.log.as_ref(),
-                    &request_context,
-                );
-                tokio::pin!(stream_fut);
-                let stream_result: Option<Result<_, _>> = loop {
-                    tokio::select! {
-                        result = &mut stream_fut => break Some(result),
-                        notice = status_rx.recv(), if status_open => {
-                            match notice {
-                                Some(notice) => {
-                                    yield AgentEvent::Retrying {
-                                        kind: notice.kind,
-                                        message: notice.message,
-                                        attempt: notice.attempt,
-                                        delay_secs: notice.delay.as_secs(),
-                                    };
-                                }
-                                None => status_open = false,
-                            }
-                        }
+                let mut partial: Option<AggregatedResponse> = None;
+                let mut continuation_attempted = false;
+                let finish_reason: Option<String>;
+                let aggregated;
+                loop {
+                    let mut attempt_messages = messages.clone();
+                    if let Some(prefix) = &partial {
+                        let content = (!prefix.content.is_empty()).then(|| prefix.content.clone());
+                        let reasoning =
+                            (!prefix.reasoning.is_empty()).then(|| prefix.reasoning.clone());
+                        attempt_messages.push(Message::Assistant {
+                            replay: prefix.replay.clone(),
+                            content,
+                            reasoning,
+                            tool_calls: None,
+                        });
+                        attempt_messages.push(Message::User {
+                            content: vec![ContentPart::Text {
+                                text: CONTINUATION_PROMPT.to_string(),
+                            }],
+                        });
                     }
-                };
-                let mut stream = stream_result
-                    .expect("select loop only exits by breaking with a result")
-                    .map_err(|e| anyhow::anyhow!(e))?;
 
-                // The provider's terminal stop reason (e.g. "max_tokens").
-                // The aggregator drops it, so it is captured here before the
-                // event is passed on.
-                let mut finish_reason: Option<String> = None;
-                // Retry backoff also fires while the stream is being polled:
-                // the Responses/Anthropic streams are lazy (the HTTP request
-                // runs on first poll), and mid-stream restarts sleep inside
-                // the stream too. Keep draining the status channel alongside
-                // the events, so a retry wait shows up in the UI instead of
-                // looking like a silent hang. The loop tracks the stream
-                // only: the channel outlives the ask (the sink is replaced
-                // by the next ask), so it never signals closure here.
-                let mut stream_open = true;
-                while stream_open {
-                    let event_result = tokio::select! {
-                        event_result = stream.next(), if stream_open => match event_result {
-                            Some(event_result) => event_result,
-                            None => {
-                                stream_open = false;
-                                continue;
-                            }
-                        },
-                        notice = status_rx.recv(), if status_open => {
-                            match notice {
-                                Some(notice) => {
-                                    yield AgentEvent::Retrying {
-                                        kind: notice.kind,
-                                        message: notice.message,
-                                        attempt: notice.attempt,
-                                        delay_secs: notice.delay.as_secs(),
-                                    };
-                                    continue;
-                                }
-                                None => {
-                                    status_open = false;
-                                    continue;
+                    let session_id = self.session_id.clone();
+                    let mut request_context = ProviderRequestContext::for_session(&session_id);
+                    request_context.request_scoped_context = request_scoped_context;
+                    let stream_fut = self.llm.stream_response_with_context(
+                        &attempt_messages,
+                        tools_clone.as_slice(),
+                        self.log.as_ref(),
+                        &request_context,
+                    );
+                    tokio::pin!(stream_fut);
+                    let stream_result: Option<Result<_, _>> = loop {
+                        tokio::select! {
+                            result = &mut stream_fut => break Some(result),
+                            notice = status_rx.recv(), if status_open => {
+                                match notice {
+                                    Some(notice) => {
+                                        yield AgentEvent::Retrying {
+                                            kind: notice.kind,
+                                            message: notice.message,
+                                            attempt: notice.attempt,
+                                            delay_secs: notice.delay.as_secs(),
+                                        };
+                                    }
+                                    None => status_open = false,
                                 }
                             }
                         }
                     };
-                    let event = event_result.map_err(|e| anyhow::anyhow!(e))?;
-                    match &event {
-                        ProviderEvent::Finish { reason } => finish_reason = reason.clone(),
-                        ProviderEvent::Usage { usage } => {
-                            self.provider_usage.add(usage);
-                            // Anchor the context meter to this prompt and
-                            // persist it. The writes borrow only the state
-                            // handle: the provider stream still holds a
-                            // borrow of `self.llm` for the whole turn.
-                            let measurement = PromptMeasurement {
-                                usage: *usage,
-                                message_count: memory_len_at_request,
-                                inference_tokens: request_inference_tokens,
-                            };
-                            self.last_request = Some(measurement);
-                            let session_state = self.session_state.clone();
-                            let session_id = self.session_id.clone();
-                            if let Err(error) = session_state
-                                .write(
-                                    &session_id,
-                                    PROMPT_MEASUREMENT_KEY,
-                                    &Some(measurement),
-                                )
-                                .await
-                            {
-                                warn!("Failed to persist the context measurement: {error}");
+                    let mut stream = match stream_result
+                        .expect("select loop only exits by breaking with a result")
+                    {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            let had_partial = partial.is_some();
+                            if let Some(prefix) = partial.take() {
+                                persist_interrupted_partial(&mut *self.memory, &prefix).await;
                             }
+                            if let Some(mut interruption) = error
+                                .downcast_ref::<StreamInterruption>()
+                                .cloned()
+                            {
+                                if had_partial {
+                                    interruption.continuation = ContinuationState::Exhausted;
+                                }
+                                Err::<(), anyhow::Error>(anyhow::Error::new(interruption))?;
+                                unreachable!();
+                            }
+                            Err::<(), anyhow::Error>(anyhow::anyhow!(error))?;
+                            unreachable!();
                         }
-                        _ => {}
-                    }
-                    if let Some(agent_event) = aggregator.process_event(event) {
-                        yield agent_event;
-                    }
-                }
+                    };
 
-                let aggregated = aggregator.take_parts();
+                    let mut attempt_aggregator = LlmResponseAggregator::new();
+                    let mut attempt_finish_reason: Option<String> = None;
+                    let mut interrupted: Option<Box<dyn Error + Send + Sync>> = None;
+                    // Retry backoff also fires while the stream is being polled:
+                    // the Responses/Anthropic streams are lazy (the HTTP request
+                    // runs on first poll), and mid-stream restarts sleep inside
+                    // the stream too. Keep draining the status channel alongside
+                    // the events, so a retry wait shows up in the UI instead of
+                    // looking like a silent hang. The loop tracks the stream
+                    // only: the channel outlives the ask (the sink is replaced
+                    // by the next ask), so it never signals closure here.
+                    let mut stream_open = true;
+                    while stream_open {
+                        let event_result = tokio::select! {
+                            event_result = stream.next(), if stream_open => match event_result {
+                                Some(event_result) => event_result,
+                                None => {
+                                    stream_open = false;
+                                    continue;
+                                }
+                            },
+                            notice = status_rx.recv(), if status_open => {
+                                match notice {
+                                    Some(notice) => {
+                                        yield AgentEvent::Retrying {
+                                            kind: notice.kind,
+                                            message: notice.message,
+                                            attempt: notice.attempt,
+                                            delay_secs: notice.delay.as_secs(),
+                                        };
+                                        continue;
+                                    }
+                                    None => {
+                                        status_open = false;
+                                        continue;
+                                    }
+                                }
+                            }
+                        };
+                        let event = match event_result {
+                            Ok(event) => event,
+                            Err(error) => {
+                                interrupted = Some(error);
+                                break;
+                            }
+                        };
+                        match &event {
+                            ProviderEvent::Finish { reason } => {
+                                attempt_finish_reason = reason.clone()
+                            }
+                            ProviderEvent::Usage { usage } => {
+                                self.provider_usage.add(usage);
+                                // Anchor the context meter to this prompt and
+                                // persist it. The writes borrow only the state
+                                // handle: the provider stream still holds a
+                                // borrow of `self.llm` for the whole turn.
+                                let measurement = PromptMeasurement {
+                                    usage: *usage,
+                                    message_count: memory_len_at_request,
+                                    inference_tokens: request_inference_tokens,
+                                };
+                                self.last_request = Some(measurement);
+                                let session_state = self.session_state.clone();
+                                let session_id = self.session_id.clone();
+                                if let Err(error) = session_state
+                                    .write(
+                                        &session_id,
+                                        PROMPT_MEASUREMENT_KEY,
+                                        &Some(measurement),
+                                    )
+                                    .await
+                                {
+                                    warn!("Failed to persist the context measurement: {error}");
+                                }
+                            }
+                            _ => {}
+                        }
+                        if let Some(agent_event) = attempt_aggregator.process_event(event) {
+                            yield agent_event;
+                        }
+                    }
+                    drop(stream);
+
+                    let parts = attempt_aggregator.take_parts();
+                    let combined = merge_continuation(partial.take(), parts);
+                    if let Some(error) = interrupted {
+                        if let Some(mut interruption) =
+                            error.downcast_ref::<StreamInterruption>().cloned()
+                        {
+                            let tool_partial = combined.saw_tool_call
+                                || !combined.tool_calls.is_empty();
+                            if interruption.phase == StreamPhase::AfterOutput
+                                && !tool_partial
+                                && !continuation_attempted
+                            {
+                                continuation_attempted = true;
+                                yield AgentEvent::Status {
+                                    message: "Provider stream interrupted after partial output; \
+                                              continuing the response once."
+                                        .to_string(),
+                                };
+                                partial = Some(combined);
+                                continue;
+                            }
+                            interruption.continuation = if tool_partial {
+                                ContinuationState::Unsupported
+                            } else if continuation_attempted {
+                                ContinuationState::Exhausted
+                            } else {
+                                ContinuationState::NotAttempted
+                            };
+                            if tool_partial {
+                                interruption.retryable = false;
+                            }
+                            persist_interrupted_partial(&mut *self.memory, &combined).await;
+                            Err::<(), anyhow::Error>(anyhow::Error::new(interruption))?;
+                            unreachable!();
+                        }
+                        persist_interrupted_partial(&mut *self.memory, &combined).await;
+                        Err::<(), anyhow::Error>(anyhow::anyhow!(error))?;
+                        unreachable!();
+                    }
+                    finish_reason = attempt_finish_reason;
+                    aggregated = combined;
+                    break;
+                }
                 let content = aggregated.content;
                 let reasoning = aggregated.reasoning;
                 let tool_calls = aggregated.tool_calls;
@@ -1462,6 +1578,9 @@ mod tests {
         status_sink: std::sync::Mutex<Option<crate::traits::StatusSink>>,
         /// When set, the stream yields one event then a mid-stream error.
         fail_stream: bool,
+        /// Per-attempt terminal stream interruption, appended after the
+        /// response's normal events.
+        interruptions: std::sync::Mutex<Vec<Option<StreamInterruption>>>,
         /// Every request `build` produced, for wire-shape assertions.
         captured_requests: std::sync::Mutex<Vec<Value>>,
     }
@@ -1475,8 +1594,14 @@ mod tests {
                 stream_status: None,
                 status_sink: std::sync::Mutex::new(None),
                 fail_stream: false,
+                interruptions: std::sync::Mutex::new(Vec::new()),
                 captured_requests: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        fn with_interruptions(mut self, interruptions: Vec<Option<StreamInterruption>>) -> Self {
+            self.interruptions = std::sync::Mutex::new(interruptions);
+            self
         }
 
         fn single_content(delta: &str) -> Self {
@@ -1588,7 +1713,19 @@ mod tests {
                 return Ok(Box::pin(futures::stream::iter(events)));
             }
             let events = self.responses.get(index).cloned().unwrap_or_default();
-            let mut stream = futures::stream::iter(events.into_iter().map(Ok)).boxed();
+            let interruption = self
+                .interruptions
+                .lock()
+                .unwrap()
+                .get(index)
+                .cloned()
+                .flatten();
+            let mut items: Vec<Result<ProviderEvent, Box<dyn Error + Send + Sync>>> =
+                events.into_iter().map(Ok).collect();
+            if let Some(interruption) = interruption {
+                items.push(Err(Box::new(interruption)));
+            }
+            let mut stream = futures::stream::iter(items).boxed();
             if let Some(message) = &self.stream_status {
                 // Report the notice from inside the stream, as a provider
                 // whose request/retry happens on first poll would: the sink
@@ -3105,6 +3242,231 @@ mod tests {
         assert!(events.iter().any(
             |event| matches!(event, Ok(AgentEvent::ToolFinish { output, .. }) if output == "true")
         ));
+        Ok(())
+    }
+
+    fn post_output_interruption() -> StreamInterruption {
+        StreamInterruption::new(
+            StreamPhase::AfterOutput,
+            crate::types::StreamCause::ConnectionReset,
+            true,
+            true,
+            ContinuationState::NotAttempted,
+            "connection reset by peer",
+        )
+    }
+
+    #[tokio::test]
+    async fn interrupted_text_response_continues_once_and_merges() -> Result<()> {
+        let provider = Arc::new(
+            MockProvider::new(vec![
+                vec![ProviderEvent::ContentDelta {
+                    delta: "Hello ".into(),
+                }],
+                vec![
+                    ProviderEvent::ContentDelta {
+                        delta: "world".into(),
+                    },
+                    ProviderEvent::Finish { reason: None },
+                ],
+            ])
+            .with_interruptions(vec![Some(post_output_interruption()), None]),
+        );
+        let mut agent = Agent::builder().llm(provider.clone()).build()?;
+        let events = agent.ask("hi").collect::<Vec<_>>().await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        let finish = events.iter().rev().find_map(|event| match event {
+            Ok(AgentEvent::Finish { response }) => Some(response.clone()),
+            _ => None,
+        });
+        assert_eq!(finish.as_deref(), Some("Hello world"));
+        assert_eq!(provider.call.load(Ordering::SeqCst), 2);
+        let last = agent
+            .memory
+            .messages()
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                Message::Assistant { content, .. } => content.clone(),
+                _ => None,
+            });
+        assert_eq!(last.as_deref(), Some("Hello world"));
+        let requests = provider.captured_requests.lock().unwrap();
+        let continuation = serde_json::to_string(&requests[1]["messages"]).unwrap();
+        assert!(
+            continuation.contains("interrupted by the provider"),
+            "{continuation}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn continuation_does_not_rerun_completed_tools() -> Result<()> {
+        struct CountingTool(Arc<AtomicUsize>);
+        #[async_trait]
+        impl Tool for CountingTool {
+            fn name(&self) -> &str {
+                "count"
+            }
+            fn description(&self) -> &str {
+                "counts invocations"
+            }
+            fn schema(&self) -> schemars::schema::RootSchema {
+                schemars::schema_for!(Value)
+            }
+            async fn execute(
+                &self,
+                _: Value,
+                _: &ToolContext,
+            ) -> Result<ToolResult, Box<dyn Error + Send + Sync>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolResult::new(self.name(), "ok"))
+            }
+        }
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(
+            MockProvider::new(vec![
+                vec![
+                    ProviderEvent::ToolCallStart {
+                        id: "call-1".into(),
+                        name: "count".into(),
+                    },
+                    ProviderEvent::ToolCallDelta {
+                        id: "call-1".into(),
+                        delta: "{}".into(),
+                    },
+                    ProviderEvent::Finish {
+                        reason: Some("tool_calls".into()),
+                    },
+                ],
+                vec![ProviderEvent::ContentDelta {
+                    delta: "Final ".into(),
+                }],
+                vec![
+                    ProviderEvent::ContentDelta {
+                        delta: "answer".into(),
+                    },
+                    ProviderEvent::Finish { reason: None },
+                ],
+            ])
+            .with_interruptions(vec![None, Some(post_output_interruption()), None]),
+        );
+        let mut agent = Agent::builder()
+            .llm(provider.clone())
+            .with_tools(vec![Arc::new(CountingTool(invocations.clone()))])
+            .build()?;
+        let events = agent.ask("go").collect::<Vec<_>>().await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        let finish = events.iter().rev().find_map(|event| match event {
+            Ok(AgentEvent::Finish { response }) => Some(response.clone()),
+            _ => None,
+        });
+        assert_eq!(finish.as_deref(), Some("Final answer"));
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.call.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_tool_call_is_not_continued_or_executed() -> Result<()> {
+        struct CountingTool(Arc<AtomicUsize>);
+        #[async_trait]
+        impl Tool for CountingTool {
+            fn name(&self) -> &str {
+                "count"
+            }
+            fn description(&self) -> &str {
+                "counts invocations"
+            }
+            fn schema(&self) -> schemars::schema::RootSchema {
+                schemars::schema_for!(Value)
+            }
+            async fn execute(
+                &self,
+                _: Value,
+                _: &ToolContext,
+            ) -> Result<ToolResult, Box<dyn Error + Send + Sync>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolResult::new(self.name(), "ok"))
+            }
+        }
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(
+            MockProvider::new(vec![vec![
+                ProviderEvent::ContentDelta {
+                    delta: "working".into(),
+                },
+                ProviderEvent::ToolCallStart {
+                    id: "call-1".into(),
+                    name: "count".into(),
+                },
+                ProviderEvent::ToolCallDelta {
+                    id: "call-1".into(),
+                    delta: "{}".into(),
+                },
+            ]])
+            .with_interruptions(vec![Some(post_output_interruption())]),
+        );
+        let mut agent = Agent::builder()
+            .llm(provider.clone())
+            .with_tools(vec![Arc::new(CountingTool(invocations.clone()))])
+            .build()?;
+        let events = agent.ask("go").collect::<Vec<_>>().await;
+        let error = events
+            .iter()
+            .find_map(|event| event.as_ref().err())
+            .expect("must fail without continuing");
+        let interruption = error
+            .downcast_ref::<StreamInterruption>()
+            .expect("typed interruption");
+        assert_eq!(interruption.continuation, ContinuationState::Unsupported);
+        assert!(!interruption.retryable);
+        assert_eq!(provider.call.load(Ordering::SeqCst), 1);
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+        assert!(agent.memory.messages().iter().any(|message| matches!(
+            message,
+            Message::Assistant {
+                content: Some(content),
+                tool_calls: None,
+                ..
+            } if content == "working"
+        )));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn continuation_budget_is_bounded_and_partial_is_kept() -> Result<()> {
+        let provider = Arc::new(
+            MockProvider::new(vec![
+                vec![ProviderEvent::ContentDelta { delta: "a".into() }],
+                vec![ProviderEvent::ContentDelta { delta: "b".into() }],
+            ])
+            .with_interruptions(vec![
+                Some(post_output_interruption()),
+                Some(post_output_interruption()),
+            ]),
+        );
+        let mut agent = Agent::builder().llm(provider.clone()).build()?;
+        let events = agent.ask("go").collect::<Vec<_>>().await;
+        let error = events
+            .iter()
+            .find_map(|event| event.as_ref().err())
+            .expect("second interruption exhausts the budget");
+        let interruption = error
+            .downcast_ref::<StreamInterruption>()
+            .expect("typed interruption");
+        assert_eq!(interruption.continuation, ContinuationState::Exhausted);
+        assert_eq!(provider.call.load(Ordering::SeqCst), 2);
+        let last = agent
+            .memory
+            .messages()
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                Message::Assistant { content, .. } => content.clone(),
+                _ => None,
+            });
+        assert_eq!(last.as_deref(), Some("ab"));
         Ok(())
     }
 }

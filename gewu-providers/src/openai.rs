@@ -21,6 +21,7 @@
 
 use bytes::Bytes;
 use futures::Stream;
+use gewu_core::types::StreamCause;
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,6 +38,14 @@ pub enum OpenAIError {
     /// Error parsing Server-Sent Events response.
     #[error("SSE parse error: {0}")]
     SseParse(String),
+    /// The response body failed in transit. Carries the classified root cause
+    /// (reset, timeout, …) and the full source chain, so a lost connection is
+    /// not reported only as reqwest's generic "error decoding response body".
+    #[error("chat body interrupted: {message}")]
+    Transport { cause: StreamCause, message: String },
+    /// The server closed the stream without `[DONE]` or a finish reason.
+    #[error("chat stream ended before completion: {0}")]
+    Truncated(String),
     /// The provider rejected the request with a 429 rate limit. Carries the
     /// parsed human message and the `Retry-After` hint when one was sent, so
     /// the retry layer can decide whether waiting is worthwhile.
@@ -93,6 +102,17 @@ pub(crate) fn rate_limit_error(
 }
 
 impl OpenAIError {
+    pub(crate) fn stream_cause(&self) -> StreamCause {
+        match self {
+            OpenAIError::Transport { cause, .. } => *cause,
+            OpenAIError::Truncated(_) => StreamCause::UnexpectedEof,
+            OpenAIError::SseParse(_) => StreamCause::Decode,
+            OpenAIError::Stream { .. } => StreamCause::ProviderError,
+            OpenAIError::Http(error) => crate::http::reqwest_cause(error),
+            _ => StreamCause::Other,
+        }
+    }
+
     /// Maps a non-429 failure response to its typed variant. Server-side
     /// statuses (5xx) and request timeouts (408) become [`OpenAIError::Server`]
     /// (retryable — a fresh request can plausibly succeed); every other
@@ -123,11 +143,18 @@ impl gewu_core::traits::RetryClassify for OpenAIError {
             }
             OpenAIError::RateLimit { .. } => gewu_core::types::RetryKind::RateLimit,
             OpenAIError::Stream { .. } => gewu_core::types::RetryKind::Stream,
-            OpenAIError::Http(_) => gewu_core::types::RetryKind::Transport,
+            OpenAIError::Transport { .. } | OpenAIError::Http(_) => {
+                gewu_core::types::RetryKind::Transport
+            }
+            OpenAIError::Truncated(_) => gewu_core::types::RetryKind::Stream,
             OpenAIError::SseParse(_) => gewu_core::types::RetryKind::Parse,
             // Permanent; never reaches a retry notice.
             OpenAIError::Build(_) => gewu_core::types::RetryKind::Other,
         }
+    }
+
+    fn stream_cause(&self) -> StreamCause {
+        OpenAIError::stream_cause(self)
     }
 }
 
@@ -252,6 +279,9 @@ struct SseStream<S> {
     /// Unparsed bytes from the wire. Kept as raw bytes (not a `String`) so a
     /// chunk boundary splitting a multi-byte UTF-8 character never loses data.
     buffer: Vec<u8>,
+    /// Whether an explicit completion marker (`[DONE]` or a finish reason)
+    /// was seen. A clean socket close without one is a truncated stream.
+    complete: bool,
 }
 
 impl<S> SseStream<S>
@@ -262,6 +292,17 @@ where
         Self {
             stream: Box::pin(stream),
             buffer: Vec::new(),
+            complete: false,
+        }
+    }
+
+    fn note_chunk(&mut self, chunk: &ChatCompletionChunk) {
+        if chunk
+            .choices
+            .iter()
+            .any(|choice| choice.finish_reason.is_some())
+        {
+            self.complete = true;
         }
     }
 }
@@ -282,9 +323,15 @@ where
 
                 match Self::process_line(&line) {
                     LineOutcome::Continue => {}
-                    LineOutcome::Chunk(chunk) => return Poll::Ready(Some(Ok(chunk))),
+                    LineOutcome::Chunk(chunk) => {
+                        self.note_chunk(&chunk);
+                        return Poll::Ready(Some(Ok(chunk)));
+                    }
                     LineOutcome::Error(e) => return Poll::Ready(Some(Err(e))),
-                    LineOutcome::Done => return Poll::Ready(None),
+                    LineOutcome::Done => {
+                        self.complete = true;
+                        return Poll::Ready(None);
+                    }
                 }
             }
 
@@ -293,7 +340,15 @@ where
                     self.buffer.extend_from_slice(&bytes);
                 }
                 Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Some(Err(OpenAIError::Http(e))));
+                    // A reset after the semantic end of the response (a
+                    // finish reason, before the optional `[DONE]`) loses no
+                    // assistant output and must not trigger recovery.
+                    if self.complete {
+                        return Poll::Ready(None);
+                    }
+                    let cause = crate::http::reqwest_cause(&e);
+                    let message = crate::http::error_chain_message(&e);
+                    return Poll::Ready(Some(Err(OpenAIError::Transport { cause, message })));
                 }
                 Poll::Ready(None) => {
                     // A final line without a trailing newline is still a
@@ -302,12 +357,24 @@ where
                         let line = String::from_utf8_lossy(&self.buffer).into_owned();
                         self.buffer.clear();
                         match Self::process_line(&line) {
-                            LineOutcome::Chunk(chunk) => return Poll::Ready(Some(Ok(chunk))),
+                            LineOutcome::Chunk(chunk) => {
+                                self.note_chunk(&chunk);
+                                return Poll::Ready(Some(Ok(chunk)));
+                            }
                             LineOutcome::Error(e) => return Poll::Ready(Some(Err(e))),
+                            LineOutcome::Done => {
+                                self.complete = true;
+                                return Poll::Ready(None);
+                            }
                             _ => {}
                         }
                     }
-                    return Poll::Ready(None);
+                    if self.complete {
+                        return Poll::Ready(None);
+                    }
+                    return Poll::Ready(Some(Err(OpenAIError::Truncated(
+                        "connection closed without [DONE] or a finish reason".to_string(),
+                    ))));
                 }
                 Poll::Pending => return Poll::Pending,
             }
@@ -794,7 +861,7 @@ mod tests {
         // A multi-byte character ("好" = 3 bytes) split across two network
         // chunks must not be dropped.
         let full = format!(
-            "data: {}\n\n",
+            "data: {}\n\ndata: [DONE]\n\n",
             serde_json::json!({
                 "id": "1",
                 "choices": [{"index": 0, "delta": {"content": "你好"}}]
@@ -866,7 +933,7 @@ mod tests {
         // A complete-but-unterminated last event must still be delivered.
         let sse = concat!(
             "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n",
-            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"}}]}\n",
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}]}\n",
         );
         let mut stream =
             ChatCompletionStream::new(body_stream(vec![Bytes::from_static(sse.as_bytes())]));

@@ -448,6 +448,95 @@ impl<'de> Deserialize<'de> for RetryKind {
     }
 }
 
+/// Where in a streamed response a transport failure occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamPhase {
+    /// The response failed before any assistant-visible output was emitted.
+    BeforeOutput,
+    /// Content, reasoning, or tool-call deltas had already been emitted.
+    AfterOutput,
+}
+
+/// The root cause of a stream interruption, separated from its message so
+/// callers and UIs can distinguish a reset from truncation or bad JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamCause {
+    ConnectionReset,
+    Timeout,
+    UnexpectedEof,
+    ProviderError,
+    Decode,
+    Other,
+}
+
+/// How far the agent got in recovering an interrupted response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinuationState {
+    /// No continuation was attempted (for example, the failure was permanent).
+    NotAttempted,
+    /// The provider or partial response is not safe to continue.
+    Unsupported,
+    /// A continuation request was issued.
+    Attempted,
+    /// Every allowed continuation attempt failed.
+    Exhausted,
+    /// Continuation completed the response.
+    Succeeded,
+}
+
+/// A typed provider stream failure.
+///
+/// It records whether anything visible was emitted before the failure, what
+/// the underlying cause was, and whether the partial response is recoverable.
+/// A post-output failure is never replayed as a fresh request automatically;
+/// the agent decides whether a bounded continuation is safe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamInterruption {
+    pub phase: StreamPhase,
+    pub cause: StreamCause,
+    /// Whether repeating or continuing the request could plausibly succeed.
+    pub retryable: bool,
+    /// Whether the consumer already received partial assistant output.
+    pub partial_output: bool,
+    pub continuation: ContinuationState,
+    pub message: String,
+}
+
+impl StreamInterruption {
+    pub fn new(
+        phase: StreamPhase,
+        cause: StreamCause,
+        retryable: bool,
+        partial_output: bool,
+        continuation: ContinuationState,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            phase,
+            cause,
+            retryable,
+            partial_output,
+            continuation,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for StreamInterruption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let phase = match self.phase {
+            StreamPhase::BeforeOutput => "before any output",
+            StreamPhase::AfterOutput => "after partial output",
+        };
+        write!(f, "provider stream interrupted {phase}: {}", self.message)
+    }
+}
+
+impl std::error::Error for StreamInterruption {}
+
 /// A message in the conversation history.
 ///
 /// Message represents a single turn in the conversation. Messages have

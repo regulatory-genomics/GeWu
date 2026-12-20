@@ -717,10 +717,22 @@ impl ResponseParser for OpenAIProvider {
         &self,
         stream: ChatCompletionStream,
     ) -> BoxStream<'static, Result<ProviderEvent, Box<dyn Error + Send + Sync>>> {
-        let field = self.reasoning_field.clone();
-        let origin = format!("chat:{}", self.base_url);
-        let model = self.model.clone();
-        let s = async_stream::try_stream! {
+        parse_openai_stream(
+            stream,
+            self.reasoning_field.clone(),
+            format!("chat:{}", self.base_url),
+            self.model.clone(),
+        )
+    }
+}
+
+fn parse_openai_stream(
+    stream: ChatCompletionStream,
+    field: Option<String>,
+    origin: String,
+    model: String,
+) -> BoxStream<'static, Result<ProviderEvent, Box<dyn Error + Send + Sync>>> {
+    let s = async_stream::try_stream! {
             let mut tool_aggregator = ToolCallAggregator::default();
 
             let mut stream = stream;
@@ -801,10 +813,9 @@ impl ResponseParser for OpenAIProvider {
                     }
                 }
             }
-        };
+    };
 
-        Box::pin(s)
-    }
+    Box::pin(s)
 }
 
 #[async_trait]
@@ -847,9 +858,57 @@ impl LlmProvider for OpenAIProvider {
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
 
-        let parsed_stream = self.parse_stream(stream);
-
-        Ok(parsed_stream)
+        // The initial attempt was set up above (so a permanent 4xx still
+        // fails `send`). Subsequent attempts rebuild the request only while
+        // nothing meaningful has been emitted; after output the wrapper
+        // returns a typed interruption instead of replaying the request.
+        let mut initial = Some(self.parse_stream(stream));
+        let request = Arc::new(request);
+        let origin = format!("chat:{}", self.base_url);
+        let model = self.model.clone();
+        let field = self.reasoning_field.clone();
+        let client = &self.client;
+        let make_stream =
+            move || -> BoxStream<'a, Result<ProviderEvent, Box<dyn Error + Send + Sync>>> {
+                if let Some(stream) = initial.take() {
+                    return stream;
+                }
+                let request = Arc::clone(&request);
+                let origin = origin.clone();
+                let model = model.clone();
+                let field = field.clone();
+                futures::stream::once(async move {
+                    let request: CreateChatCompletionRequest =
+                        match serde_json::from_value((*request).clone()) {
+                            Ok(request) => request,
+                            Err(e) => {
+                                return futures::stream::once(async move {
+                                    Err(Box::new(OpenAIError::Build(e.to_string()))
+                                        as Box<dyn Error + Send + Sync>)
+                                })
+                                .boxed();
+                            }
+                        };
+                    match client.chat().create_stream(request).await {
+                        Ok(stream) => parse_openai_stream(stream, field, origin, model),
+                        Err(e) => futures::stream::once(async move {
+                            Err(Box::new(e) as Box<dyn Error + Send + Sync>)
+                        })
+                        .boxed(),
+                    }
+                })
+                .flatten()
+                .boxed()
+            };
+        Ok(Box::pin(crate::http::recovering_stream(
+            make_stream,
+            classify_openai_failure_boxed,
+            crate::http::is_meaningful_event,
+            status_sink,
+            self.retry_backoff,
+            self.retry_max_wait,
+            crate::http::MAX_STREAM_RESTARTS,
+        )))
     }
 
     fn set_status_sink(&self, sink: Option<StatusSink>) {
@@ -1658,6 +1717,16 @@ fn classify_openai_failure(error: &OpenAIError) -> crate::http::RetryDecision {
     }
 }
 
+fn classify_openai_failure_boxed(error: &crate::http::StreamFailure) -> crate::http::RetryDecision {
+    match error.downcast_ref::<OpenAIError>() {
+        Some(error) => classify_openai_failure(error),
+        None => match error.downcast_ref::<gewu_core::types::StreamInterruption>() {
+            Some(interruption) if !interruption.retryable => crate::http::RetryDecision::No,
+            _ => crate::http::RetryDecision::Yes { after: None },
+        },
+    }
+}
+
 /// Whether an Anthropic request- or stream-level failure may be retried from
 /// scratch. The default is retryable — transport errors, server outages
 /// (5xx/408 with their hints), parse failures, unknown shapes — so future
@@ -1752,12 +1821,14 @@ impl LlmProvider for AnthropicProvider {
             .flatten()
             .boxed()
         };
-        Ok(Box::pin(crate::http::retrying_stream(
+        Ok(Box::pin(crate::http::recovering_stream(
             make_stream,
             classify_anthropic_failure,
+            crate::http::is_meaningful_event,
             status_sink,
             self.retry_backoff,
             self.retry_max_wait,
+            crate::http::MAX_STREAM_RESTARTS,
         )))
     }
 
@@ -1958,6 +2029,7 @@ mod tests {
     use gewu_core::{Tool, ToolContext, ToolResult};
     use schemars::schema::RootSchema;
     use serde_json::Value;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn test_new_provider() {
@@ -2966,6 +3038,76 @@ mod tests {
         addr
     }
 
+    enum Canned {
+        Complete(String),
+        ResetAfter(String),
+    }
+
+    /// Serves one action per connection and counts accepted connections.
+    /// `ResetAfter` writes the body as one chunk of an unfinished chunked
+    /// response, then sends a TCP reset instead of a clean close.
+    #[allow(deprecated)]
+    async fn serve_actions(actions: Vec<Canned>) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = connections.clone();
+        tokio::spawn(async move {
+            for action in actions {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    let mut data = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let head_end = data.windows(4).position(|w| w == b"\r\n\r\n");
+                        if let Some(head_end) = head_end {
+                            let head = String::from_utf8_lossy(&data[..head_end]).to_string();
+                            let length = head
+                                .lines()
+                                .find_map(|line| {
+                                    let lowered = line.to_ascii_lowercase();
+                                    let value = lowered.strip_prefix("content-length:")?;
+                                    value.trim().parse::<usize>().ok()
+                                })
+                                .unwrap_or(0);
+                            if data.len() >= head_end + 4 + length {
+                                break;
+                            }
+                        }
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => data.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                })
+                .await;
+                match action {
+                    Canned::Complete(response) => {
+                        if socket.write_all(response.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = socket.shutdown().await;
+                    }
+                    Canned::ResetAfter(body) => {
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                                    Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        let chunk = format!("{:x}\r\n{body}\r\n", body.len());
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(chunk.as_bytes()).await;
+                        let _ = socket.flush().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        let _ = socket.set_linger(Some(std::time::Duration::ZERO));
+                        drop(socket);
+                    }
+                }
+            }
+        });
+        (addr, connections)
+    }
+
     const NEW_API_429_BODY: &str = r#"{"error":{"code":"user_rate_limit_exceeded","message":"You have reached the request limit: at most 1 requests per 60 minutes","type":"new_api_error"}}"#;
 
     #[tokio::test]
@@ -3130,6 +3272,146 @@ mod tests {
             })
             .collect();
         assert_eq!(content, "hi");
+    }
+
+    fn chat_messages() -> Vec<Message> {
+        vec![Message::User {
+            content: vec![ContentPart::Text {
+                text: "hello".to_string(),
+            }],
+        }]
+    }
+
+    #[tokio::test]
+    async fn openai_mid_stream_reset_is_typed_and_never_replayed() {
+        let frame = "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n";
+        let (addr, connections) = serve_actions(vec![Canned::ResetAfter(frame.to_string())]).await;
+        let provider =
+            OpenAIProvider::new_with_endpoint("test-key", &format!("http://{addr}"), "gpt-4o")
+                .with_retry_backoff(std::time::Duration::from_millis(1));
+        let results: Vec<_> = provider
+            .stream_response(&chat_messages(), &[], None)
+            .await
+            .expect("stream starts")
+            .collect()
+            .await;
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "a reset after content must not replay the request"
+        );
+        assert!(results.iter().any(|result| matches!(
+            result,
+            Ok(ProviderEvent::ContentDelta { delta }) if delta == "partial"
+        )));
+        let error = results
+            .last()
+            .expect("terminal error")
+            .as_ref()
+            .expect_err("reset must surface");
+        let interruption = error
+            .downcast_ref::<gewu_core::types::StreamInterruption>()
+            .expect("typed stream interruption");
+        assert_eq!(
+            interruption.phase,
+            gewu_core::types::StreamPhase::AfterOutput
+        );
+        assert_eq!(
+            interruption.cause,
+            gewu_core::types::StreamCause::ConnectionReset
+        );
+        assert!(interruption.partial_output);
+        assert!(
+            interruption.message.to_ascii_lowercase().contains("reset"),
+            "root cause must be visible: {}",
+            interruption.message
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_reset_before_output_is_retried() {
+        let sse = "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+        let (addr, connections) = serve_actions(vec![
+            Canned::ResetAfter(String::new()),
+            Canned::Complete(http_response(
+                "HTTP/1.1 200 OK",
+                &[("Content-Type", "text/event-stream")],
+                sse,
+            )),
+        ])
+        .await;
+        let provider =
+            OpenAIProvider::new_with_endpoint("test-key", &format!("http://{addr}"), "gpt-4o")
+                .with_retry_backoff(std::time::Duration::from_millis(1));
+        let events: Vec<_> = provider
+            .stream_response(&chat_messages(), &[], None)
+            .await
+            .expect("stream starts")
+            .map(|event| event.expect("recovered stream should parse"))
+            .collect()
+            .await;
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::ContentDelta { delta } if delta == "hi"
+        )));
+    }
+
+    #[tokio::test]
+    async fn openai_reset_after_finish_reason_is_not_an_interruption() {
+        let frame = "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let (addr, connections) = serve_actions(vec![Canned::ResetAfter(frame.to_string())]).await;
+        let provider =
+            OpenAIProvider::new_with_endpoint("test-key", &format!("http://{addr}"), "gpt-4o")
+                .with_retry_backoff(std::time::Duration::from_millis(1));
+        let results: Vec<_> = provider
+            .stream_response(&chat_messages(), &[], None)
+            .await
+            .expect("stream starts")
+            .collect()
+            .await;
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        assert!(
+            results.iter().all(Result::is_ok),
+            "a trailing reset must not fail a completed response: {results:?}"
+        );
+        assert!(results.iter().any(|result| matches!(
+            result,
+            Ok(ProviderEvent::Finish { reason: Some(reason) }) if reason == "stop"
+        )));
+    }
+
+    #[tokio::test]
+    async fn openai_eof_without_completion_marker_is_truncation() {
+        let sse = "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n";
+        let (addr, connections) = serve_actions(vec![Canned::Complete(http_response(
+            "HTTP/1.1 200 OK",
+            &[("Content-Type", "text/event-stream")],
+            sse,
+        ))])
+        .await;
+        let provider =
+            OpenAIProvider::new_with_endpoint("test-key", &format!("http://{addr}"), "gpt-4o")
+                .with_retry_backoff(std::time::Duration::from_millis(1));
+        let results: Vec<_> = provider
+            .stream_response(&chat_messages(), &[], None)
+            .await
+            .expect("stream starts")
+            .collect()
+            .await;
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        let error = results
+            .last()
+            .expect("terminal error")
+            .as_ref()
+            .expect_err("unterminated stream must fail");
+        let interruption = error
+            .downcast_ref::<gewu_core::types::StreamInterruption>()
+            .expect("typed stream interruption");
+        assert_eq!(
+            interruption.cause,
+            gewu_core::types::StreamCause::UnexpectedEof
+        );
     }
 
     #[tokio::test]

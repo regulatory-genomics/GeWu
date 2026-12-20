@@ -14,7 +14,17 @@ use std::future::Future;
 use std::time::Duration;
 
 use gewu_core::traits::{RetryClassify, StatusSink};
+use gewu_core::types::{
+    ContinuationState, ProviderEvent, RetryKind, StreamCause, StreamInterruption, StreamPhase,
+};
 use serde_json::Value;
+
+pub(crate) type StreamFailure = Box<dyn std::error::Error + Send + Sync>;
+
+/// How many times a stream may be restarted after it produced no visible
+/// output. Bounded so a provider that accepts connections and immediately
+/// resets them cannot loop forever inside one request.
+pub(crate) const MAX_STREAM_RESTARTS: u32 = 3;
 
 /// Connect timeout for the initial TCP/TLS handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -117,49 +127,194 @@ where
     }
 }
 
-/// A stream that restarts its underlying request from scratch while the
-/// failure is retryable and nothing has been yielded yet.
+/// Whether an event counts as visible assistant output. Bookkeeping events
+/// (replay state, usage, finish markers) do not: a reset after one of them
+/// can still be retried without duplicating anything the user saw.
+pub(crate) fn is_meaningful_event(event: &ProviderEvent) -> bool {
+    matches!(
+        event,
+        ProviderEvent::ContentDelta { delta } if !delta.is_empty()
+    ) || matches!(
+        event,
+        ProviderEvent::ReasoningDelta { delta } if !delta.is_empty()
+    ) || matches!(
+        event,
+        ProviderEvent::ToolCallStart { .. } | ProviderEvent::ToolCallDelta { .. }
+    )
+}
+
+/// Classifies a stream transport error from reqwest's source chain.
+pub(crate) fn reqwest_cause(error: &reqwest::Error) -> StreamCause {
+    if error.is_timeout() {
+        return StreamCause::Timeout;
+    }
+    let mut reset = false;
+    let mut timeout = false;
+    let mut eof = false;
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    while let Some(error) = source {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe => reset = true,
+                std::io::ErrorKind::UnexpectedEof => eof = true,
+                std::io::ErrorKind::TimedOut => timeout = true,
+                _ => {}
+            }
+        }
+        let text = error.to_string().to_ascii_lowercase();
+        reset |= text.contains("connection reset")
+            || text.contains("connection aborted")
+            || text.contains("broken pipe");
+        timeout |= text.contains("timed out");
+        eof |= text.contains("unexpected eof")
+            || text.contains("before message completed")
+            || text.contains("incomplete message");
+        source = error.source();
+    }
+    if reset {
+        StreamCause::ConnectionReset
+    } else if timeout {
+        StreamCause::Timeout
+    } else if eof {
+        StreamCause::UnexpectedEof
+    } else {
+        StreamCause::Other
+    }
+}
+
+/// Joins an error and its source chain so a generic wrapper message is not
+/// the only thing a user sees (reqwest renders body failures as
+/// "error decoding response body" even when the root cause is a reset).
+pub(crate) fn error_chain_message(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut source = error.source();
+    while let Some(error) = source {
+        let message = error.to_string();
+        if !parts.iter().any(|part| part == &message) {
+            parts.push(message);
+        }
+        source = error.source();
+    }
+    let mut joined = parts.join(": ");
+    if joined.chars().count() > 500 {
+        joined = joined.chars().take(500).collect::<String>() + "…";
+    }
+    joined
+}
+
+fn failure_kind(error: &StreamFailure) -> RetryKind {
+    if let Some(error) = error.downcast_ref::<crate::openai::OpenAIError>() {
+        return error.retry_kind();
+    }
+    if let Some(error) = error.downcast_ref::<crate::anthropic::AnthropicError>() {
+        return error.retry_kind();
+    }
+    RetryKind::Other
+}
+
+fn failure_cause(error: &StreamFailure) -> StreamCause {
+    if let Some(error) = error.downcast_ref::<StreamInterruption>() {
+        return error.cause;
+    }
+    if let Some(error) = error.downcast_ref::<crate::openai::OpenAIError>() {
+        return error.stream_cause();
+    }
+    if let Some(error) = error.downcast_ref::<crate::anthropic::AnthropicError>() {
+        return error.stream_cause();
+    }
+    StreamCause::Other
+}
+
+/// A stream that restarts its underlying request only while the failure is
+/// retryable and no meaningful assistant output has been emitted.
 ///
-/// Mid-stream failures — an in-flight `error` SSE event (a provider
-/// overload, say) or a dropped connection — would otherwise kill the turn.
-/// Restarting is only safe before any visible output: once content or
-/// reasoning deltas reached the consumer, a fresh request would duplicate
-/// them, so late failures surface as-is.
-///
-/// Waits follow the same policy as [`with_retries_capped`]: the provider's
-/// hint when present, else the exponential backoff sequence, both clamped to
-/// `max_wait`; retrying is unbounded and bounded externally by an explicit
-/// interrupt.
-pub(crate) fn retrying_stream<T, E, F, S>(
+/// Before output, retries use the standard backoff/hint policy and are
+/// bounded by `max_restarts`. After output, the failure is converted to a
+/// typed [`StreamInterruption`] and returned to the consumer: restarting
+/// would duplicate content or tool calls. A clean EOF that produced no
+/// meaningful event is accepted as an empty stream (providers validate their
+/// own completion markers).
+pub(crate) fn recovering_stream<T, F, S>(
     mut make_stream: F,
-    is_retryable: fn(&E) -> RetryDecision,
+    is_retryable: fn(&StreamFailure) -> RetryDecision,
+    is_meaningful: fn(&T) -> bool,
     notify: Option<StatusSink>,
     backoff: Duration,
     max_wait: Duration,
-) -> impl futures::Stream<Item = Result<T, E>>
+    max_restarts: u32,
+) -> impl futures::Stream<Item = Result<T, StreamFailure>>
 where
     F: FnMut() -> S,
-    S: futures::Stream<Item = Result<T, E>>,
-    E: std::fmt::Display + RetryClassify,
+    S: futures::Stream<Item = Result<T, StreamFailure>>,
 {
     async_stream::try_stream! {
         let mut attempt: u32 = 0;
+        let mut restarts: u32 = 0;
         loop {
             attempt += 1;
             let mut inner = Box::pin(make_stream());
-            let mut forwarded = 0usize;
+            let mut meaningful = false;
+            // Bookkeeping before the first visible delta is held until the
+            // attempt commits. If the stream resets and retries, those
+            // markers are discarded instead of being duplicated.
+            let mut pending = Vec::new();
             let mut restart = false;
             while let Some(item) = inner.next().await {
                 match item {
                     Ok(event) => {
-                        forwarded += 1;
-                        yield event;
+                        if is_meaningful(&event) {
+                            if !meaningful {
+                                for buffered in pending.drain(..) {
+                                    yield buffered;
+                                }
+                            }
+                            meaningful = true;
+                            yield event;
+                        } else if meaningful {
+                            yield event;
+                        } else {
+                            pending.push(event);
+                        }
                     }
                     Err(error) => match is_retryable(&error) {
-                        RetryDecision::No => Err::<(), E>(error)?,
-                        // Retryable, but output already went out: a restart
-                        // would duplicate what the consumer has seen.
-                        RetryDecision::Yes { .. } if forwarded > 0 => Err::<(), E>(error)?,
+                        RetryDecision::No if meaningful => {
+                            let interruption = StreamInterruption::new(
+                                StreamPhase::AfterOutput,
+                                failure_cause(&error),
+                                false,
+                                true,
+                                ContinuationState::Unsupported,
+                                error_chain_message(error.as_ref()),
+                            );
+                            Err::<(), StreamFailure>(Box::new(interruption))?;
+                        }
+                        RetryDecision::No => Err::<(), StreamFailure>(error)?,
+                        // Output already went out: never silently replay a
+                        // request that may repeat content or tool calls.
+                        RetryDecision::Yes { .. } if meaningful => {
+                            let interruption = StreamInterruption::new(
+                                StreamPhase::AfterOutput,
+                                failure_cause(&error),
+                                true,
+                                true,
+                                ContinuationState::NotAttempted,
+                                error_chain_message(error.as_ref()),
+                            );
+                            Err::<(), StreamFailure>(Box::new(interruption))?;
+                        }
+                        RetryDecision::Yes { .. } if restarts >= max_restarts => {
+                            let interruption = StreamInterruption::new(
+                                StreamPhase::BeforeOutput,
+                                failure_cause(&error),
+                                true,
+                                false,
+                                ContinuationState::NotAttempted,
+                                error_chain_message(error.as_ref()),
+                            );
+                            Err::<(), StreamFailure>(Box::new(interruption))?;
+                        }
                         RetryDecision::Yes { after } => {
                             let delay = match after {
                                 Some(hint) => hint.min(max_wait),
@@ -171,18 +326,19 @@ where
                                 attempt,
                                 delay_secs = delay.as_secs(),
                                 capped = after.is_some_and(|hint| hint > max_wait),
-                                error = %error,
+                                error = %error_chain_message(error.as_ref()),
                                 "retryable LLM stream failure; restarting"
                             );
                             if let Some(notify) = &notify {
                                 notify(gewu_core::traits::RetryNotice {
-                                    kind: error.retry_kind(),
-                                    message: error.to_string(),
+                                    kind: failure_kind(&error),
+                                    message: error_chain_message(error.as_ref()),
                                     attempt,
                                     delay,
                                 });
                             }
                             tokio::time::sleep(delay).await;
+                            restarts += 1;
                             restart = true;
                             break;
                         }
@@ -190,6 +346,9 @@ where
                 }
             }
             if !restart {
+                for buffered in pending {
+                    yield buffered;
+                }
                 break;
             }
         }
@@ -497,15 +656,25 @@ mod tests {
         assert_eq!(response_message(""), "no response body");
     }
 
-    // -- retrying_stream ----------------------------------------------------
+    // -- recovering_stream --------------------------------------------------
 
-    type StreamError = Box<dyn std::error::Error + Send + Sync>;
+    fn content(text: &str) -> ProviderEvent {
+        ProviderEvent::ContentDelta {
+            delta: text.to_string(),
+        }
+    }
+
+    fn usage() -> ProviderEvent {
+        ProviderEvent::Usage {
+            usage: gewu_core::types::TokenUsage::default(),
+        }
+    }
 
     /// Serves one canned attempt stream per call, counting invocations.
     fn canned_streams(
-        attempts: Vec<Vec<Result<u32, StreamError>>>,
+        attempts: Vec<Vec<Result<ProviderEvent, StreamFailure>>>,
     ) -> (
-        impl FnMut() -> futures::stream::BoxStream<'static, Result<u32, StreamError>>,
+        impl FnMut() -> futures::stream::BoxStream<'static, Result<ProviderEvent, StreamFailure>>,
         Arc<AtomicUsize>,
     ) {
         let mut attempts = std::collections::VecDeque::from(attempts);
@@ -518,7 +687,7 @@ mod tests {
         (make, calls)
     }
 
-    fn retry_on_overloaded(error: &StreamError) -> RetryDecision {
+    fn retry_on_overloaded(error: &StreamFailure) -> RetryDecision {
         if error.to_string().contains("overloaded") {
             RetryDecision::Yes { after: None }
         } else {
@@ -527,33 +696,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retrying_stream_restarts_transient_failures_before_output() {
+    async fn recovering_stream_restarts_transient_failures_before_output() {
+        // A usage marker is not visible assistant output, so a failure after
+        // it can still be retried safely.
         let (make, calls) = canned_streams(vec![
-            vec![Err("server overloaded".into())],
-            vec![Ok(1), Ok(2)],
+            vec![Ok(usage()), Err("server overloaded".into())],
+            vec![Ok(content("hi"))],
         ]);
-        let events: Vec<_> = Box::pin(retrying_stream(
+        let events: Vec<_> = Box::pin(recovering_stream(
             make,
             retry_on_overloaded,
+            is_meaningful_event,
             None,
             TEST_BACKOFF,
             MAX_RETRY_WAIT,
+            3,
         ))
         .collect()
         .await;
-        assert!(matches!(events.as_slice(), [Ok(1), Ok(2)]), "{events:?}");
+        assert!(
+            matches!(events.as_slice(), [Ok(ProviderEvent::ContentDelta { delta })] if delta == "hi"),
+            "bookkeeping from the discarded attempt must not be replayed: {events:?}"
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
-    async fn retrying_stream_surfaces_permanent_failures_without_restart() {
+    async fn recovering_stream_surfaces_permanent_failures_without_restart() {
         let (make, calls) = canned_streams(vec![vec![Err("fatal: bad request".into())]]);
-        let events: Vec<_> = Box::pin(retrying_stream(
+        let events: Vec<_> = Box::pin(recovering_stream(
             make,
             retry_on_overloaded,
+            is_meaningful_event,
             None,
             TEST_BACKOFF,
             MAX_RETRY_WAIT,
+            3,
         ))
         .collect()
         .await;
@@ -562,55 +740,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retrying_stream_never_restarts_after_visible_output() {
-        // A failure that arrives after events were yielded must surface:
-        // a restart would duplicate what the consumer already saw.
+    async fn recovering_stream_never_restarts_after_visible_output() {
         let (make, calls) = canned_streams(vec![vec![
-            Ok(1),
+            Ok(content("partial ")),
             Err("server overloaded mid-stream".into()),
         ]]);
-        let events: Vec<_> = Box::pin(retrying_stream(
+        let events: Vec<_> = Box::pin(recovering_stream(
             make,
             retry_on_overloaded,
+            is_meaningful_event,
             None,
             TEST_BACKOFF,
             MAX_RETRY_WAIT,
+            3,
         ))
         .collect()
         .await;
-        assert!(
-            matches!(events.as_slice(), [Ok(1), Err(e)] if e.to_string().contains("overloaded")),
-            "{events:?}"
-        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let interruption = events
+            .last()
+            .expect("terminal failure")
+            .as_ref()
+            .expect_err("must fail after partial output")
+            .downcast_ref::<StreamInterruption>()
+            .expect("typed interruption");
+        assert_eq!(interruption.phase, StreamPhase::AfterOutput);
+        assert!(interruption.partial_output);
+        assert_eq!(interruption.continuation, ContinuationState::NotAttempted);
     }
 
     #[tokio::test]
-    async fn retrying_stream_reports_the_backoff_to_the_status_sink() {
-        let (make, calls) =
-            canned_streams(vec![vec![Err("server overloaded".into())], vec![Ok(7)]]);
+    async fn recovering_stream_bounds_pre_output_restarts() {
+        let (make, calls) = canned_streams(vec![
+            vec![Err("server overloaded 1".into())],
+            vec![Err("server overloaded 2".into())],
+            vec![Err("server overloaded 3".into())],
+        ]);
+        let events: Vec<_> = Box::pin(recovering_stream(
+            make,
+            retry_on_overloaded,
+            is_meaningful_event,
+            None,
+            TEST_BACKOFF,
+            MAX_RETRY_WAIT,
+            2,
+        ))
+        .collect()
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(matches!(
+            events.last(),
+            Some(Err(error))
+                if error
+                    .downcast_ref::<StreamInterruption>()
+                    .is_some_and(|i| i.phase == StreamPhase::BeforeOutput)
+        ));
+    }
+
+    #[tokio::test]
+    async fn recovering_stream_reports_the_backoff_to_the_status_sink() {
+        let (make, calls) = canned_streams(vec![
+            vec![Err("server overloaded".into())],
+            vec![Ok(content("ok"))],
+        ]);
         let notices = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink_notices = notices.clone();
         let sink: StatusSink = Arc::new(move |notice: gewu_core::traits::RetryNotice| {
             sink_notices.lock().unwrap().push(notice);
         });
-        let events: Vec<_> = Box::pin(retrying_stream(
+        let events: Vec<_> = Box::pin(recovering_stream(
             make,
             retry_on_overloaded,
+            is_meaningful_event,
             Some(sink),
             TEST_BACKOFF,
             MAX_RETRY_WAIT,
+            3,
         ))
         .collect()
         .await;
-        assert!(matches!(events.as_slice(), [Ok(7)]), "{events:?}");
+        assert_eq!(events.len(), 1);
         let reported = notices.lock().unwrap();
         assert_eq!(reported.len(), 1);
-        assert!(
-            reported[0].message.contains("overloaded"),
-            "{}",
-            reported[0].message
-        );
+        assert!(reported[0].message.contains("overloaded"));
         assert_eq!(reported[0].attempt, 1);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }

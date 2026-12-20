@@ -911,12 +911,14 @@ impl LlmProvider for OpenAIProvider {
             .flatten()
             .boxed()
         };
-        Ok(Box::pin(crate::http::retrying_stream(
+        Ok(Box::pin(crate::http::recovering_stream(
             make_stream,
             classify_failure,
+            crate::http::is_meaningful_event,
             status,
             self.backoff,
             self.max_wait,
+            crate::http::MAX_STREAM_RESTARTS,
         )))
     }
 

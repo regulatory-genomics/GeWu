@@ -102,6 +102,24 @@ pub(super) struct AggregatedResponse {
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub replay: Option<crate::types::ReasoningReplay>,
+    pub saw_tool_call: bool,
+}
+
+/// Joins an interrupted prefix with a later continuation into one logical
+/// assistant response.
+pub(super) fn merge_continuation(
+    partial: Option<AggregatedResponse>,
+    next: AggregatedResponse,
+) -> AggregatedResponse {
+    let Some(mut partial) = partial else {
+        return next;
+    };
+    partial.content.push_str(&next.content);
+    partial.reasoning.push_str(&next.reasoning);
+    partial.tool_calls.extend(next.tool_calls);
+    partial.replay = next.replay.or(partial.replay);
+    partial.saw_tool_call |= next.saw_tool_call;
+    partial
 }
 
 /// Aggregates streaming LLM responses into content, reasoning, and tool calls.
@@ -115,6 +133,7 @@ pub(super) struct LlmResponseAggregator {
     reasoning: String,
     replay: Option<crate::types::ReasoningReplay>,
     tool_calls: Vec<ToolCall>,
+    saw_tool_call: bool,
 }
 
 impl LlmResponseAggregator {
@@ -125,6 +144,7 @@ impl LlmResponseAggregator {
             reasoning: String::new(),
             replay: None,
             tool_calls: Vec::new(),
+            saw_tool_call: false,
         }
     }
 
@@ -156,6 +176,7 @@ impl LlmResponseAggregator {
                 Some(AgentEvent::ReasoningDelta { delta })
             }
             ProviderEvent::ToolCallStart { id, name } => {
+                self.saw_tool_call = true;
                 self.tool_calls.push(ToolCall {
                     id,
                     r#type: "function".to_string(),
@@ -167,6 +188,7 @@ impl LlmResponseAggregator {
                 None
             }
             ProviderEvent::ToolCallDelta { id, delta } => {
+                self.saw_tool_call = true;
                 if let Some(tc) = self.tool_calls.iter_mut().find(|tc| tc.id == id) {
                     tc.function.arguments.push_str(&delta);
                 }
@@ -195,6 +217,7 @@ impl LlmResponseAggregator {
             reasoning: std::mem::take(&mut self.reasoning),
             tool_calls: std::mem::take(&mut self.tool_calls),
             replay: self.replay.take(),
+            saw_tool_call: std::mem::take(&mut self.saw_tool_call),
         }
     }
 }

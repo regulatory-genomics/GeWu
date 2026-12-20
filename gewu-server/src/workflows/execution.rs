@@ -7,9 +7,11 @@ use super::{
 };
 use base64::Engine as _;
 use futures::StreamExt;
-use gewu_core::types::AgentEvent;
+use gewu_core::types::{
+    AgentEvent, ContinuationState, StreamCause, StreamInterruption, StreamPhase,
+};
 use gewu_graph::{
-    NodeError, NodeResult, State,
+    NodeError, NodeInterruption, NodeResult, State,
     graph::plan::BindingRegistry,
     runtime::NodeContext,
     store::GraphStore,
@@ -139,6 +141,39 @@ pub(crate) fn registry(
 
 fn error(code: &str, message: impl ToString, retryable: bool) -> NodeError {
     NodeError::new(code, message.to_string(), retryable)
+}
+
+fn interruption_error(interruption: &StreamInterruption) -> NodeError {
+    let phase = match interruption.phase {
+        StreamPhase::BeforeOutput => "before_output",
+        StreamPhase::AfterOutput => "after_output",
+    };
+    let cause = match interruption.cause {
+        StreamCause::ConnectionReset => "connection_reset",
+        StreamCause::Timeout => "timeout",
+        StreamCause::UnexpectedEof => "unexpected_eof",
+        StreamCause::ProviderError => "provider_error",
+        StreamCause::Decode => "decode",
+        StreamCause::Other => "other",
+    };
+    let continuation = match interruption.continuation {
+        ContinuationState::NotAttempted => "not_attempted",
+        ContinuationState::Unsupported => "unsupported",
+        ContinuationState::Attempted => "attempted",
+        ContinuationState::Exhausted => "exhausted",
+        ContinuationState::Succeeded => "succeeded",
+    };
+    // Never let the graph auto-retry a node whose agent already produced
+    // output or executed tools: a node retry starts the work again.
+    NodeError::new("AGENT_STREAM_INTERRUPTED", interruption.to_string(), false).with_interruption(
+        NodeInterruption {
+            phase: phase.to_string(),
+            cause: cause.to_string(),
+            retryable: interruption.retryable,
+            partial_output: interruption.partial_output,
+            continuation: continuation.to_string(),
+        },
+    )
 }
 fn config(ctx: &NodeContext) -> Result<WorkflowNode, NodeError> {
     serde_json::from_value(ctx.config["node"].clone())
@@ -329,6 +364,9 @@ async fn drive_agent(
             }
             Some(Err(e)) => {
                 let _ = recorder.stopped("error").await;
+                if let Some(interruption) = e.downcast_ref::<StreamInterruption>() {
+                    return Err(interruption_error(interruption));
+                }
                 return Err(error("AGENT_EXECUTION", e, true));
             }
             Some(Ok(_)) => (),
@@ -762,5 +800,34 @@ impl OutputValidator for DeliveryValidator {
                 retryable: e.retryable,
             }])
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_interruptions_map_to_non_retryable_typed_node_errors() {
+        let interruption = StreamInterruption::new(
+            StreamPhase::AfterOutput,
+            StreamCause::ConnectionReset,
+            true,
+            true,
+            ContinuationState::Exhausted,
+            "connection reset by peer",
+        );
+        let error = interruption_error(&interruption);
+        assert_eq!(error.code, "AGENT_STREAM_INTERRUPTED");
+        assert!(
+            !error.retryable,
+            "graph retry would replay agent side effects"
+        );
+        let detail = error.interruption.expect("structured interruption detail");
+        assert_eq!(detail.phase, "after_output");
+        assert_eq!(detail.cause, "connection_reset");
+        assert!(detail.retryable);
+        assert!(detail.partial_output);
+        assert_eq!(detail.continuation, "exhausted");
     }
 }

@@ -129,6 +129,15 @@ impl gewu_core::traits::RetryClassify for AnthropicError {
             AnthropicError::Build(_) => gewu_core::types::RetryKind::Other,
         }
     }
+
+    fn stream_cause(&self) -> gewu_core::types::StreamCause {
+        match self {
+            AnthropicError::Http(error) => crate::http::reqwest_cause(error),
+            AnthropicError::SseParse(_) => gewu_core::types::StreamCause::Decode,
+            AnthropicError::Stream { .. } => gewu_core::types::StreamCause::ProviderError,
+            _ => gewu_core::types::StreamCause::Other,
+        }
+    }
 }
 
 /// Configuration for the Anthropic API client.
