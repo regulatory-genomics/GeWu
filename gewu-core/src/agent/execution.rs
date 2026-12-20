@@ -8,7 +8,8 @@ use crate::types::{
     ToolResult,
 };
 use anyhow::Result;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use tracing::warn;
 
 use super::execute_tool_with_panic_recovery;
@@ -24,8 +25,16 @@ use crate::traits::Tool;
 /// of recent tool calls and flags when the same call appears
 /// `threshold` times consecutively.
 pub(super) struct DoomLoopDetector {
-    recent_calls: VecDeque<(String, String)>,
+    recent_calls: VecDeque<CallRecord>,
     threshold: usize,
+    escalated: HashSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CallRecord {
+    fingerprint: String,
+    result_fingerprint: String,
+    retryable: bool,
 }
 
 impl DoomLoopDetector {
@@ -38,6 +47,7 @@ impl DoomLoopDetector {
         Self {
             recent_calls: VecDeque::new(),
             threshold,
+            escalated: HashSet::new(),
         }
     }
 
@@ -49,20 +59,28 @@ impl DoomLoopDetector {
     ///
     /// * `tool` - The tool name
     /// * `args` - The tool arguments
-    pub(super) fn check(&self, tool: &str, args: &str) -> Option<String> {
+    pub(super) fn check(&mut self, tool: &str, args: &str) -> ToolCallDecision {
         // The current call counts toward the streak: execution is stopped ON
         // the threshold-th consecutive identical call, not one call after it
         // (`record` only runs for calls that pass this check, so without
         // counting the current call the detector would need threshold + 1
         // calls to fire — contradicting the documented "3 identical calls
         // stops execution").
-        if repeats_at_threshold(&self.recent_calls, tool, args, self.threshold) {
-            return Some(format!(
+        let fingerprint = call_fingerprint(tool, args);
+        if repeats_at_threshold(&self.recent_calls, &fingerprint, self.threshold) {
+            if self.escalated.insert(fingerprint) {
+                warn!(tool, "doom loop suspected; escalating to agent");
+                return ToolCallDecision::Escalate(format!(
+                    "Repeated tool call detected. Re-read the current session and plugin state, then choose a fresh operation only if state has changed."
+                ));
+            }
+            warn!(tool, "doom loop confirmed; stopping agent run");
+            return ToolCallDecision::Stop(format!(
                 "Doom loop detected: Tool '{}' called {} times repeatedly with identical arguments. Stopping.",
                 tool, self.threshold
             ));
         }
-        None
+        ToolCallDecision::Allow
     }
 
     /// Records a tool call for future doom loop detection.
@@ -74,18 +92,70 @@ impl DoomLoopDetector {
     ///
     /// * `tool` - The tool name
     /// * `args` - The tool arguments
-    pub(super) fn record(&mut self, tool: String, args: String) {
-        self.recent_calls.push_back((tool, args));
+    pub(super) fn record_result(&mut self, tool: &str, args: &str, result: Option<&ToolResult>) {
+        if result.is_some_and(|result| {
+            result
+                .metadata
+                .get("gewu.doom_escalation")
+                .and_then(|value| value.as_bool())
+                == Some(true)
+        }) {
+            return;
+        }
+        let fingerprint = call_fingerprint(tool, args);
+        let (result_fingerprint, retryable) = result
+            .map(|result| {
+                (
+                    value_fingerprint(&serde_json::json!({
+                        "title": &result.title,
+                        "output": &result.output,
+                        "metadata": &result.metadata,
+                    })),
+                    result
+                        .metadata
+                        .get("gewu.retryable")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
+                )
+            })
+            .unwrap_or_else(|| ("missing".into(), false));
+        self.recent_calls.push_back(CallRecord {
+            fingerprint,
+            result_fingerprint,
+            retryable,
+        });
         if self.recent_calls.len() > self.threshold {
             self.recent_calls.pop_front();
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn record(&mut self, tool: String, args: String) {
+        self.record_result(&tool, &args, None);
+    }
+}
+
+pub(super) enum ToolCallDecision {
+    Allow,
+    Escalate(String),
+    Stop(String),
+}
+
+impl ToolCallDecision {
+    #[cfg(test)]
+    pub(super) fn is_none(&self) -> bool {
+        matches!(self, Self::Allow)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_some(&self) -> bool {
+        !self.is_none()
+    }
 }
 
 fn repeats_at_threshold(
-    recent_calls: &VecDeque<(String, String)>,
-    tool: &str,
-    args: &str,
+    recent_calls: &VecDeque<CallRecord>,
+    fingerprint: &str,
     threshold: usize,
 ) -> bool {
     let needed = threshold.saturating_sub(1);
@@ -94,7 +164,60 @@ fn repeats_at_threshold(
             .iter()
             .rev()
             .take(needed)
-            .all(|(name, arguments)| name == tool && arguments == args)
+            .all(|record| record.fingerprint == fingerprint)
+        && recent_calls
+            .iter()
+            .rev()
+            .take(needed)
+            .map(|record| &record.result_fingerprint)
+            .collect::<HashSet<_>>()
+            .len()
+            <= 1
+        && recent_calls
+            .iter()
+            .rev()
+            .take(needed)
+            .map(|record| record.retryable)
+            .collect::<HashSet<_>>()
+            .len()
+            <= 1
+}
+
+fn call_fingerprint(tool: &str, args: &str) -> String {
+    format!("{tool}:{}", value_fingerprint(&canonical_args(args)))
+}
+
+fn canonical_args(args: &str) -> serde_json::Value {
+    serde_json::from_str(args)
+        .map(canonicalize)
+        .unwrap_or_else(|_| serde_json::Value::String(args.to_string()))
+}
+
+fn canonicalize(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(object) => serde_json::Value::Object(
+            object
+                .into_iter()
+                .filter(|(key, _)| {
+                    !matches!(
+                        key.as_str(),
+                        "timestamp" | "nonce" | "request_id" | "invocation_id" | "trace_id"
+                    )
+                })
+                .map(|(key, value)| (key, canonicalize(value)))
+                .collect(),
+        ),
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.into_iter().map(canonicalize).collect())
+        }
+        other => other,
+    }
+}
+
+fn value_fingerprint(value: &serde_json::Value) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.to_string().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 pub(super) struct AggregatedResponse {
@@ -224,6 +347,7 @@ impl LlmResponseAggregator {
 
 pub(super) enum ToolCallPlan {
     Stop(String),
+    Escalate(ToolResult),
     Reject(ToolResult),
     Execute,
 }
@@ -231,10 +355,17 @@ pub(super) enum ToolCallPlan {
 pub(super) fn plan_tool_call(call: &ToolCall, doom_loop: &mut DoomLoopDetector) -> ToolCallPlan {
     let name = &call.function.name;
     let args = &call.function.arguments;
-    if let Some(error) = doom_loop.check(name, args) {
-        return ToolCallPlan::Stop(error);
+    match doom_loop.check(name, args) {
+        ToolCallDecision::Stop(error) => return ToolCallPlan::Stop(error),
+        ToolCallDecision::Escalate(message) => {
+            let mut result = ToolResult::new(name.clone(), message);
+            result
+                .metadata
+                .insert("gewu.doom_escalation".into(), true.into());
+            return ToolCallPlan::Escalate(result);
+        }
+        ToolCallDecision::Allow => {}
     }
-    doom_loop.record(name.clone(), args.clone());
     if name.is_empty() {
         ToolCallPlan::Reject(ToolResult::new(
             name.clone(),
@@ -612,21 +743,41 @@ mod tests {
 
     #[test]
     fn repetition_predicate_counts_current_call_and_only_matching_suffix() {
-        let recent = VecDeque::from([
-            ("other".into(), "{}".into()),
-            ("tool".into(), "{}".into()),
-            ("tool".into(), "{}".into()),
-        ]);
-        assert!(repeats_at_threshold(&recent, "tool", "{}", 3));
-        assert!(!repeats_at_threshold(&recent, "tool", "{}", 4));
-        assert!(!repeats_at_threshold(&recent, "other", "{}", 2));
-        assert!(!repeats_at_threshold(&recent, "tool", "{ }", 2));
-        assert!(!repeats_at_threshold(&VecDeque::new(), "tool", "{}", 2));
+        let record = |tool: &str| CallRecord {
+            fingerprint: call_fingerprint(tool, "{}"),
+            result_fingerprint: "result".into(),
+            retryable: false,
+        };
+        let recent = VecDeque::from([record("other"), record("tool"), record("tool")]);
+        assert!(repeats_at_threshold(
+            &recent,
+            &call_fingerprint("tool", "{}"),
+            3
+        ));
+        assert!(!repeats_at_threshold(
+            &recent,
+            &call_fingerprint("tool", "{}"),
+            4
+        ));
+        assert!(!repeats_at_threshold(
+            &recent,
+            &call_fingerprint("other", "{}"),
+            2
+        ));
+        assert!(!repeats_at_threshold(
+            &recent,
+            &call_fingerprint("tool", r#"{"different":true}"#),
+            2
+        ));
+        assert!(!repeats_at_threshold(
+            &VecDeque::new(),
+            &call_fingerprint("tool", "{}"),
+            2
+        ));
         for threshold in [0, 1] {
             assert!(repeats_at_threshold(
                 &VecDeque::new(),
-                "tool",
-                "{}",
+                &call_fingerprint("tool", "{}"),
                 threshold
             ));
         }
@@ -639,13 +790,18 @@ mod tests {
             plan_tool_call(&call("", "{}"), &mut detector),
             ToolCallPlan::Reject(_)
         ));
+        detector.record_result("tool", "{}", Some(&ToolResult::new("tool", "output")));
         assert!(matches!(
             plan_tool_call(&call("tool", "{}"), &mut detector),
-            ToolCallPlan::Execute
+            ToolCallPlan::Escalate(_)
         ));
-        assert!(matches!(
-            plan_tool_call(&call("tool", "{}"), &mut detector),
-            ToolCallPlan::Stop(_)
-        ));
+    }
+
+    #[test]
+    fn canonical_args_ignore_volatile_fields_and_key_order() {
+        assert_eq!(
+            call_fingerprint("tool", r#"{"b":2,"timestamp":1,"a":1}"#),
+            call_fingerprint("tool", r#"{"a":1,"b":2,"timestamp":99}"#)
+        );
     }
 }

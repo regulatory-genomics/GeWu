@@ -2861,8 +2861,8 @@ mod tests {
                 },
             ]
         };
-        // More copies than the threshold: without the fix the run would keep
-        // looping; with it, it stops on the third identical call.
+        // More copies than the threshold: the first hit escalates, then the
+        // next unchanged repetition stops the run.
         let provider = MockProvider::new(vec![
             tool_call_response(),
             tool_call_response(),
@@ -2891,11 +2891,10 @@ mod tests {
             .filter(|e| matches!(e, AgentEvent::ToolFinish { .. }))
             .count();
         assert_eq!(
-            starts, finishes,
-            "every announced ToolStart must receive a ToolFinish"
+            starts + 1,
+            finishes,
+            "every announced ToolStart must receive a ToolFinish, plus the escalation response"
         );
-        // The third identical call triggers the detector before it is
-        // announced, so exactly threshold - 1 starts happen.
         assert_eq!(starts, 2);
         Ok(())
     }

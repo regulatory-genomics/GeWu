@@ -80,6 +80,10 @@ impl ToolBatch {
                         yield AgentEvent::Error { error: "Tool name is empty, skipping execution".to_string() };
                         slot.result = Some(Ok(result));
                     }
+                    ToolCallPlan::Escalate(result) => {
+                        yield AgentEvent::Status { message: "Repeated tool call detected; asking the agent to re-check current state.".to_string() };
+                        slot.result = Some(Ok(result));
+                    }
                     ToolCallPlan::Execute => {
                         let id = Uuid::new_v4().to_string();
                         slot.invocation_id = Some(id.clone());
@@ -157,6 +161,11 @@ impl ToolBatch {
             // conversation history stays deterministic regardless of
             // completion order.
             for slot in &mut self.slots {
+                doom_loop.record_result(
+                    &slot.call.function.name,
+                    &slot.call.function.arguments,
+                    slot.result.as_ref().and_then(|result| result.as_ref().ok()),
+                );
                 let mut normalized = normalize_tool_result(&slot.call, slot.result.take());
                 if let AgentEvent::ToolFinish { invocation_id, .. } = &mut normalized.finish {
                     *invocation_id = slot.invocation_id.clone();

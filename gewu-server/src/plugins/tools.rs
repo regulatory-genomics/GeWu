@@ -805,6 +805,18 @@ async fn invoke(
             .push_str(&format!("\n[GeWu plugin result: {id}]"));
     }
     result.metadata.insert("gewu.plugin".into(), metadata);
+    if let Some(error) = data.get("error") {
+        if let Some(retryable) = error.get("retryable").and_then(Value::as_bool) {
+            result
+                .metadata
+                .insert("gewu.retryable".into(), retryable.into());
+        }
+        if let Some(code) = error.get("code").and_then(Value::as_str) {
+            result
+                .metadata
+                .insert("gewu.error_code".into(), code.into());
+        }
+    }
     result.metadata.insert(
         "gewu.plugin.instanceId".into(),
         instance.activation.instance_id.clone().into(),
