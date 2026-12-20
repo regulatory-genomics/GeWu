@@ -15,6 +15,7 @@ import {mountChat} from '/chat-ui/chat.js';
   const SESSIONS_KEY = "gewu-gui-sessions";
   const GROUPS_KEY = "gewu-gui-session-visible-counts";
   const SESSION_PAGE = 5;
+  const SESSION_ALL = -1;
   const SESSIONS_WIDTH_KEY = "gewu-gui-session-sidebar-width";
   const MAX_RECONNECT_MS = 60000;
   const OPEN_VIEWS_KEY = endpoint => `gewu-open-views.v2:${endpoint}`;
@@ -324,7 +325,7 @@ import {mountChat} from '/chat-ui/chat.js';
       const saved = JSON.parse(localStorage.getItem(GROUPS_KEY) || "[]");
       if (Array.isArray(saved)) return new Map(saved.filter(entry =>
         Array.isArray(entry) && typeof entry[0] === "string"
-        && Number.isSafeInteger(entry[1]) && entry[1] >= 0));
+        && Number.isSafeInteger(entry[1]) && (entry[1] >= 0 || entry[1] === SESSION_ALL)));
     } catch {}
     return new Map();
   })();
@@ -355,20 +356,20 @@ import {mountChat} from '/chat-ui/chat.js';
   function applySessionFoldState() {
     for (const group of el.sessionSidebar.querySelectorAll("[data-session-workspace-group]")) {
       const count = visibleCounts.get(group.dataset.sessionWorkspaceGroup) ?? SESSION_PAGE;
+      const all = count === SESSION_ALL;
       const rows = [...group.querySelectorAll(".session-list > .session-row")];
       group.classList.toggle("collapsed", count === 0);
-      group.querySelector("[data-session-workspace-toggle]").setAttribute("aria-expanded", String(count > 0));
+      group.querySelector("[data-session-workspace-toggle]").setAttribute("aria-expanded", String(count !== 0));
       group.querySelector(".session-list").hidden = count === 0;
-      rows.forEach((row,index) => { row.hidden = index >= count && !row.classList.contains("active"); });
+      rows.forEach((row,index) => { row.hidden = !all && index >= count && !row.classList.contains("active"); });
       for (const toggle of group.querySelectorAll("[data-children-toggle]")) {
         setChildrenExpanded(toggle, expandedChildren.has(toggle.dataset.childrenToggle));
       }
       const remaining = rows.filter(row => row.hidden).length;
       const more = group.querySelector("[data-session-more]");
       more.hidden = remaining === 0;
-      more.textContent = `Show ${Math.min(SESSION_PAGE, remaining)} more`;
-      more.setAttribute("aria-expanded", String(count > SESSION_PAGE));
-      group.querySelector("[data-session-less]").hidden = count <= SESSION_PAGE;
+      more.textContent = `Show ${remaining} more`;
+      group.querySelector("[data-session-less]").hidden = !all && count <= SESSION_PAGE;
     }
   }
 
@@ -2740,8 +2741,7 @@ import {mountChat} from '/chat-ui/chat.js';
     }
     const more = event.target.closest("[data-session-more]");
     if (more) {
-      const id = more.dataset.sessionMore;
-      setVisibleCount(id, (visibleCounts.get(id) ?? SESSION_PAGE) + SESSION_PAGE);
+      setVisibleCount(more.dataset.sessionMore, SESSION_ALL);
       return;
     }
     const less = event.target.closest("[data-session-less]");
@@ -2799,10 +2799,6 @@ import {mountChat} from '/chat-ui/chat.js';
     if (tab) {
       const id = Number(tab.dataset.sessionTab);
       if (id !== state.active) send({ op: "switch_tab", tab: id });
-      else {
-        const workspace = tab.closest("[data-session-workspace-group]").dataset.sessionWorkspaceGroup;
-        if ((visibleCounts.get(workspace) ?? SESSION_PAGE) > SESSION_PAGE) setVisibleCount(workspace, SESSION_PAGE);
-      }
       if (narrowScreen()) setSessionsOpen(false, false);
     }
   });

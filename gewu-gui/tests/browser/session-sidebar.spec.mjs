@@ -144,6 +144,7 @@ test('long groups count only their workspace and keep the older active session v
     });
     expect(contrast).toBeGreaterThanOrEqual(4.5);
     await more.click();
+    await expect(cwd.locator('.session-row:visible')).toHaveCount(10);
     await cwd.locator(`[data-session-tab="${oldest}"]`).click();
     await cwd.locator('[data-session-less]').click();
     await expect(more).toHaveText('Show 4 more');

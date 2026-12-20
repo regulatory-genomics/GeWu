@@ -285,8 +285,8 @@ test('header creation, incremental reveal and reclick-to-compact share one group
       await expect(group.locator('[data-session-tab]')).toHaveCount(i+1);
       await ask(page, `Conversation ${i}`);
     }
-    // One page holds five rows; one reveal brings the seventh (oldest) into
-    // view, which is all the incremental-reveal path needs.
+    // One page holds five rows; one click on the more button reveals every
+    // remaining row, and clicking the active session keeps them open.
     await expect(group.locator('.session-row:visible')).toHaveCount(5);
     await group.locator('[data-session-more]').click();
     await expect(group.locator('.session-row:visible')).toHaveCount(7);
@@ -294,8 +294,10 @@ test('header creation, incremental reveal and reclick-to-compact share one group
     await oldest.click();
     await expect(page.locator('#transcript')).toContainText('Conversation 0');
     await group.locator('.session-row.active [data-session-tab]').click();
-    await expect(group.locator('.session-row:visible')).toHaveCount(6);
+    await expect(group.locator('.session-row:visible')).toHaveCount(7);
     await expect(group.locator('.session-row.active')).toBeVisible();
+    await group.locator('[data-session-less]').click();
+    await expect(group.locator('.session-row:visible')).toHaveCount(6);
     await page.reload();
     // The compacted one-page fold survives the reload: the rest of the group
     // is still behind Show more. (The reload can reorder rows by recent
