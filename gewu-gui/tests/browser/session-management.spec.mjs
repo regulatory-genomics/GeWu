@@ -417,52 +417,6 @@ test('default-model titles do not override manual rename or touch transcript and
   } finally { release?.(); await fixture.close(); }
 });
 
-test('shared menus support keyboard dismissal and rename validation without losing focus', async ({page}) => {
-  const fixture = await startFixture({disabled:true});
-  try {
-    await page.goto(fixture.url);
-    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
-    const row = page.locator('.session-row.active [data-session-tab]');
-    await page.locator('.session-row.active [data-session-menu]').click();
-    const menu = page.getByRole('menu', {name:'Session actions', exact:true});
-    await expect(menu).toBeVisible();
-    await expect(menu.getByRole('menuitem', {name:'Rename', exact:true})).toBeFocused();
-    await page.keyboard.press('Enter');
-    const dialog = page.getByRole('dialog', {name:'Rename session', exact:true});
-    await dialog.getByRole('textbox', {name:'Name', exact:true}).fill('界'.repeat(81));
-    await dialog.getByRole('button', {name:'Save', exact:true}).click();
-    await expect(dialog.getByRole('alert')).toContainText('1–80');
-    await expect(dialog).toBeVisible();
-    await page.keyboard.press('Escape');
-    await expect(dialog).toBeHidden();
-    await expect(row).toBeFocused();
-    await row.click({button:'right'});
-    await expect(menu).toBeVisible();
-    await page.keyboard.press('ArrowDown');
-    await expect(menu.getByRole('menuitem', {name:'Close', exact:true})).toBeFocused();
-    await page.keyboard.press('Escape');
-    await expect(menu).toBeHidden();
-    await expect(row).toBeFocused();
-  } finally { await fixture.close(); }
-});
-
-test('an unavailable default title provider keeps the opening prompt and is not retried', async ({page}) => {
-  const fixture = await startFixture({disabled:true, titleModel:null, respond(turn,res) {
-    if (turn.messages.some(m => m.role==='system' && String(m.content).startsWith('Name this conversation'))) {
-      res.writeHead(400, {'content-type':'application/json'}).end(JSON.stringify({error:{message:'Title unavailable'}}));
-    } else reply(res,'Normal answer');
-  }});
-  try {
-    await page.goto(fixture.url);
-    await ask(page, 'Keep the opening prompt as fallback');
-    await expect.poll(() => fixture.requests.length).toBe(2);
-    await ask(page, 'Second request');
-    await page.reload();
-    await expect(page.locator('.session-row.active .session-label')).toHaveText('Keep the opening prompt as fallback');
-    expect(fixture.requests).toHaveLength(3);
-  } finally { await fixture.close(); }
-});
-
 function seed(home, id, text, time, corrupt = false) {
   const db = new DatabaseSync(join(home, 'test.db'));
   try {

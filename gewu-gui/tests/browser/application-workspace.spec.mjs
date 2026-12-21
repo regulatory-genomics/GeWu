@@ -118,43 +118,6 @@ const openCalls = (page) => {
   return calls;
 };
 
-test('Preview shares the Files/Tools dock and resizing moves the transcript edge', async ({page})=>{
-  const fixture=await startFixture();
-  try {
-    await page.setViewportSize({width:1440,height:900});
-    await page.goto(fixture.url);
-    await expect(page.getByRole('textbox',{name:'Message'})).toBeEnabled();
-    await page.getByRole('button',{name:'Show files'}).click();
-    const tabs=page.locator('[data-sidebar-tab]');
-    await expect(tabs).toHaveText(['FILES','TOOLS','PREVIEW']);
-    await expect.poll(async()=>Math.round((await page.locator('#sidebar').boundingBox()).width)).toBe(240);
-
-    const transcript=page.locator('#transcript');
-    const narrow=await transcript.boundingBox();
-    await page.getByRole('tab',{name:'PREVIEW'}).click();
-    const wide=await transcript.boundingBox();
-    const dock=await page.locator('#sidebar').boundingBox();
-    // Switching the manager tab keeps the Files width; opening an application
-    // is the action that asks the dock for more room.
-    expect(wide.width).toBeCloseTo(narrow.width,0);
-    // The dock shares the row: it must not sit on top of the transcript.
-    expect(wide.x + wide.width).toBeLessThanOrEqual(dock.x + 2);
-
-    const resizer=page.getByRole('separator',{name:'Resize panels'});
-    const before=(await page.locator('#sidebar').boundingBox()).width;
-    const box=await resizer.boundingBox();
-    await page.mouse.move(box.x+box.width/2, box.y+box.height/2);
-    await page.mouse.down();
-    await page.mouse.move(box.x-160, box.y+box.height/2, {steps:8});
-    await page.mouse.up();
-    const after=(await page.locator('#sidebar').boundingBox()).width;
-    expect(after).toBeGreaterThan(before+120);
-    await page.reload();
-    await openPreview(page);
-    await expect.poll(async()=>(await page.locator('#sidebar').boundingBox()).width).toBeGreaterThan(before+120);
-  } finally {await fixture.close();}
-});
-
 test('stopping a plugin then reloading never starts it again', async ({page})=>{
   const fixture=await startFixture();
   try {

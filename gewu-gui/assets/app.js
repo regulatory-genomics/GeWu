@@ -141,6 +141,14 @@ import {mountChat} from '/chat-ui/chat.js';
     return false;
   }
 
+  function sidebarExplicitlyClosed() {
+    try {
+      return localStorage.getItem(SIDEBAR_KEY) === "closed";
+    } catch {
+      return false;
+    }
+  }
+
   function loadSessionsOpen() {
     try {
       const saved = localStorage.getItem(SESSIONS_KEY);
@@ -737,7 +745,7 @@ import {mountChat} from '/chat-ui/chat.js';
       send({op: 'list_profiles', tab});
     },
     onShow: ({automatic = false} = {}) => {
-      if (automatic && el.app.classList.contains("sidebar-collapsed")) return;
+      if (automatic && (narrowScreen() || sidebarExplicitlyClosed())) return;
       setSidebarOpen(true, false);
       setSidebarTab("preview");
       // An application needs room: at the default Files width its canvas is

@@ -2024,6 +2024,14 @@ impl GuiSession {
                         let tab_state = self.workspace.tab_mut(tab).expect("known");
                         tab_state.model.load_history(&messages);
                         tab_state.model.set_session(Some(id));
+                        tab_state.first_prompt = tab_state
+                            .model
+                            .blocks
+                            .iter()
+                            .filter_map(view::block_user_prompt)
+                            .map(str::trim)
+                            .find(|text| !text.is_empty())
+                            .map(str::to_owned);
                         tab_state
                             .model
                             .note("Conversation updated. Workspace files were NOT undone.");
