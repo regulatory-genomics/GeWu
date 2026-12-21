@@ -1,4 +1,6 @@
 import {expect,test} from '@playwright/test';
+import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import {reply,startFixture} from './fixtures.mjs';
 
 test('a jump-to-latest arrow appears away from the bottom and returns on click',async({page})=>{
@@ -173,5 +175,46 @@ test('jump-to-latest is instant under reduced motion',async({page})=>{
     })).toBeLessThanOrEqual(1);
     await expect(button).toBeHidden();
     await expect.poll(atBottom).toBe(true);
+  } finally {await fixture.close();}
+});
+
+test('jump-to-latest reaches the bottom after scrolling into paged history',async({page})=>{
+  const fixture=await startFixture({disabled:true,respond:(_turn,res)=>reply(res,'Seed answer')});
+  try {
+    await page.setViewportSize({width:1440,height:900});
+    await page.goto(fixture.url);
+    const prompt=page.getByRole('textbox',{name:'Message',exact:true});
+    await expect(page.locator('#transcript')).toContainText('connected');
+    await prompt.fill('Seed the history');
+    await prompt.press('Enter');
+    await expect(page.locator('#transcript')).toContainText('Seed answer');
+
+    // Grow the saved conversation past two pages so returning to the live
+    // edge evicts blocks the reader loaded above the initial window.
+    const db=new DatabaseSync(join(fixture.home,'test.db'));
+    db.exec('PRAGMA busy_timeout = 10000');
+    const owner=db.prepare('SELECT session_id FROM memory_messages LIMIT 1').get().session_id;
+    const insert=db.prepare('INSERT INTO memory_messages(session_id,content) VALUES (?,?)');
+    for(let index=0;index<250;index++) insert.run(owner,JSON.stringify({role:'assistant',content:`saved row ${index}`,reasoning:null,replay:null,tool_calls:null}));
+    db.close();
+    await fixture.restart();
+    await page.reload();
+
+    const transcript=page.locator('#transcript');
+    const button=page.getByRole('button',{name:'Scroll to latest',exact:true});
+    const atBottom=()=>transcript.evaluate(node=>node.scrollHeight-node.scrollTop-node.clientHeight<2);
+    const rendered=()=>page.locator('#transcript .block.assistant, #transcript .tool-row').count();
+    await expect(transcript).toContainText('saved row 249');
+    await expect(transcript).not.toContainText('saved row 0');
+
+    await transcript.evaluate(node=>{node.scrollTop=0;});
+    await expect.poll(rendered).toBeGreaterThan(150);
+    await expect(button).toBeVisible();
+
+    await transcript.evaluate(node=>{node.scrollTop=0;});
+    await button.click();
+    await expect.poll(atBottom).toBe(true);
+    await expect(button).toBeHidden();
+    expect(await rendered()).toBeLessThanOrEqual(150);
   } finally {await fixture.close();}
 });
