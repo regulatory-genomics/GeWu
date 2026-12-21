@@ -1870,6 +1870,30 @@ body {
 }
 #model-menu button:enabled:is(:hover, :focus-visible) { background: var(--line); outline: none; }
 #model-menu button:disabled, #model-control:disabled { opacity: .6; cursor: default; }
+#model-menu .model-group + .model-group {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line-strong);
+}
+#model-menu .model-group-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px 4px;
+  color: var(--text-dim);
+  font: 600 11px var(--sans);
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  overflow-wrap: anywhere;
+}
+#model-menu .model-group-label::before {
+  content: "";
+  flex: none;
+  width: 3px;
+  height: 11px;
+  border-radius: 2px;
+  background: var(--text-dim);
+}
 #model-menu hr { margin: 5px; border: 0; border-top: 1px solid var(--line-strong); }
 #model-menu [aria-checked="true"]::after { content: "✓" / ""; margin-left: auto; }
 .model-thinking::after, .model-back::before {

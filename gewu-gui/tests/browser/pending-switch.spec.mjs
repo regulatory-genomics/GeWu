@@ -85,6 +85,7 @@ test('single model keeps thinking accessible and typing room at 320px',async({pa
     expect((await page.locator('#prompt').boundingBox()).width).toBeGreaterThan(200);
     await model.press('Enter');
     const menu=page.locator('#model-menu');
+    await expect(menu.locator('.model-group-label')).toHaveCount(0);
     await expect(menu.getByRole('menuitemradio',{checked:true})).toBeDisabled();
     await page.keyboard.press('ArrowRight');
     await expect(menu.getByText('Back')).toBeVisible();

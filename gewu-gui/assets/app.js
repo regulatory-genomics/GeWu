@@ -1596,7 +1596,7 @@ import {mountChat} from '/chat-ui/chat.js';
     thinking = levels;
     modelMenu.replaceChildren();
     modelMenu.setAttribute("aria-label", levels ? "Thinking level" : "Model");
-    function row(label, action, checked) {
+    function row(label, action, checked, parent = modelMenu) {
       const button = document.createElement("button");
       button.type = "button";
       button.tabIndex = -1;
@@ -1604,20 +1604,51 @@ import {mountChat} from '/chat-ui/chat.js';
       button.setAttribute("role", checked === undefined ? "menuitem" : "menuitemradio");
       if (checked !== undefined) button.setAttribute("aria-checked", checked);
       button.addEventListener("click", action);
-      modelMenu.append(button);
+      parent.append(button);
       return button;
     }
     if (levels) row("Back", () => openModelMenu(false, true)).className = "model-back";
     const picker = levels ? efforts : models;
     if (!picker) row(modelControl.textContent.trim(), () => closeModelMenu(), true).disabled = true;
-    for (const option of picker?.options || []) {
-      const button = row(option.label, () => {
-        closeModelMenu();
-        if (option.selected) return;
-        const tab = Number(picker.dataset.tab);
-        send(levels ? {op:"switch_reasoning_effort", tab, effort:option.value} : {op:"switch_model", tab, model:option.value});
-      }, option.selected);
-      button.disabled = picker.disabled || option.disabled;
+    const choose = option => {
+      closeModelMenu();
+      if (option.selected) return;
+      const tab = Number(picker.dataset.tab);
+      send(levels ? {op:"switch_reasoning_effort", tab, effort:option.value} : {op:"switch_model", tab, model:option.value});
+    };
+    if (levels) {
+      for (const option of picker?.options || []) {
+        const button = row(option.label, () => choose(option), option.selected);
+        button.disabled = picker.disabled || option.disabled;
+      }
+    } else {
+      const groups = new Map();
+      for (const option of picker?.options || []) {
+        const slash = option.value.indexOf("/");
+        const endpoint = slash > 0 ? option.value.slice(0, slash) : "";
+        if (!groups.has(endpoint)) groups.set(endpoint, []);
+        groups.get(endpoint).push(option);
+      }
+      let index = 0;
+      for (const [endpoint, options] of groups) {
+        let parent = modelMenu;
+        if (groups.size > 1) {
+          parent = document.createElement("div");
+          parent.className = "model-group";
+          parent.setAttribute("role", "group");
+          const heading = document.createElement("div");
+          heading.className = "model-group-label";
+          heading.id = `model-group-${index++}`;
+          heading.textContent = endpoint || "Other";
+          parent.setAttribute("aria-labelledby", heading.id);
+          parent.append(heading);
+          modelMenu.append(parent);
+        }
+        for (const option of options) {
+          const button = row(option.label, () => choose(option), option.selected, parent);
+          button.disabled = picker.disabled || option.disabled;
+        }
+      }
     }
     let next;
     if (!levels) {
