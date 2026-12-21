@@ -288,10 +288,9 @@ async fn snapshot_history(
     session_id: &str,
     fallback: &[Message],
 ) -> (Vec<Message>, Option<i64>) {
-    match gewu_storage::load_session_page(&state.bootstrap.pool, session_id, None, 100).await {
+    match state.bootstrap.backend.page(session_id, None, 100).await {
         Ok((rows, cursor)) => {
-            let mut messages: Vec<Message> =
-                rows.into_iter().map(|row| row.message).collect();
+            let mut messages: Vec<Message> = rows.into_iter().map(|row| row.message).collect();
             append_live_tail(&mut messages, fallback);
             (messages, cursor)
         }
@@ -476,6 +475,37 @@ fn title_message(session_id: &str, title: String) -> ServerMessage {
     }
 }
 
+/// Prompt for one-shot title generation when a session still lacks a title
+/// and no request currently claims one.
+async fn next_title_prompt(
+    state: &ServerState,
+    session_id: &str,
+    incoming: &str,
+) -> Option<String> {
+    if state.bootstrap.titles.is_none() {
+        return None;
+    }
+    let pool = &state.bootstrap.pool;
+    if let Ok(Some(_)) = gewu_storage::session_title(pool, session_id).await {
+        return None;
+    }
+    if let Ok(Some(_)) = gewu_storage::session_title_claim(pool, session_id).await {
+        return None;
+    }
+    let prompt = match gewu_storage::first_user_prompt(pool, session_id).await {
+        Ok(Some(prompt)) => prompt,
+        Ok(None) => incoming.to_string(),
+        Err(error) => {
+            tracing::debug!(
+                "Stored first prompt unavailable for title: {}",
+                gewu_core::redaction::redact_text(&error.to_string())
+            );
+            incoming.to_string()
+        }
+    };
+    (!prompt.trim().is_empty()).then_some(prompt)
+}
+
 /// Applies a declared allowlist to a profile's tool set.
 ///
 /// Built-in profiles have a fixed tool set; a bound session keeps only the
@@ -537,7 +567,7 @@ async fn publish_idle_snapshot(state: &ServerState, session_id: &str, messages: 
 /// clone and written with non-blocking sends. A subscriber that stops reading
 /// is disconnected instead of stalling the running turn.
 async fn attach_subscriber(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     session_id: &str,
     mut subscriber: Subscriber,
 ) -> Result<(), RequestError> {
@@ -546,6 +576,24 @@ async fn attach_subscriber(
     let title = gewu_storage::session_title(&state.bootstrap.pool, session_id)
         .await
         .map_err(|error| RequestError::Failed(error.to_string()))?;
+    if !is_child
+        && title.is_none()
+        && let Some(owner) = state
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .map(|session| Arc::downgrade(&session.inbox))
+        && let Some(prompt) = next_title_prompt(state, session_id, "").await
+    {
+        tokio::spawn(generate_session_title(
+            Arc::downgrade(state),
+            session_id.to_owned(),
+            owner,
+            crate::bootstrap::new_session_id(),
+            prompt,
+        ));
+    }
     let turn = state.turns.lock().await.get(session_id).cloned();
     // Replay material is gathered before the turn is locked so the critical
     // section below stays free of storage and socket waits.
@@ -675,7 +723,10 @@ async fn fresh_turn(
     let messages = session.agent.lock().await.memory.messages().to_vec();
     let history_upper = if subscriber.child.is_some() {
         Some(
-            gewu_storage::session_high_water(&state.bootstrap.pool, session_id)
+            state
+                .bootstrap
+                .backend
+                .high_water(session_id)
                 .await
                 .map_err(|e| RequestError::Failed(e.to_string()))?,
         )
@@ -1427,6 +1478,7 @@ impl ServerState {
                 name: &resolved.base,
                 provider,
                 pool: self.bootstrap.pool.clone(),
+                memory: self.bootstrap.backend.clone(),
                 working_directory: workspace_path.clone(),
                 additional_tools: extra_tools.clone(),
                 skills: if scoped {
@@ -1700,6 +1752,7 @@ impl ServerState {
                     self.bootstrap.agents.clone(),
                     self.bootstrap.image_limits,
                 )
+                .with_memory(self.bootstrap.backend.clone())
                 .with_experts(catalog)
                 .with_resources(self.bootstrap.workflow_resources.clone())
                 .with_workspace_roots(self.bootstrap.workspace_roots.clone());
@@ -1940,6 +1993,7 @@ impl ServerState {
                 name: &agent_name,
                 provider: provider.clone(),
                 pool: self.bootstrap.pool.clone(),
+                memory: self.bootstrap.backend.clone(),
                 working_directory: workspace_path.clone(),
                 additional_tools: self.workflow_tools(&workspace_path).await?,
                 skills: self.bootstrap.skills.clone(),
@@ -2681,6 +2735,7 @@ async fn apply_agent_switch(
         name: target,
         provider: session.provider.clone(),
         pool: state.bootstrap.pool.clone(),
+        memory: state.bootstrap.backend.clone(),
         working_directory: std::path::PathBuf::from(&session.workspace.path),
         additional_tools: state
             .workflow_tools(Path::new(&session.workspace.path))
@@ -3143,22 +3198,15 @@ async fn handle_request(
             }
             let result = async {
                 let reminder = current.agent.lock().await.reminder().clone();
-                let (messages, restored_reminder) = gewu_storage::revert_chat(
-                    &state.bootstrap.pool,
-                    &current.session_id,
-                    turn,
-                    undo,
-                    Some(&reminder),
-                )
-                .await?;
-                let memory = gewu_storage::SqliteMemory::new(
-                    state.bootstrap.pool.clone(),
-                    current.session_id.clone(),
-                )
-                .await?;
+                let (messages, restored_reminder) = state
+                    .bootstrap
+                    .backend
+                    .revert(&current.session_id, turn, undo, Some(&reminder))
+                    .await?;
+                let memory = state.bootstrap.backend.open(&current.session_id).await?;
                 {
                     let mut agent = current.agent.lock().await;
-                    agent.memory = Box::new(memory);
+                    agent.memory = memory;
                     // The measured prefix is gone with the reverted messages;
                     // the meter re-anchors after the next request.
                     agent.forget_prompt_measurement().await;
@@ -3998,7 +4046,10 @@ async fn handle_request(
         }
 
         Op::ListSessions => {
-            let sessions = gewu_storage::list_sessions(&state.bootstrap.pool)
+            let sessions = state
+                .bootstrap
+                .backend
+                .list()
                 .await
                 .map_err(|e| RequestError::Failed(e.to_string()))?;
             Ok(Handled::Reply(ServerMessage::Sessions {
@@ -4013,7 +4064,10 @@ async fn handle_request(
                     "op 'get_session' requires a 'session_id' string".to_string(),
                 ));
             };
-            let stored = gewu_storage::load_session(&state.bootstrap.pool, &session_id)
+            let stored = state
+                .bootstrap
+                .backend
+                .load(&session_id)
                 .await
                 .map_err(|e| RequestError::Failed(e.to_string()))?;
             Ok(Handled::Reply(ServerMessage::Session {
@@ -4029,14 +4083,16 @@ async fn handle_request(
                     "op 'get_session_page' requires a 'session_id' string".to_string(),
                 ));
             };
-            let (stored, next_cursor) = gewu_storage::load_session_page(
-                &state.bootstrap.pool,
-                &session_id,
-                request.before_id,
-                request.page_limit.unwrap_or(100),
-            )
-            .await
-            .map_err(|e| RequestError::Failed(e.to_string()))?;
+            let (stored, next_cursor) = state
+                .bootstrap
+                .backend
+                .page(
+                    &session_id,
+                    request.before_id,
+                    request.page_limit.unwrap_or(100),
+                )
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
             Ok(Handled::Reply(ServerMessage::SessionPage {
                 id: request.id,
                 session_id,
@@ -4061,7 +4117,7 @@ async fn handle_request(
                     gewu_storage::subagent_descendants(&state.bootstrap.pool, &session_id).await?;
                 owners.push(session_id.clone());
                 state.bash_jobs.cleanup(Some(&owners)).await?;
-                gewu_storage::delete_session(&state.bootstrap.pool, &session_id).await
+                state.bootstrap.backend.delete(&session_id).await
             }
             .await
             .map_err(|e| RequestError::Failed(e.to_string()));
@@ -4089,7 +4145,10 @@ async fn handle_request(
                 return Err(RequestError::Failed("session is busy".into()));
             }
             let result = async {
-                let source = gewu_storage::list_sessions(&state.bootstrap.pool)
+                let source = state
+                    .bootstrap
+                    .backend
+                    .list()
                     .await?
                     .into_iter()
                     .find(|summary| summary.session_id == source_id)
@@ -4101,7 +4160,10 @@ async fn handle_request(
                     .or(source.first_prompt.as_deref())
                     .unwrap_or("conversation");
                 let title = format!("Fork of {base}");
-                gewu_storage::fork_session(&state.bootstrap.pool, &source_id, &target_id, &title)
+                state
+                    .bootstrap
+                    .backend
+                    .fork(&source_id, &target_id, &title)
                     .await?;
                 Ok::<_, anyhow::Error>(gewu_protocol::SessionSummary {
                     agent: source.agent,
@@ -4257,15 +4319,12 @@ async fn handle_request(
                     "session is unavailable for prompt admission".into(),
                 ));
             }
-            let admit_order = gewu_storage::admit_prompt(
-                &state.bootstrap.pool,
-                &current.session_id,
-                &input_id,
-                &text,
-                delivery.as_str(),
-            )
-            .await
-            .map_err(|e| RequestError::Failed(e.to_string()))?;
+            let admit_order = state
+                .bootstrap
+                .backend
+                .admit_prompt(&current.session_id, &input_id, &text, delivery.as_str())
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
             current.inbox.steering.unpause();
             current.inbox.steering.wake();
             Ok(Handled::Reply(ServerMessage::PromptAdmitted {
@@ -4402,8 +4461,11 @@ async fn handle_request(
                 }
             }
             let request_id = crate::bootstrap::new_session_id();
-            if let Err(e) =
-                gewu_storage::commit_chat_revert(&state.bootstrap.pool, &current.session_id).await
+            if let Err(e) = state
+                .bootstrap
+                .backend
+                .commit_revert(&current.session_id)
+                .await
             {
                 state.release_session(&current.session_id).await;
                 return Err(RequestError::Failed(e.to_string()));
@@ -4529,7 +4591,11 @@ async fn start_session_turn(
     let (mut messages, original_tools, history_upper) = {
         let mut agent = session.agent.lock().await;
         let history_upper = if session.inbox.child.is_some() {
-            match gewu_storage::session_high_water(&state.bootstrap.pool, &session.session_id).await
+            match state
+                .bootstrap
+                .backend
+                .high_water(&session.session_id)
+                .await
             {
                 Ok(upper) => Some(upper),
                 Err(error) => {
@@ -4572,12 +4638,7 @@ async fn start_session_turn(
         };
         (agent.memory.messages().to_vec(), previous, history_upper)
     };
-    let title_prompt = (state.bootstrap.titles.is_some()
-        && !input.prompt.trim().is_empty()
-        && !messages
-            .iter()
-            .any(|message| matches!(message, Message::User { .. })))
-    .then(|| input.prompt.clone());
+    let title_prompt = next_title_prompt(&state, &session.session_id, &input.prompt).await;
     let AskInput { prompt, media } = &mut input;
     if !prompt.is_empty() || !media.is_empty() {
         session.inbox.steering.unpause();
@@ -4821,10 +4882,12 @@ async fn start_session_turn(
             live.messages = agent.memory.messages().to_vec();
             drop(agent);
             if session.inbox.child.is_some() {
-                live.history_upper =
-                    gewu_storage::session_high_water(&state.bootstrap.pool, &session.session_id)
-                        .await
-                        .ok();
+                live.history_upper = state
+                    .bootstrap
+                    .backend
+                    .high_water(&session.session_id)
+                    .await
+                    .ok();
             }
             live.frames.clear();
             live.bytes = 0;
@@ -4939,6 +5002,16 @@ async fn generate_session_title(
     )
     .await
     else {
+        // Release our claim so a later turn or subscribe can retry; the
+        // delete is fenced by request id so a newer claim is untouched.
+        if let Err(error) =
+            gewu_storage::release_session_title_claim(&pool, &session_id, &request_id).await
+        {
+            tracing::debug!(
+                "Could not release session title claim: {}",
+                gewu_core::redaction::redact_text(&error.to_string())
+            );
+        }
         return;
     };
     let Some(state) = owner.upgrade() else { return };
@@ -4973,7 +5046,12 @@ async fn inbox_should_resume(
         return false;
     }
     for delivery in ["steer", "queue"] {
-        match gewu_storage::pending_prompts(&state.bootstrap.pool, session_id, delivery, 1).await {
+        match state
+            .bootstrap
+            .backend
+            .pending_prompts(session_id, delivery, 1)
+            .await
+        {
             Ok(rows) if !rows.is_empty() => return inbox.durable_ready(),
             Ok(_) => {}
             Err(error) => {
@@ -5022,9 +5100,7 @@ async fn watch_inbox(
             state.release_session(&session.session_id).await;
             continue;
         }
-        if let Err(error) =
-            gewu_storage::commit_chat_revert(&state.bootstrap.pool, &session_id).await
-        {
+        if let Err(error) = state.bootstrap.backend.commit_revert(&session_id).await {
             inbox.pause();
             state.fail_task_start(&session, error.to_string()).await;
             state.release_session(&session_id).await;
@@ -6985,6 +7061,9 @@ mod tests {
         token: Option<&str>,
     ) -> Arc<ServerState> {
         let bash_jobs: Arc<gewu_tools::bash_jobs::BashJobs> = Arc::default();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_lazy("sqlite::memory:")
+            .unwrap();
         Arc::new(ServerState {
             task_admission: Mutex::new(()),
             task_changes: tokio::sync::watch::channel(0).0,
@@ -6994,9 +7073,8 @@ mod tests {
                 expert_config: Default::default(),
                 bash_jobs,
                 provider: provider.clone(),
-                pool: sqlx::sqlite::SqlitePoolOptions::new()
-                    .connect_lazy("sqlite::memory:")
-                    .unwrap(),
+                backend: Arc::new(gewu_storage::SqliteBackend::new(pool.clone())),
+                pool,
                 store_id: "test-store".to_string(),
                 mcp_tools: Vec::new(),
                 plugins: Default::default(),
@@ -7064,6 +7142,136 @@ mod tests {
             questions: Arc::new(gewu_core::QuestionBroker::new()),
             lifecycle: Mutex::new(()),
         })
+    }
+
+    /// Backend wrapper that records how the server reaches it, proving the
+    /// server goes through the injected `SessionBackend` seam.
+    struct CountingBackend {
+        inner: Arc<dyn gewu_core::traits::SessionBackend>,
+        opened: AtomicUsize,
+        listed: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl gewu_core::traits::MemoryFactory for CountingBackend {
+        async fn open(
+            &self,
+            session_id: &str,
+        ) -> anyhow::Result<Box<dyn gewu_core::traits::Memory>> {
+            self.opened.fetch_add(1, Ordering::SeqCst);
+            self.inner.open(session_id).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl gewu_core::traits::HistoryStore for CountingBackend {
+        async fn load(
+            &self,
+            session_id: &str,
+        ) -> anyhow::Result<Vec<gewu_core::types::StoredMessage>> {
+            self.inner.load(session_id).await
+        }
+
+        async fn page(
+            &self,
+            session_id: &str,
+            before_id: Option<i64>,
+            limit: u32,
+        ) -> anyhow::Result<(Vec<gewu_core::types::StoredMessage>, Option<i64>)> {
+            self.inner.page(session_id, before_id, limit).await
+        }
+
+        async fn high_water(&self, session_id: &str) -> anyhow::Result<i64> {
+            self.inner.high_water(session_id).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl gewu_core::traits::SessionStore for CountingBackend {
+        async fn list(&self) -> anyhow::Result<Vec<gewu_core::types::SessionSummary>> {
+            self.listed.fetch_add(1, Ordering::SeqCst);
+            self.inner.list().await
+        }
+
+        async fn delete(&self, session_id: &str) -> anyhow::Result<u64> {
+            self.inner.delete(session_id).await
+        }
+
+        async fn fork(&self, source: &str, target: &str, title: &str) -> anyhow::Result<()> {
+            self.inner.fork(source, target, title).await
+        }
+
+        async fn admit_prompt(
+            &self,
+            session_id: &str,
+            input_id: &str,
+            text: &str,
+            delivery: &str,
+        ) -> anyhow::Result<i64> {
+            self.inner
+                .admit_prompt(session_id, input_id, text, delivery)
+                .await
+        }
+
+        async fn pending_prompts(
+            &self,
+            session_id: &str,
+            delivery: &str,
+            limit: i64,
+        ) -> anyhow::Result<Vec<(String, String)>> {
+            self.inner
+                .pending_prompts(session_id, delivery, limit)
+                .await
+        }
+
+        async fn revert(
+            &self,
+            session_id: &str,
+            turn: Option<usize>,
+            undo: bool,
+            reminder: Option<&gewu_core::agent::Reminder>,
+        ) -> anyhow::Result<(Vec<Message>, Option<gewu_core::agent::Reminder>)> {
+            self.inner.revert(session_id, turn, undo, reminder).await
+        }
+
+        async fn commit_revert(&self, session_id: &str) -> anyhow::Result<()> {
+            self.inner.commit_revert(session_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_backend_serves_memory_creation_and_session_listing() {
+        let mut state = server_state_with_token(TestLlm::plain(), None);
+        let inner: Arc<dyn gewu_core::traits::SessionBackend> = Arc::new(
+            gewu_storage::SqliteBackend::new(state.bootstrap.pool.clone()),
+        );
+        let backend = Arc::new(CountingBackend {
+            inner,
+            opened: AtomicUsize::new(0),
+            listed: AtomicUsize::new(0),
+        });
+        Arc::get_mut(&mut state).unwrap().bootstrap.backend = backend.clone();
+
+        let mut bound = None;
+        let _session = state
+            .get_or_create_session(&mut bound, None, None)
+            .await
+            .unwrap();
+        assert_eq!(backend.opened.load(Ordering::SeqCst), 1);
+
+        let reply = handle_request(
+            &state,
+            &mut bound,
+            &mut None,
+            ClientRequest::list_sessions("list"),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reply,
+            Handled::Reply(ServerMessage::Sessions { .. })
+        ));
+        assert_eq!(backend.listed.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -7414,6 +7622,7 @@ mod tests {
             .unwrap();
         {
             let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+            bootstrap.backend = Arc::new(gewu_storage::SqliteBackend::new(pool.clone()));
             bootstrap.pool = pool;
             bootstrap.working_directory = cwd.path().to_string_lossy().to_string();
             bootstrap.workspace_roots = Arc::new(BTreeMap::from([
@@ -7617,6 +7826,7 @@ mod tests {
         let mut state = server_state_with(TestLlm::plain());
         {
             let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+            bootstrap.backend = Arc::new(gewu_storage::SqliteBackend::new(pool.clone()));
             bootstrap.pool = pool;
             bootstrap.working_directory = cwd.path().to_string_lossy().to_string();
             bootstrap.workspace_roots =
@@ -7670,6 +7880,7 @@ mod tests {
         let mut state = server_state_with(TestLlm::plain());
         {
             let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+            bootstrap.backend = Arc::new(gewu_storage::SqliteBackend::new(pool.clone()));
             bootstrap.pool = pool;
             bootstrap.working_directory = cwd.path().to_string_lossy().to_string();
             bootstrap.workspace_roots =
@@ -7719,6 +7930,7 @@ mod tests {
         let mut state = server_state_with(TestLlm::plain());
         {
             let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+            bootstrap.backend = Arc::new(gewu_storage::SqliteBackend::new(pool.clone()));
             bootstrap.pool = pool;
             bootstrap.working_directory = cwd.path().to_string_lossy().to_string();
             bootstrap.workspace_roots =
@@ -7773,6 +7985,7 @@ mod tests {
         let mut state = server_state_with(TestLlm::plain());
         {
             let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+            bootstrap.backend = Arc::new(gewu_storage::SqliteBackend::new(pool.clone()));
             bootstrap.pool = pool;
             bootstrap.working_directory = cwd.path().to_string_lossy().to_string();
             bootstrap.workspace_roots = Arc::new(BTreeMap::from([
@@ -7882,6 +8095,7 @@ mod tests {
         let mut state = server_state_with(TestLlm::plain());
         {
             let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+            bootstrap.backend = Arc::new(gewu_storage::SqliteBackend::new(pool.clone()));
             bootstrap.pool = pool;
             bootstrap.working_directory = cwd.path().to_string_lossy().to_string();
             bootstrap.workspace_roots = Arc::new(BTreeMap::from([
@@ -8215,6 +8429,7 @@ mod tests {
         let mut state = server_state_with(TestLlm::plain());
         {
             let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+            bootstrap.backend = Arc::new(gewu_storage::SqliteBackend::new(pool.clone()));
             bootstrap.pool = pool;
         }
         let mut session = None;
@@ -9158,6 +9373,7 @@ mod tests {
                 expert_config: Default::default(),
                 bash_jobs: Arc::default(),
                 provider: TestLlm::plain(),
+                backend: Arc::new(gewu_storage::SqliteBackend::new(pool.clone())),
                 pool,
                 store_id: "test-store".to_string(),
                 mcp_tools: Vec::new(),

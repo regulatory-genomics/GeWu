@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, anyhow};
+use gewu_core::traits::{HistoryStore, SessionStore};
 use gewu_core::types::{ContentPart, Message};
-use gewu_storage::{list_sessions, load_session};
+use gewu_storage::SqliteBackend;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::path::{Path, PathBuf};
@@ -40,7 +41,7 @@ async fn open_read_only(path: &Path) -> Result<SqlitePool> {
 }
 
 async fn print_sessions(pool: &SqlitePool) -> Result<()> {
-    let sessions = list_sessions(pool).await?;
+    let sessions = SqliteBackend::new(pool.clone()).list().await?;
     if sessions.is_empty() {
         println!("No memory sessions found.");
         return Ok(());
@@ -57,7 +58,7 @@ async fn print_sessions(pool: &SqlitePool) -> Result<()> {
 }
 
 async fn print_session(pool: &SqlitePool, session_id: &str) -> Result<()> {
-    let messages = load_session(pool, session_id).await?;
+    let messages = SqliteBackend::new(pool.clone()).load(session_id).await?;
     if messages.is_empty() {
         return Err(anyhow!("No memory found for session '{}'", session_id));
     }
@@ -216,7 +217,7 @@ mod tests {
         )
         .await?;
 
-        let sessions = list_sessions(&pool).await?;
+        let sessions = SqliteBackend::new(pool.clone()).list().await?;
         assert_eq!(sessions[0].session_id, "newer");
         assert_eq!(sessions[1].session_id, "older");
         Ok(())
@@ -249,7 +250,7 @@ mod tests {
         )
         .await?;
 
-        let messages = load_session(&pool, "session").await?;
+        let messages = SqliteBackend::new(pool.clone()).load("session").await?;
         assert_eq!(format_message(&messages[0].message).1, "first");
         assert_eq!(format_message(&messages[1].message).1, "second");
         Ok(())

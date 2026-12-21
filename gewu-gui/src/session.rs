@@ -1093,7 +1093,6 @@ impl GuiSession {
             Err(error) => Err(error),
         };
         let tab = self.workspace.tab_mut(tab_id).expect("known tab");
-        tab.pending_prompt = None;
         let mut loaded_history = false;
         match loaded {
             Ok((messages, cursor)) => {
@@ -3203,6 +3202,14 @@ impl GuiSession {
                     // The draft holds a conversation now, so other windows may
                     // show it too.
                     tab.local = false;
+                    if !prompt.is_empty()
+                        && tab
+                            .first_prompt
+                            .as_deref()
+                            .map_or(true, |first| first.trim().is_empty())
+                    {
+                        tab.first_prompt = Some(prompt.clone());
+                    }
                 }
                 if self.conns.get(&tab_id).is_some_and(|conn| conn.observing) {
                     // The observer receives the authoritative new-turn snapshot;

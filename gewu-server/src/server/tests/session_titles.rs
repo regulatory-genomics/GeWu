@@ -382,3 +382,167 @@ async fn inbox_auto_continuation_does_not_request_a_second_title_or_lose_the_pen
     watch_connection.await.unwrap().unwrap();
     state.shutdown_turns().await;
 }
+
+/// Title provider that always fails, recording the prompts it was asked to
+/// name and how many requests it received.
+struct FailingTitleLlm {
+    prompts: std::sync::Mutex<Vec<String>>,
+    sends: std::sync::atomic::AtomicUsize,
+}
+
+impl FailingTitleLlm {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            prompts: std::sync::Mutex::new(Vec::new()),
+            sends: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        self.prompts.lock().unwrap().clone()
+    }
+
+    fn sends(&self) -> usize {
+        self.sends.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl gewu_core::traits::LlmProvider for FailingTitleLlm {
+    fn build(
+        &self,
+        messages: &[Message],
+        _: &[Arc<dyn gewu_core::traits::Tool>],
+    ) -> std::result::Result<Value, Box<dyn Error + Send + Sync>> {
+        if let Some(text) = messages.iter().find_map(|message| match message {
+            Message::User { content } => content.iter().find_map(|part| match part {
+                ContentPart::Text { text } => Some(text.clone()),
+                _ => None,
+            }),
+            _ => None,
+        }) {
+            self.prompts.lock().unwrap().push(text);
+        }
+        Ok(serde_json::json!({}))
+    }
+
+    async fn send<'a>(
+        &'a self,
+        _: Value,
+    ) -> std::result::Result<
+        futures::stream::BoxStream<
+            'a,
+            std::result::Result<gewu_core::types::ProviderEvent, Box<dyn Error + Send + Sync>>,
+        >,
+        Box<dyn Error + Send + Sync>,
+    > {
+        self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Box::pin(futures::stream::iter(vec![Ok(
+            gewu_core::types::ProviderEvent::Error {
+                error: "title failed".into(),
+            },
+        )])))
+    }
+
+    async fn list_models(&self) -> std::result::Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+        Ok(vec![])
+    }
+}
+
+#[tokio::test]
+async fn a_failed_title_releases_its_claim_and_retries_from_the_stored_first_prompt() {
+    let title = FailingTitleLlm::new();
+    let mut state = server_state_with(TestLlm::plain());
+    Arc::get_mut(&mut state).unwrap().bootstrap.titles = Some(title.clone());
+    let (id, input, mut output, connection) = connect(&state, None).await;
+    ask(&input, &mut output, "first prompt").await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let claim = gewu_storage::session_title_claim(&state.bootstrap.pool, &id)
+            .await
+            .unwrap();
+        if title.sends() >= 1 && claim.is_none() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "failed title claim was not released"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(title.prompts(), vec!["first prompt".to_string()]);
+    assert_eq!(
+        gewu_storage::session_title(&state.bootstrap.pool, &id)
+            .await
+            .unwrap(),
+        None
+    );
+
+    ask(&input, &mut output, "follow up").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let claim = gewu_storage::session_title_claim(&state.bootstrap.pool, &id)
+            .await
+            .unwrap();
+        if title.sends() >= 2 && claim.is_none() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "failed title retry did not run"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        title.prompts(),
+        vec!["first prompt".to_string(), "first prompt".to_string()]
+    );
+    drop(input);
+    connection.await.unwrap().unwrap();
+    state.shutdown_turns().await;
+}
+
+#[tokio::test]
+async fn subscribing_to_an_untitled_session_titles_it_from_stored_history() {
+    let title = RecordingLlm::gated();
+    title.release_first_send();
+    let state = titled_state(TestLlm::plain(), &title);
+    let id = "stored-untitled";
+    let session = state
+        .get_or_create_session(&mut None, Some(id.into()), None)
+        .await
+        .unwrap();
+    session
+        .agent
+        .lock()
+        .await
+        .memory
+        .add_message(Message::User {
+            content: vec![ContentPart::Text {
+                text: "earlier prompt".into(),
+            }],
+        })
+        .await;
+    drop(session);
+
+    let (_, input, _output, connection) = connect(&state, Some(id)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let stored = gewu_storage::session_title(&state.bootstrap.pool, id)
+            .await
+            .unwrap();
+        if stored.as_deref() == Some("ok") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "subscribing did not title the session"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(title.requests(), vec![vec!["earlier prompt".to_string()]]);
+    drop(input);
+    connection.await.unwrap().unwrap();
+    state.shutdown_turns().await;
+}

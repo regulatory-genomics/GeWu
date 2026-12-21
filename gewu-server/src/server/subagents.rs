@@ -215,9 +215,7 @@ pub(super) async fn snapshot(
         let (messages, cursor) = if live.busy {
             super::snapshot_history(state, session_id, &live.messages).await
         } else {
-            match gewu_storage::load_session_page(&state.bootstrap.pool, session_id, None, 100)
-                .await
-            {
+            match state.bootstrap.backend.page(session_id, None, 100).await {
                 Ok((rows, cursor)) => (rows.into_iter().map(|row| row.message).collect(), cursor),
                 Err(_) => super::snapshot_history(state, session_id, &live.messages).await,
             }
@@ -277,8 +275,7 @@ pub(super) async fn subscribe(
                 "task_owner_replaced: child view is no longer available"
             );
         }
-        let history_upper =
-            gewu_storage::session_high_water(&state.bootstrap.pool, &task_id).await?;
+        let history_upper = state.bootstrap.backend.high_water(&task_id).await?;
         let page = gewu_storage::get_subagent_page(
             &state.bootstrap.pool,
             &owner,

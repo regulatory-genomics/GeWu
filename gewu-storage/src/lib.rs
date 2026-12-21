@@ -48,8 +48,9 @@ pub mod workflows;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use gewu_core::traits::{Memory, SessionStateStore};
+use gewu_core::traits::{HistoryStore, Memory, MemoryFactory, SessionStateStore, SessionStore};
 use gewu_core::types::{ContentPart, Message};
+pub use gewu_core::types::{StoredMessage, TurnGone};
 use sqlx::{Row, sqlite::SqlitePool};
 use tracing::{error, info};
 
@@ -616,32 +617,6 @@ pub async fn commit_chat_revert(pool: &SqlitePool, session_id: &str) -> Result<(
     Ok(())
 }
 
-/// Error for a revert whose requested user turn is no longer in the stored
-/// conversation: the client's transcript and durable history have drifted
-/// (for example, an interrupted turn dropped its unanswered prompt).
-///
-/// Kept as a typed error so a caller can tell it apart from a storage failure
-/// and resynchronise the client instead of reporting a generic error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TurnGone {
-    /// The turn index the client asked for.
-    pub turn: usize,
-    /// User turns actually present in the stored history.
-    pub available: usize,
-}
-
-impl std::fmt::Display for TurnGone {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "turn {} is no longer in the conversation ({} turns available)",
-            self.turn, self.available
-        )
-    }
-}
-
-impl std::error::Error for TurnGone {}
-
 /// Revert to the zero-based user turn, or restore the last staged revert.
 /// Only conversation rows are touched, never workspace files.
 ///
@@ -1098,17 +1073,6 @@ impl SessionStateStore for SqliteSessionStateStore {
     }
 }
 
-/// One stored message together with its database identity.
-#[derive(Debug, Clone)]
-pub struct StoredMessage {
-    /// Auto-incrementing row id (insertion order).
-    pub id: i64,
-    /// Human-readable local timestamp of the row.
-    pub created_at: String,
-    /// The deserialized conversation message.
-    pub message: Message,
-}
-
 /// Whether the persistent-memory table has been created yet.
 ///
 /// A fresh database has no table until the first agent session is created, so
@@ -1127,6 +1091,79 @@ pub async fn session_title(pool: &SqlitePool, session_id: &str) -> Result<Option
     SqliteSessionStateStore::new(pool.clone())
         .load(session_id, "gewu.session.title")
         .await
+}
+
+/// The request ID currently claiming one-shot title generation, if any.
+pub async fn session_title_claim(pool: &SqlitePool, session_id: &str) -> Result<Option<String>> {
+    SqliteSessionStateStore::new(pool.clone())
+        .load(session_id, "gewu.session.title.claim")
+        .await
+}
+
+/// Clears a title claim so a later attempt may claim again.
+///
+/// Fenced by `request_id`: a stale generator can never release a newer claim.
+pub async fn release_session_title_claim(
+    pool: &SqlitePool,
+    session_id: &str,
+    request_id: &str,
+) -> Result<()> {
+    ensure_session_state(pool).await?;
+    sqlx::query(
+        "DELETE FROM session_state
+         WHERE session_id = ? AND key = 'gewu.session.title.claim' AND value = ?",
+    )
+    .bind(session_id)
+    .bind(request_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Clears every title claim, returning how many rows were removed.
+///
+/// Claims belong to in-process generation tasks, so any left in the database
+/// at server startup are stale (for example after a crash) and would block a
+/// retry forever.
+pub async fn clear_stale_title_claims(pool: &SqlitePool) -> Result<u64> {
+    ensure_session_state(pool).await?;
+    Ok(
+        sqlx::query("DELETE FROM session_state WHERE key = 'gewu.session.title.claim'")
+            .execute(pool)
+            .await?
+            .rows_affected(),
+    )
+}
+
+/// First non-empty user text stored for a session, used to title sessions
+/// whose opening title request did not complete.
+pub async fn first_user_prompt(pool: &SqlitePool, session_id: &str) -> Result<Option<String>> {
+    if !memory_table_exists(pool).await? {
+        return Ok(None);
+    }
+    let rows = sqlx::query(
+        "SELECT content FROM memory_messages
+         WHERE session_id = ?
+           AND CASE WHEN json_valid(content) THEN json_extract(content, '$.role') = 'user' ELSE 0 END
+         ORDER BY id",
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let content: String = row.try_get("content")?;
+        let message = decode_stored_message(&content)?;
+        let Message::User { content } = message else {
+            continue;
+        };
+        if let Some(text) = content.iter().find_map(|part| match part {
+            ContentPart::Text { text } if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        }) {
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
 }
 
 /// Key under which a session's declared tool allowlist is stored.
@@ -1668,6 +1705,101 @@ pub struct SqliteMemory {
     messages: Vec<Message>,
 }
 
+/// SQLite-backed [`SessionBackend`](gewu_core::traits::SessionBackend) over
+/// the shared `memory_messages` table and its session metadata tables.
+///
+/// History reads bypass any live [`SqliteMemory`] cache so views see the
+/// durable transcript, including sessions with no active agent.
+pub struct SqliteBackend {
+    pool: SqlitePool,
+}
+
+impl SqliteBackend {
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl MemoryFactory for SqliteBackend {
+    async fn open(&self, session_id: &str) -> Result<Box<dyn Memory>> {
+        let memory = SqliteMemory::new(self.pool.clone(), session_id.to_string()).await?;
+        Ok(Box::new(memory))
+    }
+}
+
+#[async_trait]
+impl HistoryStore for SqliteBackend {
+    async fn load(&self, session_id: &str) -> Result<Vec<StoredMessage>> {
+        load_session(&self.pool, session_id).await
+    }
+
+    async fn page(
+        &self,
+        session_id: &str,
+        before_id: Option<i64>,
+        limit: u32,
+    ) -> Result<(Vec<StoredMessage>, Option<i64>)> {
+        load_session_page(&self.pool, session_id, before_id, limit).await
+    }
+
+    async fn high_water(&self, session_id: &str) -> Result<i64> {
+        session_high_water(&self.pool, session_id).await
+    }
+}
+
+#[async_trait]
+impl SessionStore for SqliteBackend {
+    async fn list(&self) -> Result<Vec<gewu_core::types::SessionSummary>> {
+        list_sessions(&self.pool).await
+    }
+
+    async fn delete(&self, session_id: &str) -> Result<u64> {
+        delete_session(&self.pool, session_id).await
+    }
+
+    async fn fork(&self, source: &str, target: &str, title: &str) -> Result<()> {
+        fork_session(&self.pool, source, target, title).await
+    }
+
+    async fn admit_prompt(
+        &self,
+        session_id: &str,
+        input_id: &str,
+        text: &str,
+        delivery: &str,
+    ) -> Result<i64> {
+        admit_prompt(&self.pool, session_id, input_id, text, delivery).await
+    }
+
+    async fn pending_prompts(
+        &self,
+        session_id: &str,
+        delivery: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, String)>> {
+        Ok(pending_prompts(&self.pool, session_id, delivery, limit)
+            .await?
+            .into_iter()
+            .map(|prompt| (prompt.input_id, prompt.text))
+            .collect())
+    }
+
+    async fn revert(
+        &self,
+        session_id: &str,
+        turn: Option<usize>,
+        undo: bool,
+        reminder: Option<&gewu_core::agent::Reminder>,
+    ) -> Result<(Vec<Message>, Option<gewu_core::agent::Reminder>)> {
+        revert_chat(&self.pool, session_id, turn, undo, reminder).await
+    }
+
+    async fn commit_revert(&self, session_id: &str) -> Result<()> {
+        commit_chat_revert(&self.pool, session_id).await
+    }
+}
+
 impl SqliteMemory {
     /// Creates a new `SqliteMemory` instance for a given session.
     ///
@@ -1952,6 +2084,51 @@ mod tests {
         assert_eq!(older.len(), 1);
         assert!(matches!(older[0].message, Message::User { .. }));
         assert_eq!(cursor, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_store_matches_the_pool_level_reads() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        let mut memory = SqliteMemory::new(pool.clone(), "stored".into()).await?;
+        memory.add_message(prompt_message("one")).await;
+        memory.add_message(prompt_message("two")).await;
+
+        let store = SqliteBackend::new(pool.clone());
+        let ids = |rows: &[StoredMessage]| rows.iter().map(|row| row.id).collect::<Vec<_>>();
+        assert_eq!(store.load("stored").await?.len(), 2);
+        let (page, cursor) = store.page("stored", None, 1).await?;
+        let (direct, direct_cursor) = load_session_page(&pool, "stored", None, 1).await?;
+        assert_eq!(ids(&page), ids(&direct));
+        assert_eq!(cursor, direct_cursor);
+        let (older, cursor) = store.page("stored", cursor, 1).await?;
+        assert_eq!(older.len(), 1);
+        assert_eq!(cursor, None);
+        assert_eq!(
+            store.high_water("stored").await?,
+            session_high_water(&pool, "stored").await?
+        );
+        assert!(store.load("missing").await?.is_empty());
+        assert_eq!(store.high_water("missing").await?, 0);
+
+        let sessions = store.list().await?;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "stored");
+        assert_eq!(sessions[0].message_count, 2);
+
+        store
+            .admit_prompt("stored", "input-1", "queued text", "queue")
+            .await?;
+        assert_eq!(
+            store.pending_prompts("stored", "queue", 10).await?,
+            vec![("input-1".to_string(), "queued text".to_string())]
+        );
+
+        store.fork("stored", "copy", "Copy").await?;
+        assert_eq!(store.load("copy").await?.len(), 2);
+        assert_eq!(store.delete("copy").await?, 2);
+        assert!(store.load("copy").await?.is_empty());
+        store.commit_revert("stored").await?;
         Ok(())
     }
 
@@ -2863,6 +3040,44 @@ mod tests {
         assert_eq!(first, store_id(&reopened).await?);
         reopened.close().await;
         let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn title_claim_release_is_fenced_and_first_prompt_skips_reminders() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        let mut memory = SqliteMemory::new(pool.clone(), "session".into()).await?;
+        memory
+            .add_message(Message::User {
+                content: vec![
+                    ContentPart::Reminder {
+                        text: "<system-reminder>plan mode</system-reminder>".into(),
+                    },
+                    ContentPart::Text {
+                        text: "actual prompt".into(),
+                    },
+                ],
+            })
+            .await;
+        assert_eq!(
+            first_user_prompt(&pool, "session").await?.as_deref(),
+            Some("actual prompt")
+        );
+        assert!(claim_session_title(&pool, "session", "req-1").await?);
+        assert_eq!(
+            session_title_claim(&pool, "session").await?.as_deref(),
+            Some("req-1")
+        );
+        release_session_title_claim(&pool, "session", "other").await?;
+        assert_eq!(
+            session_title_claim(&pool, "session").await?.as_deref(),
+            Some("req-1")
+        );
+        release_session_title_claim(&pool, "session", "req-1").await?;
+        assert_eq!(session_title_claim(&pool, "session").await?, None);
+        assert!(claim_session_title(&pool, "session", "req-2").await?);
+        assert_eq!(clear_stale_title_claims(&pool).await?, 1);
+        assert_eq!(session_title_claim(&pool, "session").await?, None);
         Ok(())
     }
 }

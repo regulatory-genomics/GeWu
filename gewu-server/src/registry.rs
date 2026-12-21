@@ -1,10 +1,10 @@
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use gewu_core::QuestionBroker;
-use gewu_core::traits::{LlmProvider, RequestLog, Tool, ToolRegistry};
+use gewu_core::traits::{LlmProvider, MemoryFactory, RequestLog, Tool, ToolRegistry};
 use gewu_core::types::{PathEnforcement, SessionState, ToolContext, ToolResult};
 use gewu_core::{Agent, AgentTemplate};
-use gewu_storage::{SqliteMemory, SqliteSessionStateStore};
+use gewu_storage::SqliteSessionStateStore;
 use gewu_tools::task::{AgentFactory, AgentOverrides};
 use gewu_tools::workflow::{
     RunProgress, WorkflowCancelTool, WorkflowManager, WorkflowStartTool, WorkflowStatusTool,
@@ -54,6 +54,8 @@ pub struct ProfileInputs<'a> {
     pub name: &'a str,
     pub provider: Arc<dyn LlmProvider>,
     pub pool: SqlitePool,
+    /// Opens per-session agent memory; lets callers swap the storage backend.
+    pub memory: Arc<dyn MemoryFactory>,
     pub working_directory: std::path::PathBuf,
     pub additional_tools: Vec<Arc<dyn Tool>>,
     pub skills: Vec<SkillInfo>,
@@ -184,6 +186,7 @@ pub struct SqliteAgentFactory {
     model_catalog: Option<ModelCatalog>,
     provider: Arc<dyn LlmProvider>,
     pool: SqlitePool,
+    memory: Arc<dyn MemoryFactory>,
     skills: Vec<SkillInfo>,
     working_directory: std::path::PathBuf,
     enforcement: PathEnforcement,
@@ -317,13 +320,21 @@ fn apply_overrides(
 }
 
 impl SqliteAgentFactory {
-    /// Builds a factory that spawns subagents through this registry.
+    /// Builds a factory that spawns subagents through this registry, using the
+    /// SQLite backend over `config.pool` for per-session memory.
     pub fn new(config: AgentFactoryConfig) -> Arc<Self> {
+        let memory = Arc::new(gewu_storage::SqliteBackend::new(config.pool.clone()));
+        Self::with_memory(config, memory)
+    }
+
+    /// Like [`Self::new`], but opens session memory through `memory`.
+    pub fn with_memory(config: AgentFactoryConfig, memory: Arc<dyn MemoryFactory>) -> Arc<Self> {
         Arc::new(Self {
             bash_jobs: config.bash_jobs,
             model_catalog: config.model_catalog,
             provider: config.provider,
             pool: config.pool,
+            memory,
             skills: config.skills,
             working_directory: config.working_directory,
             enforcement: config.enforcement,
@@ -405,7 +416,7 @@ impl SqliteAgentFactory {
             .map_err(|e| -> Box<dyn Error + Send + Sync> { e.to_string().into() })?;
         let template = adjust(template)
             .map_err(|e| -> Box<dyn Error + Send + Sync> { e.to_string().into() })?;
-        let memory = SqliteMemory::new(self.pool.clone(), session_id.clone()).await?;
+        let memory = self.memory.open(&session_id).await?;
         // Restore the durable reminder state; a session without one (fresh,
         // or created before reminders were persisted) starts from the
         // profile default. The initial state is written immediately so it
@@ -426,10 +437,9 @@ impl SqliteAgentFactory {
             Some(limit) => template.with_context_limit(limit),
             None => template,
         };
-        let mut agent =
-            template
-                .with_llm(provider)
-                .spawn(session_id.as_str(), Box::new(memory), reminder);
+        let mut agent = template
+            .with_llm(provider)
+            .spawn(session_id.as_str(), memory, reminder);
         // The context meter's provider-measured anchor is durable: a resumed
         // session reports the same measured figure it had before the restart.
         agent.restore_prompt_measurement().await;
@@ -458,6 +468,7 @@ impl SqliteAgentFactory {
             name: profile,
             provider: self.provider.clone(),
             pool: self.pool.clone(),
+            memory: self.memory.clone(),
             working_directory: working_directory.clone(),
             additional_tools: Vec::new(),
             skills: self.skills.clone(),
@@ -496,19 +507,22 @@ pub(crate) async fn create_hosted_task(
     resume: String,
     parent: &str,
 ) -> Result<(Agent, String)> {
-    let factory = SqliteAgentFactory::new(AgentFactoryConfig {
-        bash_jobs: inputs.bash_jobs,
-        model_catalog: inputs.model_catalog,
-        provider: inputs.provider,
-        pool: inputs.pool,
-        skills: inputs.skills,
-        working_directory: inputs.working_directory,
-        enforcement: inputs.enforcement,
-        image_limits: inputs.image_limits,
-        context_limit: inputs.context_limit,
-        agents: inputs.agents,
-        workflow_progress: inputs.workflow_progress,
-    });
+    let factory = SqliteAgentFactory::with_memory(
+        AgentFactoryConfig {
+            bash_jobs: inputs.bash_jobs,
+            model_catalog: inputs.model_catalog,
+            provider: inputs.provider,
+            pool: inputs.pool,
+            skills: inputs.skills,
+            working_directory: inputs.working_directory,
+            enforcement: inputs.enforcement,
+            image_limits: inputs.image_limits,
+            context_limit: inputs.context_limit,
+            agents: inputs.agents,
+            workflow_progress: inputs.workflow_progress,
+        },
+        inputs.memory,
+    );
     factory
         .spawn_agent(inputs.name, Some(resume), parent, |template| {
             let tools = template
@@ -570,6 +584,7 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
         name,
         provider,
         pool,
+        memory,
         working_directory,
         additional_tools,
         skills,
@@ -584,19 +599,22 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
     let policy = tool_policy::policy_for(name);
     let mut tools: Vec<Box<dyn Tool>> = match *name {
         "agent" | "build" | "plan" | "general" => {
-            let factory = SqliteAgentFactory::new(AgentFactoryConfig {
-                bash_jobs: None,
-                model_catalog: inputs.model_catalog.clone(),
-                provider: provider.clone(),
-                pool: pool.clone(),
-                skills: skills.clone(),
-                working_directory: working_directory.clone(),
-                enforcement: *enforcement,
-                image_limits: *image_limits,
-                context_limit: *context_limit,
-                agents: agents.clone(),
-                workflow_progress: workflow_progress.clone(),
-            });
+            let factory = SqliteAgentFactory::with_memory(
+                AgentFactoryConfig {
+                    bash_jobs: None,
+                    model_catalog: inputs.model_catalog.clone(),
+                    provider: provider.clone(),
+                    pool: pool.clone(),
+                    skills: skills.clone(),
+                    working_directory: working_directory.clone(),
+                    enforcement: *enforcement,
+                    image_limits: *image_limits,
+                    context_limit: *context_limit,
+                    agents: agents.clone(),
+                    workflow_progress: workflow_progress.clone(),
+                },
+                memory.clone(),
+            );
             let workflows = workflow_manager(factory.clone(), workflow_progress.clone());
             vec![
                 Box::new(
@@ -754,6 +772,7 @@ fn build_custom_agent_tools(
         name: &entry.base,
         provider: inputs.provider.clone(),
         pool: inputs.pool.clone(),
+        memory: inputs.memory.clone(),
         working_directory: inputs.working_directory.clone(),
         additional_tools: if primary_session {
             inputs.additional_tools.clone()
@@ -812,6 +831,7 @@ pub async fn create_agent(
         name,
         provider,
         pool,
+        memory: memory_factory,
         additional_tools,
         skills,
         enforcement,
@@ -826,7 +846,7 @@ pub async fn create_agent(
         working_directory,
     } = inputs;
 
-    let memory = SqliteMemory::new(pool.clone(), session_id.to_string()).await?;
+    let memory = memory_factory.open(session_id).await?;
     let tool_policy = profile_tool_policy(name, &agents, &additional_tools);
 
     let (all_tools, system_prompt, registry) = agent_profile(ProfileInputs {
@@ -834,6 +854,7 @@ pub async fn create_agent(
         name,
         provider: provider.clone(),
         pool: pool.clone(),
+        memory: memory_factory,
         working_directory: working_directory.clone(),
         additional_tools,
         skills,
@@ -850,7 +871,7 @@ pub async fn create_agent(
     let mut builder = Agent::builder()
         .llm(provider)
         .with_tools(all_tools)
-        .memory(Box::new(memory))
+        .memory(memory)
         .system_prompt(&system_prompt)
         .working_directory(working_directory)
         .with_enforcement(enforcement)
@@ -904,6 +925,7 @@ pub fn agent_profile(inputs: ProfileInputs) -> Result<ProfileBundle> {
         name,
         provider,
         pool,
+        memory,
         working_directory,
         additional_tools,
         skills,
@@ -922,6 +944,7 @@ pub fn agent_profile(inputs: ProfileInputs) -> Result<ProfileBundle> {
         name,
         provider,
         pool,
+        memory,
         working_directory,
         additional_tools,
         skills: skills.clone(),
@@ -977,6 +1000,7 @@ pub fn chat_profile_bundle(
         name: request.base,
         provider: inputs.provider.clone(),
         pool: inputs.pool.clone(),
+        memory: inputs.memory.clone(),
         working_directory: working_directory.clone(),
         additional_tools: request.extra_tools.clone(),
         // Package skills are staged by the profile adapter, not host-global.
@@ -1082,6 +1106,7 @@ pub fn profile_reminder(previous: Option<&str>, target: &str) -> gewu_core::agen
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gewu_storage::SqliteMemory;
 
     #[tokio::test]
     async fn bash_job_tools_require_a_manager_without_changing_mode_catalogs() {
@@ -1149,6 +1174,7 @@ mod tests {
             }),
             provider,
             pool: pool.clone(),
+            memory: Arc::new(gewu_storage::SqliteBackend::new(pool.clone())),
             skills: vec![],
             working_directory: std::env::current_dir().unwrap(),
             enforcement: PathEnforcement::None,
@@ -1272,6 +1298,7 @@ mod tests {
             model_catalog: None,
             name,
             provider,
+            memory: Arc::new(gewu_storage::SqliteBackend::new(pool.clone())),
             pool,
             working_directory,
             additional_tools,
@@ -1853,6 +1880,7 @@ mod tests {
             model_catalog: None,
             provider: provider.clone(),
             pool: pool.clone(),
+            memory: Arc::new(gewu_storage::SqliteBackend::new(pool.clone())),
             skills: Vec::new(),
             working_directory: std::env::current_dir().unwrap(),
             enforcement: PathEnforcement::None,
@@ -2109,6 +2137,7 @@ mod tests {
             model_catalog: None,
             provider: provider.clone(),
             pool: pool.clone(),
+            memory: Arc::new(gewu_storage::SqliteBackend::new(pool.clone())),
             skills: Vec::new(),
             working_directory: std::env::current_dir().unwrap(),
             enforcement: PathEnforcement::None,
@@ -2155,6 +2184,7 @@ mod tests {
             model_catalog: None,
             provider,
             pool: pool.clone(),
+            memory: Arc::new(gewu_storage::SqliteBackend::new(pool.clone())),
             skills: Vec::new(),
             working_directory: std::env::current_dir().unwrap(),
             enforcement: PathEnforcement::None,

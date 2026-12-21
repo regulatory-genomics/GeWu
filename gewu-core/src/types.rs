@@ -603,6 +603,83 @@ pub enum Message {
     },
 }
 
+/// One stored message together with its database identity.
+#[derive(Debug, Clone)]
+pub struct StoredMessage {
+    /// Auto-incrementing row id (insertion order).
+    pub id: i64,
+    /// Human-readable local timestamp of the row.
+    pub created_at: String,
+    /// The deserialized conversation message.
+    pub message: Message,
+}
+
+/// Error for a revert whose requested user turn is no longer in the stored
+/// conversation: the client's transcript and durable history have drifted
+/// (for example, an interrupted turn dropped its unanswered prompt).
+///
+/// Kept as a typed error so a caller can tell it apart from a storage failure
+/// and resynchronise the client instead of reporting a generic error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnGone {
+    /// The turn index the client asked for.
+    pub turn: usize,
+    /// User turns actually present in the stored history.
+    pub available: usize,
+}
+
+impl std::fmt::Display for TurnGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "turn {} is no longer in the conversation ({} turns available)",
+            self.turn, self.available
+        )
+    }
+}
+
+impl std::error::Error for TurnGone {}
+
+/// Summary of one persisted conversation session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    #[serde(default = "default_agent_name")]
+    pub agent: String,
+    /// Server session id, usable to resume the conversation.
+    pub session_id: String,
+    /// Number of stored messages.
+    pub message_count: i64,
+    /// Human-readable time of the most recent message.
+    pub updated_at: String,
+    /// Numeric activity time; absent on older servers.
+    #[serde(default)]
+    pub updated_at_ms: Option<i64>,
+    /// Optional generated label, separate from message history.
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Bounded opening-text label for clients that load transcripts lazily.
+    #[serde(default)]
+    pub first_prompt: Option<String>,
+    /// The session's model selector (`endpoint/model`), when the sending
+    /// server tracks it. Lets a client restore the model before the first
+    /// session snapshot. Absent/`None` from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The session's explicit reasoning effort; absent means the model's
+    /// configured default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// Whether stored subagent sessions were spawned by this conversation.
+    #[serde(default)]
+    pub has_children: bool,
+}
+
+fn default_agent_name() -> String {
+    "build".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum ExecutionLink {

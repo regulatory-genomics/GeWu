@@ -1694,44 +1694,7 @@ pub fn agent_event_to_value(event: &AgentEvent) -> Value {
 }
 
 /// Summary of one persisted conversation session.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionSummary {
-    #[serde(default = "default_agent_name")]
-    pub agent: String,
-    /// Server session id, usable to resume the conversation.
-    pub session_id: String,
-    /// Number of stored messages.
-    pub message_count: i64,
-    /// Human-readable time of the most recent message.
-    pub updated_at: String,
-    /// Numeric activity time; absent on older servers.
-    #[serde(default)]
-    pub updated_at_ms: Option<i64>,
-    /// Optional generated label, separate from message history.
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub workspace: Option<String>,
-    /// Bounded opening-text label for clients that load transcripts lazily.
-    #[serde(default)]
-    pub first_prompt: Option<String>,
-    /// The session's model selector (`endpoint/model`), when the sending
-    /// server tracks it. Lets a client restore the model before the first
-    /// session snapshot. Absent/`None` from older servers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// The session's explicit reasoning effort; absent means the model's
-    /// configured default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<String>,
-    /// Whether stored subagent sessions were spawned by this conversation.
-    #[serde(default)]
-    pub has_children: bool,
-}
-
-fn default_agent_name() -> String {
-    "build".into()
-}
+pub use gewu_core::types::SessionSummary;
 
 fn default_workspace_id() -> String {
     "cwd".into()

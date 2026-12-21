@@ -7,6 +7,12 @@
 //! - [`LlmProvider`] - Implement to add support for different LLM backends
 //! - [`ToolRegistry`] - Implement to provide a collection of tools to the agent
 //! - [`Memory`] - Implement to add custom conversation history storage
+//! - [`HistoryStore`] - Implement to serve stored conversation history to
+//!   history views, snapshots, and pagination
+//! - [`SessionStore`] - Implement to list, fork, delete, revert, and admit
+//!   prompts for stored sessions
+//! - [`MemoryFactory`] - Implement to create per-session [`Memory`] values
+//! - [`SessionBackend`] - Combines the three storage traits behind one handle
 //! - [`SessionStateStore`] - Implement to persist per-session tool state
 //!
 //! # Example: Implementing a Custom Tool
@@ -43,7 +49,10 @@
 //! ```
 
 pub use crate::session_state::SessionStateStore;
-use crate::types::{ContentPart, Message, ProviderEvent, TokenUsage, ToolContext, ToolResult};
+use crate::types::{
+    ContentPart, Message, ProviderEvent, SessionSummary, StoredMessage, TokenUsage, ToolContext,
+    ToolResult,
+};
 use async_trait::async_trait;
 use chrono::Utc;
 use futures::StreamExt;
@@ -589,6 +598,111 @@ pub trait Memory: Send + Sync {
     /// Replaces all messages with a new set of messages.
     async fn replace(&mut self, messages: Vec<Message>);
 }
+
+/// Serves stored conversation history to readers other than the agent.
+///
+/// The [`Memory`] trait is per-session and agent-facing: it holds the model's
+/// live history and inbox state. `HistoryStore` is the read model behind
+/// history views, snapshots, subagent observation, and paging. Implement it
+/// alongside a custom [`Memory`] so those readers do not depend on a
+/// particular database.
+///
+/// Implementations must return messages oldest-first and assign each row a
+/// monotonically increasing `id`, which cursors and [`Self::high_water`] rely on.
+#[async_trait]
+pub trait HistoryStore: Send + Sync {
+    /// Loads the full transcript for a session, oldest message first.
+    async fn load(&self, session_id: &str) -> anyhow::Result<Vec<StoredMessage>>;
+
+    /// Loads one page of the transcript, oldest message first.
+    ///
+    /// `before_id` continues into older messages (from a previous page's
+    /// cursor); `None` starts at the newest message. Returns the page and the
+    /// cursor for the next older page, or `None` when the transcript is
+    /// exhausted by size budget or by reaching the oldest message.
+    async fn page(
+        &self,
+        session_id: &str,
+        before_id: Option<i64>,
+        limit: u32,
+    ) -> anyhow::Result<(Vec<StoredMessage>, Option<i64>)>;
+
+    /// Returns the highest stored message id for a session, or `0` when the
+    /// session has no stored messages.
+    async fn high_water(&self, session_id: &str) -> anyhow::Result<i64>;
+}
+
+/// Creates the per-session [`Memory`] used by the agent runtime.
+///
+/// A backend implements this so sessions can be opened without the caller
+/// knowing which store holds their transcript and inbox.
+#[async_trait]
+pub trait MemoryFactory: Send + Sync {
+    /// Opens the memory for `session_id`, loading any stored history.
+    async fn open(&self, session_id: &str) -> anyhow::Result<Box<dyn Memory>>;
+}
+
+/// Session-level operations behind the history and conversation controls.
+///
+/// Unlike [`Memory`], these are not bound to a live agent: they span sessions
+/// and are used by client-facing operations such as listing, deleting,
+/// forking, reverting, and admitting durable prompts.
+#[async_trait]
+pub trait SessionStore: Send + Sync {
+    /// Lists stored conversation sessions, newest first.
+    async fn list(&self) -> anyhow::Result<Vec<SessionSummary>>;
+
+    /// Deletes a session's transcript and session metadata.
+    /// Returns how many stored messages were removed.
+    async fn delete(&self, session_id: &str) -> anyhow::Result<u64>;
+
+    /// Copies `source` into a new session `target` under `title`.
+    async fn fork(&self, source: &str, target: &str, title: &str) -> anyhow::Result<()>;
+
+    /// Durably admits a prompt into the session's inbox.
+    /// Returns the admission order/id; re-admitting the same `input_id` with
+    /// the same text and delivery returns the same order.
+    async fn admit_prompt(
+        &self,
+        session_id: &str,
+        input_id: &str,
+        text: &str,
+        delivery: &str,
+    ) -> anyhow::Result<i64>;
+
+    /// Returns up to `limit` not-yet-promoted prompts queued for `delivery`
+    /// (`"steer"` or `"queue"`) as `(input_id, text)` pairs, oldest first.
+    async fn pending_prompts(
+        &self,
+        session_id: &str,
+        delivery: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<(String, String)>>;
+
+    /// Reverts to the zero-based user turn, or restores the last staged revert.
+    ///
+    /// Returns the retained messages and, on undo, the reminder snapshotted
+    /// with them. An error downcasting to [`crate::types::TurnGone`] means the
+    /// requested turn no longer exists in stored history.
+    async fn revert(
+        &self,
+        session_id: &str,
+        turn: Option<usize>,
+        undo: bool,
+        reminder: Option<&crate::agent::Reminder>,
+    ) -> anyhow::Result<(Vec<Message>, Option<crate::agent::Reminder>)>;
+
+    /// Commits a staged revert so it can no longer be undone.
+    async fn commit_revert(&self, session_id: &str) -> anyhow::Result<()>;
+}
+
+/// Complete storage backend: agent memory, history reads, and session operations.
+///
+/// Implemented automatically for any type implementing [`MemoryFactory`],
+/// [`HistoryStore`], and [`SessionStore`]. Hold it as `Arc<dyn SessionBackend>`
+/// so the server can swap storage implementations wholesale.
+pub trait SessionBackend: MemoryFactory + HistoryStore + SessionStore {}
+impl<T> SessionBackend for T where T: MemoryFactory + HistoryStore + SessionStore {}
 
 /// In-memory implementation of `Memory` using a `Vec<Message>`.
 #[async_trait]

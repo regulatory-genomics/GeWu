@@ -4,7 +4,7 @@
 //! pool, discovers skills, and opens the optional LLM request log.
 
 use anyhow::{Context, Result};
-use gewu_core::traits::{LlmProvider, RequestLog};
+use gewu_core::traits::{LlmProvider, RequestLog, SessionBackend};
 use gewu_core::types::PathEnforcement;
 use gewu_protocol::{PROVIDER_DEFAULT_EFFORT, REASONING_EFFORTS};
 use gewu_providers::{
@@ -114,6 +114,8 @@ pub struct Bootstrap {
     pub bash_jobs: Arc<gewu_tools::bash_jobs::BashJobs>,
     pub provider: Arc<dyn LlmProvider>,
     pub pool: SqlitePool,
+    /// Storage backend for session memory, history reads, and session operations.
+    pub backend: Arc<dyn SessionBackend>,
     /// Stable identity of the session store, minted once per database.
     pub store_id: String,
     pub mcp_tools: Vec<Arc<dyn gewu_core::traits::Tool>>,
@@ -663,6 +665,11 @@ pub async fn bootstrap_with_host_version(args: &CommonArgs, version: &str) -> Re
     let store_id = gewu_storage::store_id(&pool)
         .await
         .context("Failed to establish the session-store identity")?;
+    // Title claims belong to in-process tasks; any left from a previous run
+    // would block retrying generation for sessions that still lack a title.
+    gewu_storage::clear_stale_title_claims(&pool)
+        .await
+        .context("Failed to reset stale session title claims")?;
 
     // Ask attachments live next to the database, in per-session
     // subdirectories. Prune sessions untouched for a week so the store does
@@ -712,6 +719,7 @@ pub async fn bootstrap_with_host_version(args: &CommonArgs, version: &str) -> Re
         bash_jobs: Arc::default(),
         provider,
         pool: pool.clone(),
+        backend: Arc::new(gewu_storage::SqliteBackend::new(pool.clone())),
         store_id,
         mcp_tools,
         plugins: Arc::new(plugins.with_store(pool)),

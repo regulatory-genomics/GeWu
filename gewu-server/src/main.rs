@@ -313,6 +313,7 @@ async fn run(cli: RunArgs) -> Result<()> {
             name: &cli.common.agent,
             provider: boot.provider,
             pool: boot.pool.clone(),
+            memory: boot.backend.clone(),
             working_directory: boot.working_directory.clone().into(),
             additional_tools: boot.mcp_tools,
             skills: boot.skills,

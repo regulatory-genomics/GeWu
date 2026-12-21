@@ -63,6 +63,7 @@ pub struct ResolvedAgent {
 
 pub struct WorkflowHost {
     pub(crate) pool: SqlitePool,
+    pub(crate) memory: Arc<dyn gewu_core::traits::MemoryFactory>,
     models: ModelCatalog,
     skills: Vec<SkillInfo>,
     agents: Arc<BTreeMap<String, AgentEntry>>,
@@ -188,8 +189,10 @@ impl WorkflowHost {
         agents: Arc<BTreeMap<String, AgentEntry>>,
         image_limits: ImageLimits,
     ) -> Self {
+        let memory = Arc::new(gewu_storage::SqliteBackend::new(pool.clone()));
         Self {
             pool,
+            memory,
             models,
             skills,
             agents,
@@ -198,6 +201,11 @@ impl WorkflowHost {
             resources: Default::default(),
             workspace_roots: None,
         }
+    }
+
+    pub fn with_memory(mut self, memory: Arc<dyn gewu_core::traits::MemoryFactory>) -> Self {
+        self.memory = memory;
+        self
     }
 
     fn profile(
@@ -216,6 +224,7 @@ impl WorkflowHost {
             name: base,
             provider: entry.provider.clone(),
             pool: self.pool.clone(),
+            memory: self.memory.clone(),
             working_directory: work.into(),
             additional_tools: vec![],
             skills,
@@ -574,7 +583,7 @@ impl WorkflowHost {
             }
         }
         let session = uuid::Uuid::new_v4().to_string();
-        let memory = gewu_storage::SqliteMemory::new(self.pool.clone(), session.clone()).await?;
+        let memory = self.memory.open(&session).await?;
         gewu_storage::record_subagent_session(
             &self.pool,
             &session,
@@ -588,7 +597,7 @@ impl WorkflowHost {
             .llm(entry.provider_for(resource.effort.as_deref()).unwrap())
             .with_tools(tools)
             .system_prompt(&resource.system_prompt)
-            .memory(Box::new(memory))
+            .memory(memory)
             .session_id(&session)
             .context_limit(entry.context_limit)
             .working_directory(root.clone())

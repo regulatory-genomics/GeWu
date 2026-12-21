@@ -496,6 +496,7 @@ impl ServerState {
                 name: &child.profile,
                 provider: parent.provider.clone(),
                 pool: pool.clone(),
+                memory: self.bootstrap.backend.clone(),
                 working_directory: root,
                 additional_tools: vec![],
                 skills: self.bootstrap.skills.clone(),

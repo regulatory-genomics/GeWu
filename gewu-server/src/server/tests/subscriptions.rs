@@ -9,7 +9,7 @@ async fn durable_prompt_state(
 ) -> Arc<ServerState> {
     let mut state = server_state_with(provider);
     let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
-    bootstrap.pool = sqlx::sqlite::SqlitePoolOptions::new()
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
             sqlx::sqlite::SqliteConnectOptions::new()
@@ -18,6 +18,8 @@ async fn durable_prompt_state(
         )
         .await
         .unwrap();
+    bootstrap.backend = Arc::new(gewu_storage::SqliteBackend::new(pool.clone()));
+    bootstrap.pool = pool;
     bootstrap.working_directory = root.to_str().unwrap().into();
     bootstrap.workspace_roots = Arc::new(BTreeMap::from([("cwd".into(), root.into())]));
     bootstrap.attachment_store = root.join("attachments");

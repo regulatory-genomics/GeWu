@@ -97,7 +97,9 @@ pub struct Tab {
     pub follow: bool,
     pub updated_at_ms: i64,
     pub title: Option<String>,
-    pub pending_prompt: Option<String>,
+    /// The session's opening prompt, used as the tab title until a saved
+    /// title is generated. Kept stable across transcript paging.
+    pub first_prompt: Option<String>,
     pub pending_history: bool,
     pub history_cursor: Option<i64>,
     pub history_messages: Vec<Message>,
@@ -181,7 +183,7 @@ impl Tab {
             follow: true,
             updated_at_ms: now_ms(),
             title: None,
-            pending_prompt: None,
+            first_prompt: None,
             pending_history: false,
             history_cursor: None,
             history_messages: Vec::new(),
@@ -615,7 +617,7 @@ impl Workspace {
         tab.model_selector = summary.model.clone();
         tab.reasoning_effort = summary.reasoning_effort.clone();
         tab.title = summary.title.clone();
-        tab.pending_prompt = summary.first_prompt.clone();
+        tab.first_prompt = summary.first_prompt.clone();
         tab.updated_at_ms = summary.updated_at_ms.unwrap_or(0);
         tab.pending_history = true;
         tab.has_children = summary.has_children;
@@ -726,7 +728,7 @@ impl Workspace {
     }
 }
 
-/// Saved title, first user prompt, short session ID, then `new` for an unused tab.
+/// Saved title, stored first prompt, short session ID, then `new` for an unused tab.
 pub fn tab_title(tab: &Tab) -> String {
     if tab.parent_session_id.is_some() {
         return format!(
@@ -744,16 +746,9 @@ pub fn tab_title(tab: &Tab) -> String {
         return title.to_string();
     }
     if let Some(text) = tab
-        .model
-        .blocks
-        .iter()
-        .find_map(|block| match block {
-            Block::User(text) | Block::UserMedia { text, .. } if !text.trim().is_empty() => {
-                Some(text.as_str())
-            }
-            _ => None,
-        })
-        .or(tab.pending_prompt.as_deref())
+        .first_prompt
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
     {
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut label: String = flat.chars().take(MAX_LABEL).collect();
@@ -1310,44 +1305,82 @@ mod tests {
     }
 
     #[test]
-    fn title_prefers_first_prompt_then_session_then_new() {
+    fn title_prefers_saved_title_then_first_prompt_then_session_then_new() {
         let mut ws = Workspace::new();
         let id = ws.open_blank();
         assert_eq!(tab_title(ws.tab(id).unwrap()), "new");
 
-        ws.tab_mut(id)
-            .unwrap()
-            .model
-            .set_session(Some("abcdef123456".into()));
-        assert_eq!(tab_title(ws.tab(id).unwrap()), "abcdef12…");
+        let tab = ws.tab_mut(id).unwrap();
+        tab.model.set_session(Some("abcdef123456".into()));
+        assert_eq!(tab_title(tab), "abcdef12…");
 
-        ws.tab_mut(id)
-            .unwrap()
-            .model
-            .blocks
-            .push(Block::User("  hello   world  ".into()));
-        assert_eq!(tab_title(ws.tab(id).unwrap()), "hello world");
+        tab.first_prompt = Some("  hello   world  ".into());
+        assert_eq!(tab_title(tab), "hello world");
+
+        tab.title = Some("  Saved title  ".into());
+        assert_eq!(tab_title(tab), "Saved title");
+
+        tab.title = Some("   ".into());
+        assert_eq!(tab_title(tab), "hello world");
+
+        tab.first_prompt = Some("   ".into());
+        assert_eq!(tab_title(tab), "abcdef12…");
     }
 
     #[test]
-    fn title_uses_media_prompt_text_but_not_empty_media_captions() {
-        for (text, expected, after_next_prompt) in [
-            ("  describe this  ", "describe this", "describe this"),
-            ("", "one", "next prompt"),
-        ] {
-            let mut tab = Tab::new(1);
-            tab.model.set_session(Some("one".into()));
-            tab.model.blocks.push(Block::UserMedia {
-                text: text.into(),
-                media: vec![ContentPart::File {
-                    data: "aGk=".into(),
-                    mime_type: "application/pdf".into(),
-                }],
-            });
-            assert_eq!(tab.info().label, expected);
-            tab.model.blocks.push(Block::User("next prompt".into()));
-            assert_eq!(tab.info().label, after_next_prompt);
-        }
+    fn title_keeps_stored_first_prompt_when_loaded_page_has_no_user_text() {
+        let mut ws = Workspace::new();
+        let id = ws.open_pending(&SessionSummary {
+            session_id: "abcdef123456".into(),
+            agent: "plan".into(),
+            workspace: Some("project".into()),
+            title: None,
+            first_prompt: Some("Show me what memory trait can do".into()),
+            message_count: 573,
+            updated_at: "200".into(),
+            updated_at_ms: Some(200_000),
+            model: None,
+            reasoning_effort: None,
+            has_children: false,
+        });
+        let tab = ws.tab_mut(id).unwrap();
+        assert_eq!(tab.info().label, "Show me what memory trait can do");
+        // Loading a newer page may contain only assistant/tool rows; the
+        // stored first prompt must keep the label.
+        tab.model.load_history(&[
+            Message::Assistant {
+                content: Some("calling".into()),
+                reasoning: None,
+                replay: None,
+                tool_calls: None,
+            },
+            Message::Tool {
+                tool_call_id: "call-1".into(),
+                invocation_id: None,
+                tool_name: Some("read".into()),
+                execution_link: None,
+                content: "result".into(),
+                media: Vec::new(),
+            },
+        ]);
+        assert_eq!(tab.info().label, "Show me what memory trait can do");
+    }
+
+    #[test]
+    fn title_uses_first_prompt_and_ignores_transcript_blocks() {
+        let mut tab = Tab::new(1);
+        tab.model.set_session(Some("abcdef123456".into()));
+        tab.model.blocks.push(Block::User("block prompt".into()));
+        assert_eq!(tab.info().label, "abcdef12…");
+
+        tab.first_prompt = Some("  describe this  ".into());
+        assert_eq!(tab.info().label, "describe this");
+
+        tab.model.blocks.push(Block::User("next prompt".into()));
+        assert_eq!(tab.info().label, "describe this");
+
+        tab.first_prompt = Some("   ".into());
+        assert_eq!(tab.info().label, "abcdef12…");
     }
 
     #[test]
@@ -1355,11 +1388,7 @@ mod tests {
         let mut ws = Workspace::new();
         let id = ws.open_blank();
         let prompt = "Review the workspace implementation and keep the full title";
-        ws.tab_mut(id)
-            .unwrap()
-            .model
-            .blocks
-            .push(Block::User(prompt.into()));
+        ws.tab_mut(id).unwrap().first_prompt = Some(prompt.into());
         assert_eq!(tab_title(ws.tab(id).unwrap()), prompt);
     }
 
