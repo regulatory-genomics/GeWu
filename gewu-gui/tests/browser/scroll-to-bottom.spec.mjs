@@ -30,6 +30,45 @@ test('a jump-to-latest arrow appears away from the bottom and returns on click',
   } finally {await fixture.close();}
 });
 
+test('submitting a prompt shows the newest message when the reader is in history',async({page})=>{
+  const long=Array.from({length:120},(_,i)=>`Paragraph ${i} of the long answer.`).join('\n\n');
+  let replies=0;
+  const fixture=await startFixture({disabled:true,respond:(_turn,res)=>reply(res,++replies===1 ? long : 'Follow-up answer complete.')});
+  try {
+    await page.setViewportSize({width:1440,height:900});
+    await page.goto(fixture.url);
+    const prompt=page.getByRole('textbox',{name:'Message',exact:true});
+    const transcript=page.locator('#transcript');
+    const button=page.getByRole('button',{name:'Scroll to latest',exact:true});
+    const atBottom=()=>transcript.evaluate(node=>node.scrollHeight-node.scrollTop-node.clientHeight<2);
+    await expect(transcript).toContainText('connected');
+    await prompt.fill('Write a long answer');
+    await prompt.press('Enter');
+    await expect(transcript).toContainText('Paragraph 119');
+    await expect(page.locator('.session-row.active')).not.toHaveClass(/\bbusy\b/);
+    await expect(page.locator('#interrupt')).toBeHidden();
+    await expect.poll(atBottom).toBe(true);
+
+    await transcript.evaluate(node=>{node.scrollTop=0;});
+    await expect(button).toBeVisible();
+    await prompt.fill('Show me the newest message');
+    await prompt.press('Enter');
+    const newest=transcript.locator('.block.user').last();
+    await expect(newest).toContainText('Show me the newest message');
+    await expect.poll(()=>newest.evaluate(node=>{
+      const view=node.closest('#transcript').getBoundingClientRect();
+      const box=node.getBoundingClientRect();
+      return box.top>=view.top-1&&box.bottom<=view.bottom+1;
+    })).toBe(true);
+    await expect.poll(atBottom).toBe(true);
+    await expect(button).toBeHidden();
+
+    await expect(transcript).toContainText('Follow-up answer complete');
+    await expect.poll(atBottom).toBe(true);
+    await expect(button).toBeHidden();
+  } finally {await fixture.close();}
+});
+
 test('the jump-to-latest arrow animates to the bottom instead of teleporting',async({page})=>{
   const long=Array.from({length:120},(_,i)=>`Paragraph ${i} of the long answer.`).join('\n\n');
   const fixture=await startFixture({disabled:true,respond:(_turn,res)=>reply(res,long)});

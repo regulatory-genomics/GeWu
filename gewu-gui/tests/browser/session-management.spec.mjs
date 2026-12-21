@@ -176,6 +176,29 @@ test('Delete confirms once and then removes the conversation for good', async ({
   } finally { await fixture.close(); }
 });
 
+test('Fork creates an independent persistent conversation', async ({page}) => {
+  const fixture = await startFixture({disabled:true, titleModel:'off', respond:(_turn,res) => reply(res,'Normal answer')});
+  try {
+    await page.goto(fixture.url);
+    await ask(page, 'Original conversation');
+    const source = saved(fixture.home).at(-1).session_id;
+    await page.locator('.session-row.active [data-session-menu]').click();
+    await page.locator('#session-menu').getByRole('menuitem', {name:'Fork session', exact:true}).click();
+    await expect(page.locator('.session-row.active .session-label')).toContainText('Fork of');
+    await expect(page.locator('[data-session-tab]')).toHaveCount(2);
+    const fork = saved(fixture.home).find(row => row.session_id !== source).session_id;
+    await ask(page, 'Fork-only message');
+    await page.getByRole('button', {name:'Original conversation', exact:true}).click();
+    await expect(page.locator('#transcript')).toContainText('Original conversation');
+    await expect(page.locator('#transcript')).not.toContainText('Fork-only message');
+    await page.reload();
+    await expect(page.locator('[data-session-tab]')).toHaveCount(2);
+    await page.locator('.session-label').filter({hasText:'Fork of'}).click();
+    await expect(page.locator('#transcript')).toContainText('Fork-only message');
+    expect(saved(fixture.home).some(row => row.session_id === fork)).toBe(true);
+  } finally { await fixture.close(); }
+});
+
 test('reload restores the active view and a new browser tab keeps it', async ({page, context}) => {
   const fixture = await startFixture({disabled:true, titleModel:'off', respond:(_turn,res) => reply(res,'Normal answer')});
   try {

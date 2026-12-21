@@ -83,8 +83,6 @@ pub struct GuiSession {
     /// Switchable models from the upstream's catalog (empty when the upstream
     /// predates `list_models` or exposes a single model).
     models: Vec<gewu_protocol::ModelSummary>,
-    /// Tool names for the sidebar, fetched once; fixed for the default agent.
-    tools: Result<Vec<String>, String>,
     /// Working directory the upstream server's agent operates in.
     working_directory: Option<String>,
     /// Workspaces the server still offers. Closing one drops it here and on
@@ -208,11 +206,6 @@ impl GuiSession {
                 (None, None, Vec::new())
             }
         };
-
-        let tools = admin.list_tools().await.map_err(|e| {
-            debug!("could not list tools: {e}");
-            e.to_string()
-        });
 
         let models = match admin.list_models().await {
             Ok(models) => models,
@@ -528,7 +521,6 @@ impl GuiSession {
             conns: HashMap::new(),
             model_label,
             models,
-            tools,
             working_directory,
             workspaces,
             expanded_dirs: BTreeSet::new(),
@@ -562,7 +554,6 @@ impl GuiSession {
             .workspace
             .tabs
             .iter()
-            .filter(|tab| !tab.pending_history)
             .filter_map(|tab| tab.model.session_id.clone().map(|s| (tab.id, s)))
             .collect();
         for (id, session_id) in ids {
@@ -576,29 +567,38 @@ impl GuiSession {
                 }
                 continue;
             }
-            // One bad stored session must not prevent the browser session
-            // from starting; log and continue with the remaining tabs.
-            if let Err(e) = self.ensure_client(id).await {
-                warn!("failed to restore connection for tab {id}: {e}");
-                continue;
-            }
-            if let Some(client) = self.client(id)
-                && let Ok(info) = client.info_for_session(&session_id).await
+            // History stays lazy for background views, but every open session
+            // still needs its observer so the sidebar keeps showing its live
+            // pulse (running turn, waiting form, background jobs).
+            if self
+                .workspace
+                .tab(id)
+                .is_some_and(|tab| !tab.pending_history)
             {
-                for workspace in info.workspaces {
-                    if !self.workspaces.iter().any(|root| root.id == workspace.id) {
-                        self.workspaces.push(workspace);
-                    }
+                // One bad stored session must not prevent the browser session
+                // from starting; log and continue with the remaining tabs.
+                if let Err(e) = self.ensure_client(id).await {
+                    warn!("failed to restore connection for tab {id}: {e}");
+                    continue;
                 }
-                if let Some(tab) = self.workspace.tab_mut(id) {
-                    // A view another window published keeps the workspace it
-                    // was published with; overriding it from the session info
-                    // would give the same view a different identity here.
-                    let listed = tab
-                        .open_view()
-                        .is_some_and(|view| shared_views.iter().any(|other| other.matches(&view)));
-                    if !listed {
-                        tab.workspace = info.active_workspace;
+                if let Some(client) = self.client(id)
+                    && let Ok(info) = client.info_for_session(&session_id).await
+                {
+                    for workspace in info.workspaces {
+                        if !self.workspaces.iter().any(|root| root.id == workspace.id) {
+                            self.workspaces.push(workspace);
+                        }
+                    }
+                    if let Some(tab) = self.workspace.tab_mut(id) {
+                        // A view another window published keeps the workspace it
+                        // was published with; overriding it from the session info
+                        // would give the same view a different identity here.
+                        let listed = tab.open_view().is_some_and(|view| {
+                            shared_views.iter().any(|other| other.matches(&view))
+                        });
+                        if !listed {
+                            tab.workspace = info.active_workspace;
+                        }
                     }
                 }
             }
@@ -716,7 +716,6 @@ impl GuiSession {
             transcript: view::transcript_html(tab),
             status: view::status_html(tab, &self.models),
             sidebar: view::sidebar_tabs_with_workspaces_html(
-                &self.tools,
                 root.map(|workspace| workspace.path.as_str())
                     .or(self.working_directory.as_deref()),
                 &self.workspaces,
@@ -1095,12 +1094,14 @@ impl GuiSession {
         };
         let tab = self.workspace.tab_mut(tab_id).expect("known tab");
         tab.pending_prompt = None;
+        let mut loaded_history = false;
         match loaded {
             Ok((messages, cursor)) => {
                 tab.history_cursor = cursor;
                 tab.history_messages = messages.clone();
                 tab.model.load_history(&messages);
                 tab.reset_transcript_window();
+                loaded_history = true;
             }
             Err(error) => {
                 // Leave the unreadable session in History, not bound to a writable view.
@@ -1110,6 +1111,18 @@ impl GuiSession {
                     "could not load session {}: {error}; opened a blank view; saved history is unchanged",
                     short_id(&session_id)
                 ));
+            }
+        }
+        // A tab watched while its history was still pending already applied
+        // the live snapshot; loading stored history replaced it, so refresh
+        // the observer to restore in-flight blocks.
+        if loaded_history && self.conns.get(&tab_id).is_some_and(|conn| conn.observing) {
+            if let Err(error) = self.observe(tab_id, session_id).await {
+                warn!("could not refresh observer for tab {tab_id}: {error}");
+                if let Some(conn) = self.conns.get_mut(&tab_id) {
+                    conn.observing = false;
+                    conn.observer = None;
+                }
             }
         }
         Ok(())
@@ -2080,7 +2093,7 @@ impl GuiSession {
                     .switch_agent_at_with_base(agent.clone(), None, base)
                     .await
                 {
-                    Ok((id, tools, pending, profile)) => {
+                    Ok((id, _tools, pending, profile)) => {
                         let tab_state = self.workspace.tab_mut(tab).expect("known tab");
                         tab_state.model.set_session(Some(id));
                         tab_state.agent = agent;
@@ -2104,25 +2117,8 @@ impl GuiSession {
                         // already ended has been applied at teardown.
                         let queued = pending && tab_state.busy();
                         tab_state.pending_selection = queued;
-                        let tools = if pending && !queued {
-                            client.list_tools().await.map_err(|e| e.to_string())
-                        } else {
-                            Ok(tools)
-                        };
-                        if !queued {
-                            self.tools = tools;
-                        }
                         if self.workspace.active_id() == tab {
                             self.send_status(sender).await?;
-                            if !queued {
-                                send_msg(
-                                    sender,
-                                    &ServerMsg::Tools {
-                                        html: view::sidebar_tools_content_html(&self.tools),
-                                    },
-                                )
-                                .await?;
-                            }
                         }
                     }
                     Err(e) => {
@@ -2410,6 +2406,44 @@ impl GuiSession {
                 self.refresh_tree_cache().await?;
                 self.send_active_full(sender).await?;
                 self.activate_active(sender).await?;
+            }
+            ClientMsg::ForkSession { tab } => {
+                if self.workspace.tab(tab).is_none_or(|tab| tab.busy()) {
+                    return self
+                        .send_error(sender, "wait for the current turn to finish")
+                        .await;
+                }
+                let Some(source_id) = self
+                    .workspace
+                    .tab(tab)
+                    .and_then(|tab| tab.model.session_id.clone())
+                else {
+                    return self.send_error(sender, "no conversation to fork").await;
+                };
+                if self.open_view_count() >= crate::workspace::MAX_OPEN_VIEWS {
+                    return self
+                        .send_error(
+                            sender,
+                            "Close an open view before opening more (maximum 256)",
+                        )
+                        .await;
+                }
+                match self.admin_client().await?.fork_session(&source_id).await {
+                    Ok(summary) => {
+                        let id = self.workspace.open_pending(&summary);
+                        if let Some(new_tab) = self.workspace.tab_mut(id) {
+                            seed_tab_model(new_tab, &self.models, self.model_label.as_deref());
+                        }
+                        self.workspace.switch_to_id(id);
+                        self.ensure_history(id).await?;
+                        self.send_active_full(sender).await?;
+                        self.activate_active(sender).await?;
+                    }
+                    Err(error) => {
+                        self.send_error(sender, format!("could not fork session: {error}"))
+                            .await?
+                    }
+                }
             }
             ClientMsg::OpenSessionHistory => match self.admin_client().await {
                 Ok(admin) => match admin.list_sessions().await {
@@ -2809,53 +2843,51 @@ impl GuiSession {
                 send_msg(sender, &ServerMsg::CloseWorkflowZoom).await?;
             }
             ClientMsg::LoadEarlier { tab } => {
-                if self.workspace.active_id() == tab
-                    && let Some(cursor) = self.workspace.tab(tab).and_then(|tab| tab.history_cursor)
+                if self.workspace.active_id() != tab {
+                    return self.send_transcript(sender).await;
+                }
+                if let Some((start, end)) =
+                    self.workspace.tab_mut(tab).and_then(|t| t.load_earlier())
                 {
-                    let session_id = self
-                        .workspace
-                        .tab(tab)
-                        .and_then(|tab| tab.model.session_id.clone())
-                        .expect("paged history has a session");
+                    let html = view::transcript_prepend_html(
+                        self.workspace.tab(tab).expect("known tab"),
+                        start,
+                        end,
+                    );
+                    return send_msg(sender, &ServerMsg::TranscriptPrepend { html }).await;
+                }
+                let older = self.workspace.tab(tab).and_then(|t| {
+                    t.history_cursor
+                        .map(|cursor| (t.model.session_id.clone(), cursor))
+                });
+                if let Some((Some(session_id), cursor)) = older {
                     let page = self
                         .admin_client()
                         .await?
                         .get_session_page(&session_id, Some(cursor), 100)
                         .await?;
-                    let tab_state = self.workspace.tab_mut(tab).expect("known tab");
-                    tab_state.history_cursor = page.1;
-                    let mut messages = page.0;
-                    messages.append(&mut tab_state.history_messages);
-                    tab_state.history_messages = messages.clone();
-                    tab_state.model.load_history(&messages);
-                    tab_state.reset_transcript_window();
-                    return self.send_transcript(sender).await;
-                }
-                let page = if self.workspace.active_id() == tab {
-                    self.workspace
-                        .tab_mut(tab)
-                        .and_then(|tab_state| tab_state.load_earlier())
-                } else {
-                    None
-                };
-                let Some((start, end)) = page else {
-                    if self.workspace.active_id() == tab
-                        && let Some(view) = self
-                            .workspace
-                            .tab_mut(tab)
-                            .filter(|t| t.parent_session_id.is_some())
-                    {
-                        view.follow = false;
-                        self.load_child_history(tab, false).await?;
-                        return Ok(());
+                    if !page.0.is_empty() {
+                        let tab_state = self.workspace.tab_mut(tab).expect("known tab");
+                        tab_state.history_cursor = page.1;
+                        tab_state.prepend_history(page.0);
+                        let html = view::transcript_html(tab_state);
+                        return send_msg(sender, &ServerMsg::TranscriptMerge { html }).await;
                     }
-                    // Already at the beginning (or the tab switched under the
-                    // click): a full render re-syncs the browser.
-                    return self.send_transcript(sender).await;
-                };
-                let tab_state = self.workspace.tab(tab).expect("page loaded from a tab");
-                let html = view::transcript_prepend_html(tab_state, start, end);
-                send_msg(sender, &ServerMsg::TranscriptPrepend { html }).await?;
+                    if let Some(tab_state) = self.workspace.tab_mut(tab) {
+                        tab_state.history_cursor = page.1;
+                    }
+                }
+                if let Some(view) = self
+                    .workspace
+                    .tab_mut(tab)
+                    .filter(|t| t.parent_session_id.is_some())
+                {
+                    view.follow = false;
+                    self.load_child_history(tab, false).await?;
+                    return Ok(());
+                }
+                // Already at the beginning: a full render re-syncs the browser.
+                return self.send_transcript(sender).await;
             }
             ClientMsg::SetFollow { tab, follow } => {
                 let evicted = self.workspace.tab_mut(tab).is_some_and(|tab_state| {
@@ -3637,21 +3669,6 @@ impl GuiSession {
             }
             conn.last_stream_render = None;
         }
-        // A queued profile switch lands when the turn ends. Its tool list is
-        // the new profile's, which the switch reply could not describe yet.
-        if effects.pending_applied
-            && let Some(client) = self.client(tab_id)
-        {
-            self.tools = client.list_tools().await.map_err(|e| e.to_string());
-            send_msg(
-                sender,
-                &ServerMsg::Tools {
-                    html: view::sidebar_tools_content_html(&self.tools),
-                },
-            )
-            .await?;
-        }
-
         // Push the collected error into the floating alert box.
         if let Some(alert) = effects.alert {
             self.send_alert(sender, alert.message, alert.key).await?;

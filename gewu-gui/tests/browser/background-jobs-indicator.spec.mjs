@@ -82,6 +82,24 @@ test('reload restores the indicator from the reconnect snapshot',async({page})=>
   } finally {await fixture.close();}
 });
 
+test('reload restores a background job pulse on a non-active session',async({page})=>{
+  const fixture=await startFixture({respond});
+  try {
+    await page.goto(fixture.url);
+    await expect(page.locator('#transcript')).toContainText('connected');
+    await startJob(page);
+    const cwdRow=page.locator('[data-session-workspace-group="cwd"] .session-row');
+    await expect(cwdRow.locator('.session-spinner[aria-label="background job running"]')).toHaveCount(1);
+    await page.getByRole('button',{name:'New session in other',exact:true}).click();
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+    await page.reload();
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+    await expect(cwdRow.locator('.session-spinner[aria-label="background job running"]')).toHaveCount(1);
+    await writeFile(join(fixture.root,'release'),'go');
+    await expect(page.locator('.session-spinner')).toHaveCount(0);
+  } finally {await fixture.close();}
+});
+
 test('the chip follows the active conversation',async({page})=>{
   const fixture=await startFixture({respond});
   try {

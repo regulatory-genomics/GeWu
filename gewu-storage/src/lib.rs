@@ -1483,6 +1483,56 @@ pub async fn load_session(pool: &SqlitePool, session_id: &str) -> Result<Vec<Sto
         .collect()
 }
 
+pub async fn fork_session(
+    pool: &SqlitePool,
+    source: &str,
+    target: &str,
+    title: &str,
+) -> Result<()> {
+    anyhow::ensure!(source != target, "source and target sessions must differ");
+    ensure_agents(pool).await?;
+    ensure_models(pool).await?;
+    ensure_workspaces(pool).await?;
+    ensure_reasoning_efforts(pool).await?;
+    ensure_reminders(pool).await?;
+    ensure_session_state(pool).await?;
+    anyhow::ensure!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM memory_messages WHERE session_id = ?)",
+        )
+        .bind(source)
+        .fetch_one(pool)
+        .await?
+            != 0,
+        "source session does not exist"
+    );
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    for statement in [
+        "INSERT INTO memory_messages(session_id, content, created_at) SELECT ?, content, created_at FROM memory_messages WHERE session_id = ? ORDER BY id",
+        "INSERT INTO session_agents(session_id, agent) SELECT ?, agent FROM session_agents WHERE session_id = ?",
+        "INSERT INTO session_models(session_id, model) SELECT ?, model FROM session_models WHERE session_id = ?",
+        "INSERT INTO session_workspaces(session_id, workspace) SELECT ?, workspace FROM session_workspaces WHERE session_id = ?",
+        "INSERT INTO session_reasoning_efforts(session_id, effort) SELECT ?, effort FROM session_reasoning_efforts WHERE session_id = ?",
+        "INSERT INTO session_reminders(session_id, state) SELECT ?, state FROM session_reminders WHERE session_id = ?",
+        "INSERT INTO session_state(session_id, key, value) SELECT ?, key, value FROM session_state WHERE session_id = ? AND key NOT IN ('gewu.session.title', 'gewu.session.title.claim', 'gewu.session.prompt_measurement')",
+    ] {
+        sqlx::query(statement)
+            .bind(target)
+            .bind(source)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query(
+        "INSERT INTO session_state(session_id, key, value) VALUES (?, 'gewu.session.title', ?)",
+    )
+    .bind(target)
+    .bind(title)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn load_session_page(
     pool: &SqlitePool,
     session_id: &str,
@@ -1504,12 +1554,10 @@ pub async fn load_session_page(
     .await?;
     let mut ids = Vec::new();
     let mut bytes = 0usize;
-    let mut next_cursor = None;
     for (index, row) in rows.iter().enumerate() {
         let id: i64 = row.try_get(0)?;
         let size = row.try_get::<i64, _>(1)? as usize;
         if index == limit || (!ids.is_empty() && bytes + size > BUDGET) {
-            next_cursor = ids.last().copied();
             break;
         }
         bytes += size;
@@ -1526,7 +1574,7 @@ pub async fn load_session_page(
     .bind(lowest)
     .fetch_all(pool)
     .await?;
-    let messages = rows
+    let mut messages = rows
         .into_iter()
         .map(|row| {
             let id: i64 = row.try_get("id")?;
@@ -1541,6 +1589,49 @@ pub async fn load_session_page(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    // Never start a page with a tool result whose assistant call is on the
+    // previous page; pull that call into this page.
+    while matches!(
+        messages.first().map(|message| &message.message),
+        Some(Message::Tool { .. })
+    ) {
+        let oldest = messages[0].id;
+        let row = sqlx::query(
+            "SELECT id, datetime(created_at, 'unixepoch', 'localtime') AS created_at, content FROM memory_messages WHERE session_id = ? AND id < ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(oldest)
+        .fetch_optional(pool)
+        .await?;
+        let Some(row) = row else {
+            break;
+        };
+        let id: i64 = row.try_get("id")?;
+        let content: String = row.try_get("content")?;
+        messages.insert(
+            0,
+            StoredMessage {
+                id,
+                created_at: row
+                    .try_get::<Option<String>, _>("created_at")?
+                    .unwrap_or_else(|| "unknown".into()),
+                message: decode_stored_message(&content)
+                    .with_context(|| format!("Failed to deserialize memory message {}", id))?,
+            },
+        );
+    }
+    let next_cursor = match messages.first() {
+        Some(first) => sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM memory_messages WHERE session_id = ? AND id < ?)",
+        )
+        .bind(session_id)
+        .bind(first.id)
+        .fetch_one(pool)
+        .await?
+        .ne(&0)
+        .then_some(first.id),
+        None => None,
+    };
     Ok((messages, next_cursor))
 }
 
@@ -1824,6 +1915,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_page_keeps_a_tool_result_with_its_call() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        let mut memory = SqliteMemory::new(pool.clone(), "paged".into()).await?;
+        memory.add_message(prompt_message("question")).await;
+        memory
+            .add_message(Message::Assistant {
+                content: Some("calling".into()),
+                reasoning: None,
+                replay: None,
+                tool_calls: None,
+            })
+            .await;
+        memory
+            .add_message(Message::Tool {
+                tool_call_id: "call-1".into(),
+                invocation_id: None,
+                tool_name: Some("read".into()),
+                execution_link: None,
+                content: "result".into(),
+                media: Vec::new(),
+            })
+            .await;
+
+        let (page, cursor) = load_session_page(&pool, "paged", None, 1).await?;
+        assert_eq!(
+            page.len(),
+            2,
+            "the assistant call must accompany its result"
+        );
+        assert!(matches!(page[0].message, Message::Assistant { .. }));
+        assert!(matches!(page[1].message, Message::Tool { .. }));
+        assert_eq!(cursor, Some(page[0].id));
+
+        let (older, cursor) = load_session_page(&pool, "paged", cursor, 1).await?;
+        assert_eq!(older.len(), 1);
+        assert!(matches!(older[0].message, Message::User { .. }));
+        assert_eq!(cursor, None);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn prompt_admission_is_ordered_idempotent_and_bounded_per_session() -> Result<()> {
         let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
         let first = admit_prompt(&pool, "s1", "z", "one", "next").await?;
@@ -1935,6 +2067,60 @@ mod tests {
         assert_eq!(sessions[0].message_count, 0);
         assert_eq!(delete_session(&pool, "app-only").await?, 0);
         assert!(list_sessions(&pool).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fork_session_copies_history_and_configuration_without_sharing_identity() -> Result<()>
+    {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        let mut memory = SqliteMemory::new(pool.clone(), "source".into()).await?;
+        memory.add_message(prompt_message("hello")).await;
+        memory
+            .add_message(Message::Assistant {
+                content: Some("answer".into()),
+                reasoning: None,
+                replay: None,
+                tool_calls: None,
+            })
+            .await;
+        set_session_agent(&pool, "source", "explore").await?;
+        set_session_model(&pool, "source", "fake/model").await?;
+        set_session_workspace(&pool, "source", "other").await?;
+        set_session_reasoning_effort(&pool, "source", Some("high")).await?;
+        let state = SqliteSessionStateStore::new(pool.clone());
+        state.save("source", "custom", "value".into()).await?;
+
+        fork_session(&pool, "source", "fork", "Fork of hello").await?;
+
+        assert_eq!(load_session(&pool, "source").await?.len(), 2);
+        assert_eq!(load_session(&pool, "fork").await?.len(), 2);
+        assert_eq!(session_agent(&pool, "fork").await?, "explore");
+        assert_eq!(
+            session_model(&pool, "fork").await?.as_deref(),
+            Some("fake/model")
+        );
+        assert_eq!(
+            session_workspace(&pool, "fork").await?.as_deref(),
+            Some("other")
+        );
+        assert_eq!(
+            session_reasoning_effort(&pool, "fork").await?.as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            state.load("fork", "custom").await?.as_deref(),
+            Some("value")
+        );
+        assert_eq!(
+            state.load("fork", "gewu.session.title").await?.as_deref(),
+            Some("Fork of hello")
+        );
+
+        let mut fork_memory = SqliteMemory::new(pool.clone(), "fork".into()).await?;
+        fork_memory.add_message(prompt_message("fork only")).await;
+        assert_eq!(load_session(&pool, "source").await?.len(), 2);
+        assert_eq!(load_session(&pool, "fork").await?.len(), 3);
         Ok(())
     }
 

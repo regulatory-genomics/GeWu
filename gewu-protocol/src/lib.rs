@@ -200,6 +200,7 @@ pub enum Op {
     /// Delete one persisted session's messages. The session id is carried in
     /// [`ClientRequest::session_id`].
     DeleteSession,
+    ForkSession,
     /// Release a session's running work (its turn, owned child tasks and
     /// managed commands) without deleting its stored history. The session id
     /// is carried in [`ClientRequest::session_id`].
@@ -647,6 +648,7 @@ impl Serialize for ClientRequest {
             Op::GetSession => map.serialize_entry("op", "get_session")?,
             Op::GetSessionPage => map.serialize_entry("op", "get_session_page")?,
             Op::DeleteSession => map.serialize_entry("op", "delete_session")?,
+            Op::ForkSession => map.serialize_entry("op", "fork_session")?,
             Op::CloseSession => map.serialize_entry("op", "close_session")?,
             Op::Info => map.serialize_entry("op", "info")?,
             Op::Usage => map.serialize_entry("op", "usage")?,
@@ -1037,6 +1039,10 @@ impl ClientRequest {
     /// session id is carried in `session_id`, as with `get_session`.
     pub fn delete_session(id: impl Into<Value>, session_id: impl Into<String>) -> Self {
         Self::simple(id, Op::DeleteSession).with_session(session_id)
+    }
+
+    pub fn fork_session(id: impl Into<Value>, session_id: impl Into<String>) -> Self {
+        Self::simple(id, Op::ForkSession).with_session(session_id)
     }
 
     /// Build a `close_session` request (release running work, keep history).
@@ -1545,6 +1551,14 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
             }
             Op::DeleteSession
         }
+        "fork_session" => {
+            if obj.get("session_id").and_then(Value::as_str).is_none() {
+                return Err(RequestError::Invalid(
+                    "op 'fork_session' requires a 'session_id' string".to_string(),
+                ));
+            }
+            Op::ForkSession
+        }
         "close_session" => {
             if obj.get("session_id").and_then(Value::as_str).is_none() {
                 return Err(RequestError::Invalid(
@@ -1875,6 +1889,10 @@ pub enum ServerMessage {
         bash_jobs: Vec<BashJobSummary>,
         session_id: String,
         messages: Vec<Message>,
+        /// Cursor for fetching messages older than the first entry in
+        /// `messages`; absent when no older history is known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history_cursor: Option<i64>,
         frames: Vec<ServerMessage>,
         busy: bool,
         seq: u64,
@@ -2228,6 +2246,11 @@ pub enum ServerMessage {
         /// Stored sessions, newest first.
         sessions: Vec<SessionSummary>,
     },
+    Forked {
+        id: Value,
+        source_session_id: String,
+        session: SessionSummary,
+    },
     /// Reply to a `get_session` request.
     Session {
         /// Echo of the client request id.
@@ -2308,6 +2331,7 @@ impl ServerMessage {
             ServerMessage::Agents { .. } => "agents",
             ServerMessage::Models { .. } => "models",
             ServerMessage::Sessions { .. } => "sessions",
+            ServerMessage::Forked { .. } => "forked",
             ServerMessage::Session { .. } => "session",
             ServerMessage::SessionPage { .. } => "session_page",
             ServerMessage::Deleted { .. } => "deleted",
@@ -2352,6 +2376,7 @@ impl ServerMessage {
             | ServerMessage::Agents { id, .. }
             | ServerMessage::Models { id, .. }
             | ServerMessage::Sessions { id, .. }
+            | ServerMessage::Forked { id, .. }
             | ServerMessage::Session { id, .. }
             | ServerMessage::SessionPage { id, .. }
             | ServerMessage::Deleted { id, .. } => Some(id),
@@ -2698,6 +2723,7 @@ mod tests {
             bash_jobs: Vec::new(),
             session_id: "s1".into(),
             messages: vec![],
+            history_cursor: None,
             frames: vec![],
             busy: false,
             seq: 0,

@@ -760,7 +760,7 @@ import {mountChat} from '/chat-ui/chat.js';
     }
     const next = document.createElement('template');
     next.innerHTML = html;
-    for (const selector of ['.sidebar-head', '#sidebar-files', '#sidebar-tools']) {
+    for (const selector of ['.sidebar-head', '#sidebar-files']) {
       const current = el.sidebar.querySelector(selector);
       const fresh = next.content.querySelector(selector);
       if (current && fresh) current.replaceWith(fresh);
@@ -1073,11 +1073,6 @@ import {mountChat} from '/chat-ui/chat.js';
         document.getElementById("workspace-browser")?.remove();
         document.getElementById("session-workspace-picker")?.remove();
         break;
-      case "tools": {
-        const panel = document.getElementById("sidebar-tools");
-        if (panel) panel.innerHTML = message.html;
-        break;
-      }
       case "file_preview":
         el.filePreview.innerHTML = message.html;
         el.filePreview.classList.remove("hidden");
@@ -1340,6 +1335,18 @@ import {mountChat} from '/chat-ui/chat.js';
     syncFollow();
   });
 
+  // Sending a prompt is an explicit return to the live edge, even when the
+  // reader had scrolled into history.
+  function followLatest() {
+    cancelSmoothScroll();
+    state.stuck = true;
+    scrollToBottom();
+    if (state.transcriptTab != null) {
+      state.scrollTops.set(state.transcriptTab, el.transcript.scrollTop);
+    }
+    syncFollow();
+  }
+
   function setTranscript(html, forceScroll) {
     cancelSmoothScroll();
     const switched = state.transcriptTab !== state.active;
@@ -1380,7 +1387,7 @@ import {mountChat} from '/chat-ui/chat.js';
     const next=key && [...el.transcript.querySelectorAll('[data-anchor]')].find(node=>node.dataset.anchor===key);
     if (next) el.transcript.scrollTop+=next.getBoundingClientRect().top-top-offset;
     else el.transcript.scrollTop=previous;
-    state.stuck=following;syncFollow();
+    state.stuck=following;syncFollow();maybeLoadEarlier();
   }
 
   // Auto-load the previous page when the top sentinel comes into view. The
@@ -1820,6 +1827,7 @@ import {mountChat} from '/chat-ui/chat.js';
       if (!send({op:'task',tab:state.active,request:pending.request,action:{action:'submit',input_id:pending.id,request:{
         task_id:view.session_id,subagent_type:view.task_profile,description:'Follow-up instructions',prompt:text,
       }}})) pending.inflight=false;
+      else followLatest();
       if (pending.inflight) pending.timer=setTimeout(()=>{
         pending.inflight=false;updateComposer();
         showAlert('Admission reply not received. Retry explicitly; the same input ID will be reused.','warning');
@@ -1835,6 +1843,7 @@ import {mountChat} from '/chat-ui/chat.js';
       }));
     }
     if (!send(message)) return false;
+    followLatest();
     clearAttachments();
     el.prompt.focus();
     return true;
@@ -2479,6 +2488,7 @@ import {mountChat} from '/chat-ui/chat.js';
     sessionMenuTarget = target;
     el.sessionMenu.setAttribute("aria-label", target.tab === null ? "Workspace actions" : "Session actions");
     el.sessionMenu.querySelector('[data-session-action="new"]').hidden = target.tab !== null;
+    el.sessionMenu.querySelector('[data-session-action="fork"]').hidden = target.tab === null;
     el.sessionMenu.querySelector('[data-session-action="delete"]').hidden = target.tab === null;
     el.sessionMenu.hidden = false;
     const rect = el.sessionMenu.getBoundingClientRect();
@@ -2640,6 +2650,8 @@ import {mountChat} from '/chat-ui/chat.js';
       send(target.tab === null ? {op:"close_workspace", workspace:target.workspace} : {op:"close_tab", tab:target.tab});
     } else if (action === "delete") {
       if (target.tab !== null) confirmDelete(target.tab, target.name);
+    } else if (action === "fork") {
+      if (target.tab !== null) send({op:"fork_session", tab:target.tab});
     } else if (action === "new") {
       expandWorkspace(target.workspace);
       send({op:"create_tab", workspace:target.workspace, path:target.path});

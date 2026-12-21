@@ -220,6 +220,7 @@ pub(super) fn apply_tab_event(
                 session_id,
                 bash_jobs,
                 messages,
+                history_cursor,
                 frames,
                 busy,
                 model: snapshot_model,
@@ -298,6 +299,8 @@ pub(super) fn apply_tab_event(
                     || tab.model.phase != model.phase
                     || tab.model.foreground_bash != model.foreground_bash;
                 tab.model = model;
+                tab.history_cursor = history_cursor;
+                tab.history_messages = messages;
                 if changed {
                     tab.reset_transcript_window();
                 }
@@ -1023,6 +1026,12 @@ mod tests {
         tab.model.note("local tail note");
         tab.pending_steers.push(("local prompt".into(), 1));
         tab.reasoning_effort = Some("high".into());
+        tab.history_cursor = Some(99);
+        tab.history_messages = vec![gewu_protocol::Message::User {
+            content: vec![gewu_protocol::ContentPart::Text {
+                text: "stale page".into(),
+            }],
+        }];
 
         let snapshot = ServerMessage::SessionSnapshot {
             child: None,
@@ -1033,6 +1042,7 @@ mod tests {
                     text: "saved prompt".into(),
                 }],
             }],
+            history_cursor: Some(42),
             frames: vec![ServerMessage::Event {
                 id: serde_json::Value::Null,
                 request_id: "request".into(),
@@ -1067,6 +1077,9 @@ mod tests {
         let effects = apply(&mut workspace);
         assert!(matches!(effects.update, TabUpdate::Full));
         assert!(!effects.terminal);
+        let tab = workspace.tab(tab_id).unwrap();
+        assert_eq!(tab.history_cursor, Some(42));
+        assert_eq!(tab.history_messages.len(), 1);
         let jobs = effects.bash_jobs.unwrap();
         assert_eq!(jobs.session_id, "session");
         assert!(jobs.full && jobs.jobs.is_empty());
@@ -1244,6 +1257,7 @@ mod tests {
             bash_jobs: vec![],
             session_id: session_id.into(),
             messages,
+            history_cursor: None,
             frames: vec![],
             busy,
             seq: 1,

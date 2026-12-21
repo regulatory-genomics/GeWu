@@ -792,6 +792,10 @@ mod tests {
                 "get_session" => {
                     vec![json!({"type":"session","id":id,"session_id":"sess-1","messages":[]})]
                 }
+                "get_session_page" => vec![json!({
+                    "type":"session_page","id":id,"session_id":"sess-1",
+                    "messages":[],"next_cursor":null,
+                })],
                 "list_tools" => vec![json!({
                     "type": "tools", "id": id, "tools": ["read", "grep"],
                 })],
@@ -1933,10 +1937,13 @@ mod tests {
             let saved = snapshot["tabs"][1]["id"].as_u64().unwrap();
             assert_eq!(snapshot["active"], blank);
             while let Ok(record) = requests.try_recv() {
-                assert!(!matches!(
-                    record["request"]["op"].as_str(),
-                    Some("get_session" | "subscribe_session")
-                ));
+                assert!(
+                    !matches!(
+                        record["request"]["op"].as_str(),
+                        Some("get_session" | "get_session_page")
+                    ),
+                    "history stays lazy until the view is focused"
+                );
             }
             for tab in [saved, blank, saved] {
                 socket
@@ -1955,7 +1962,7 @@ mod tests {
             }
             let mut histories = Vec::new();
             while let Ok(record) = requests.try_recv() {
-                if record["request"]["op"] == "get_session" {
+                if record["request"]["op"] == "get_session_page" {
                     histories.push(record["request"]["session_id"].clone());
                 }
             }
@@ -2268,8 +2275,6 @@ mod tests {
         assert_eq!(snapshot["active"], 1);
         assert!(snapshot["status"].as_str().unwrap().contains("fake-model"));
         let sidebar = snapshot["sidebar"].as_str().unwrap();
-        assert!(sidebar.contains("<li>read</li>"), "{sidebar}");
-        assert!(sidebar.contains("<li>grep</li>"), "{sidebar}");
         let session_sidebar = snapshot["session_sidebar"].as_str().unwrap();
         assert!(
             session_sidebar.contains("class=\"session-sidebar-version\">v0.0.0-test</span>"),

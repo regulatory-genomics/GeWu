@@ -166,7 +166,9 @@ pub(super) async fn snapshot(
     live: &LiveView,
     subscriber: &mut Subscriber,
 ) -> Result<ServerMessage, RequestError> {
-    let (messages, frames, child, bash_jobs) = if let Some(observer) = &mut subscriber.child {
+    let (messages, frames, child, bash_jobs, history_cursor) = if let Some(observer) =
+        &mut subscriber.child
+    {
         let upper = live.history_upper.ok_or_else(|| {
             RequestError::Failed("child history boundary unavailable; retry opening".into())
         })?;
@@ -207,16 +209,17 @@ pub(super) async fn snapshot(
                 next_cursor,
             }),
             vec![],
+            None,
         )
     } else {
-        let messages = if live.busy {
-            super::bounded_snapshot_messages(&live.messages)
+        let (messages, cursor) = if live.busy {
+            super::snapshot_history(state, session_id, &live.messages).await
         } else {
             match gewu_storage::load_session_page(&state.bootstrap.pool, session_id, None, 100)
                 .await
             {
-                Ok((rows, _)) => rows.into_iter().map(|row| row.message).collect(),
-                Err(_) => super::bounded_snapshot_messages(&live.messages),
+                Ok((rows, cursor)) => (rows.into_iter().map(|row| row.message).collect(), cursor),
+                Err(_) => super::snapshot_history(state, session_id, &live.messages).await,
             }
         };
         (
@@ -224,6 +227,7 @@ pub(super) async fn snapshot(
             super::bounded_snapshot_frames(&live.frames),
             None,
             state.bash_jobs.summaries(session_id),
+            cursor,
         )
     };
     Ok(ServerMessage::SessionSnapshot {
@@ -231,6 +235,7 @@ pub(super) async fn snapshot(
         bash_jobs,
         session_id: session_id.into(),
         messages,
+        history_cursor,
         frames,
         busy: live.busy,
         seq: live.seq,
@@ -346,6 +351,7 @@ pub(super) async fn subscribe(
                         }),
                         session_id: task_id,
                         messages,
+                        history_cursor: None,
                         frames: vec![],
                         bash_jobs: vec![],
                         busy: false,

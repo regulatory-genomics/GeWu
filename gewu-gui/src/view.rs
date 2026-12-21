@@ -48,6 +48,7 @@ pub fn transcript_prepend_html(tab: &Tab, start: usize, end: usize) -> String {
 /// The sentinel that also serves as the auto-load trigger in the browser.
 fn write_load_earlier(out: &mut String, tab: &Tab, start: usize) {
     if start == 0
+        && tab.history_cursor.is_none()
         && !tab
             .child
             .as_ref()
@@ -389,62 +390,25 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
     out
 }
 
-pub fn sidebar_tools_content_html(tools: &Result<Vec<String>, String>) -> String {
-    let mut out = String::from("<section class=\"side-section\">");
-    match tools {
-        Ok(tools) if tools.is_empty() => out.push_str("<p class=\"side-note\">no tools</p>"),
-        Ok(tools) => {
-            let _ = write!(
-                out,
-                "<p class=\"side-note tool-count\">{} available</p><ul class=\"side-list\">",
-                tools.len()
-            );
-            for name in tools {
-                let _ = write!(out, "<li>{}</li>", escape(name));
-            }
-            out.push_str("</ul>");
-        }
-        Err(e) => {
-            let _ = write!(
-                out,
-                "<p class=\"side-note error\">tools unavailable: {}</p>",
-                escape(e)
-            );
-        }
-    }
-    out.push_str("</section>");
-    out
-}
-
 /// Render the sidebar's tabbed contents. FILES is intentionally first and
 /// active by default; the browser only changes the active panel locally.
 #[allow(dead_code)]
 pub fn sidebar_tabs_html(
-    tools: &Result<Vec<String>, String>,
     working_directory: Option<&str>,
     root: Option<&str>,
     expanded: &BTreeSet<String>,
     cache: &BTreeMap<String, Vec<FileEntry>>,
 ) -> String {
-    sidebar_tabs_with_workspaces_html(
-        tools,
-        root.or(working_directory),
-        &[],
-        "cwd",
-        expanded,
-        cache,
-    )
+    sidebar_tabs_with_workspaces_html(root.or(working_directory), &[], "cwd", expanded, cache)
 }
 
 pub fn sidebar_tabs_with_workspaces_html(
-    tools: &Result<Vec<String>, String>,
     working_directory: Option<&str>,
     workspaces: &[WorkspaceSummary],
     active_workspace: &str,
     expanded: &BTreeSet<String>,
     cache: &BTreeMap<String, Vec<FileEntry>>,
 ) -> String {
-    let tools_html = sidebar_tools_content_html(tools);
     let files_html = file_tree_with_workspaces_html(
         working_directory,
         workspaces,
@@ -454,7 +418,7 @@ pub fn sidebar_tabs_with_workspaces_html(
     );
 
     format!(
-        "<div class=\"sidebar-inner\"><div class=\"sidebar-head\"><div class=\"sidebar-tabs\" role=\"tablist\" aria-label=\"Sidebar views\"><button type=\"button\" class=\"sidebar-tab active\" role=\"tab\" aria-selected=\"true\" aria-controls=\"sidebar-files\" data-sidebar-tab=\"files\">FILES</button><button type=\"button\" class=\"sidebar-tab\" role=\"tab\" aria-selected=\"false\" aria-controls=\"sidebar-tools\" data-sidebar-tab=\"tools\">TOOLS</button><button type=\"button\" class=\"sidebar-tab\" role=\"tab\" aria-selected=\"false\" aria-controls=\"sidebar-preview\" data-sidebar-tab=\"preview\">PREVIEW</button></div><button type=\"button\" class=\"sidebar-collapse\" data-sidebar-collapse title=\"Hide files\" aria-label=\"Hide files\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m14 7-5 5 5 5\"/><path d=\"M19 5v14\"/></svg></button></div><div id=\"sidebar-files\" class=\"sidebar-panel active\" role=\"tabpanel\">{files_html}</div><div id=\"sidebar-tools\" class=\"sidebar-panel\" role=\"tabpanel\" hidden>{tools_html}</div><div id=\"sidebar-preview\" class=\"sidebar-panel\" role=\"tabpanel\" hidden></div></div>"
+        "<div class=\"sidebar-inner\"><div class=\"sidebar-head\"><div class=\"sidebar-tabs\" role=\"tablist\" aria-label=\"Sidebar views\"><button type=\"button\" class=\"sidebar-tab active\" role=\"tab\" aria-selected=\"true\" aria-controls=\"sidebar-files\" data-sidebar-tab=\"files\">FILES</button><button type=\"button\" class=\"sidebar-tab\" role=\"tab\" aria-selected=\"false\" aria-controls=\"sidebar-preview\" data-sidebar-tab=\"preview\">PREVIEW</button></div><button type=\"button\" class=\"sidebar-collapse\" data-sidebar-collapse title=\"Hide files\" aria-label=\"Hide files\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m14 7-5 5 5 5\"/><path d=\"M19 5v14\"/></svg></button></div><div id=\"sidebar-files\" class=\"sidebar-panel active\" role=\"tabpanel\">{files_html}</div><div id=\"sidebar-preview\" class=\"sidebar-panel\" role=\"tabpanel\" hidden></div></div>"
     )
 }
 
@@ -1243,22 +1207,6 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_lists_escaped_tool_names() {
-        let html = sidebar_tools_content_html(&Ok(vec!["read".into(), "<bad>".into()]));
-        assert!(html.contains("2 available"), "{html}");
-        assert!(html.contains("<li>read</li>"), "{html}");
-        assert!(html.contains("<li>&lt;bad&gt;</li>"), "{html}");
-        assert!(!html.contains("side-cwd"), "{html}");
-    }
-
-    #[test]
-    fn sidebar_reports_unavailable_tools() {
-        let html = sidebar_tools_content_html(&Err("boom <x>".into()));
-        assert!(html.contains("tools unavailable: boom &lt;x&gt;"), "{html}");
-        assert!(!html.contains("<ul"), "{html}");
-    }
-
-    #[test]
     fn sidebar_escapes_working_directory() {
         let html = file_tree_html(Some("/tmp/<bad>&dir"), &BTreeSet::new(), &BTreeMap::new());
         assert!(html.contains("/tmp/&lt;bad&gt;&amp;dir"), "{html}");
@@ -1955,7 +1903,6 @@ mod tests {
             }],
         );
         let html = sidebar_tabs_html(
-            &Ok(vec!["read".into()]),
             Some("/tmp/project"),
             Some("/tmp/project"),
             &BTreeSet::new(),
@@ -1966,17 +1913,10 @@ mod tests {
             "{html}"
         );
         assert!(
-            html.contains("data-sidebar-tab=\"tools\">TOOLS</button>"),
-            "{html}"
-        );
-        assert!(
             html.contains("id=\"sidebar-files\" class=\"sidebar-panel active\""),
             "{html}"
         );
-        assert!(
-            html.contains("id=\"sidebar-tools\" class=\"sidebar-panel\" role=\"tabpanel\" hidden"),
-            "{html}"
-        );
+        assert!(!html.contains("sidebar-tools"), "{html}");
         assert!(html.contains("class=\"sidebar-inner\""), "{html}");
         assert!(html.contains("data-sidebar-collapse"), "{html}");
         assert!(!html.contains("<h2 class=\"side-title\">files"), "{html}");
@@ -2032,6 +1972,16 @@ mod tests {
         let html = transcript_html(ws.tab(id).unwrap());
 
         assert!(!html.contains("load-earlier"), "{html}");
+    }
+
+    #[test]
+    fn transcript_with_a_history_cursor_keeps_the_load_control() {
+        let (mut ws, id) = tab_with_blocks(vec![Block::User("hello".into())]);
+        ws.tab_mut(id).unwrap().history_cursor = Some(42);
+
+        let html = transcript_html(ws.tab(id).unwrap());
+
+        assert!(html.contains("data-load-earlier"), "{html}");
     }
 
     #[test]

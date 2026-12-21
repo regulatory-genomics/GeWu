@@ -835,6 +835,15 @@ impl Client {
         }
     }
 
+    pub async fn fork_session(&self, session_id: &str) -> Result<SessionSummary> {
+        let request = ClientRequest::fork_session(self.next_correlation_id(), session_id);
+        match self.request(request).await? {
+            ServerMessage::Forked { session, .. } => Ok(session),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "forked")),
+        }
+    }
+
     /// Load one persisted session's messages, oldest first.
     pub async fn get_session(&self, session_id: impl Into<String>) -> Result<Vec<Message>> {
         let request = ClientRequest::get_session(self.next_correlation_id(), session_id);

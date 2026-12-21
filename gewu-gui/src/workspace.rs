@@ -483,6 +483,25 @@ impl Tab {
         Some((new_start, old_start))
     }
 
+    /// Prepend an older stored page to the loaded history and reveal part of
+    /// it above the current window. Returns the new window start.
+    pub fn prepend_history(&mut self, older: Vec<Message>) -> usize {
+        let previous_len = self.model.blocks.len();
+        let mut messages = older;
+        messages.append(&mut self.history_messages);
+        self.history_messages = messages;
+        self.model.load_history(&self.history_messages);
+        self.block_keys.clear();
+        let effective: Vec<String> = (0..self.model.blocks.len())
+            .map(|index| self.block_key(index))
+            .collect();
+        self.expansion.regroup(&effective, &self.model.blocks);
+        let added = self.model.blocks.len().saturating_sub(previous_len);
+        self.follow = false;
+        self.transcript_start = window_start(&self.model.blocks, added, TRANSCRIPT_PAGE_BLOCKS);
+        self.transcript_start
+    }
+
     /// Trim the rendered window back to the newest page when it has grown past
     /// the soft cap. Returns whether the window moved.
     pub fn evict_overflow(&mut self) -> bool {
@@ -1179,6 +1198,32 @@ mod tests {
         assert!(!tab.follow);
         assert_eq!(tab.transcript_start, 0);
         assert_eq!(tab.load_earlier(), None);
+    }
+
+    #[test]
+    fn prepended_history_reveals_the_older_page_before_local_paging() {
+        let mut ws = Workspace::new();
+        let messages: Vec<Message> = (60..180)
+            .map(|n| user_message(&format!("message {n}")))
+            .collect();
+        let id = ws.open_blank();
+        let tab = ws.tab_mut(id).unwrap();
+        tab.history_messages = messages.clone();
+        tab.model.load_history(&messages);
+        tab.transcript_start = 0;
+
+        let older: Vec<Message> = (0..60)
+            .map(|n| user_message(&format!("message {n}")))
+            .collect();
+        assert_eq!(tab.prepend_history(older), 10);
+        assert!(!tab.follow);
+        assert_eq!(tab.model.blocks.len(), 180);
+        assert_eq!(tab.history_messages.len(), 180);
+        assert_eq!(
+            tab.load_earlier(),
+            Some((0, 10)),
+            "the remainder of the fetched page must still be reachable"
+        );
     }
 
     #[test]

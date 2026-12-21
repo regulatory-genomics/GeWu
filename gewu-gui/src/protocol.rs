@@ -226,6 +226,9 @@ pub enum ClientMsg {
     DeleteSession {
         tab: u64,
     },
+    ForkSession {
+        tab: u64,
+    },
     OpenSessionHistory,
     ReopenSession {
         session_id: String,
@@ -373,10 +376,6 @@ pub enum ServerMsg {
         result: Option<serde_json::Value>,
         error: Option<String>,
         session_id: Option<String>,
-    },
-    /// Replace only the tool panel; leave transcript and sidebar tabs intact.
-    Tools {
-        html: String,
     },
     /// Full initial state: tabs, active tab, transcript, status and sidebar HTML.
     Snapshot {

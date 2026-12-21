@@ -159,20 +159,50 @@ const MAX_TURN_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SNAPSHOT_MESSAGES: usize = 200;
 
+fn omitted_message(message: &Message) -> Message {
+    const NOTE: &str = "[Message omitted from reconnect snapshot; saved history is available.]";
+    match message {
+        Message::Compaction { .. } => Message::Compaction {
+            summary: NOTE.into(),
+            recent: String::new(),
+            media: Vec::new(),
+        },
+        Message::System { .. } => Message::System {
+            content: NOTE.into(),
+        },
+        Message::User { .. } => Message::User {
+            content: vec![gewu_core::types::ContentPart::Text { text: NOTE.into() }],
+        },
+        Message::Assistant { .. } => Message::Assistant {
+            content: Some(NOTE.into()),
+            reasoning: None,
+            replay: None,
+            tool_calls: None,
+        },
+        Message::Tool {
+            tool_call_id,
+            invocation_id,
+            tool_name,
+            execution_link,
+            ..
+        } => Message::Tool {
+            tool_call_id: tool_call_id.clone(),
+            invocation_id: invocation_id.clone(),
+            tool_name: tool_name.clone(),
+            execution_link: execution_link.clone(),
+            content: NOTE.into(),
+            media: Vec::new(),
+        },
+    }
+}
+
 pub(crate) fn bounded_snapshot_messages(messages: &[Message]) -> Vec<Message> {
     let mut selected = Vec::new();
     let mut bytes = 0;
     for message in messages.iter().rev().take(MAX_SNAPSHOT_MESSAGES) {
         let size = serde_json::to_vec(message).map_or(MAX_SNAPSHOT_BYTES, |value| value.len());
         if size > MAX_SNAPSHOT_BYTES {
-            selected.push(Message::Assistant {
-                content: Some(
-                    "[Message omitted from reconnect snapshot; saved history is available.]".into(),
-                ),
-                reasoning: None,
-                replay: None,
-                tool_calls: None,
-            });
+            selected.push(omitted_message(message));
             break;
         }
         if !selected.is_empty() && bytes + size > MAX_SNAPSHOT_BYTES {
@@ -183,6 +213,53 @@ pub(crate) fn bounded_snapshot_messages(messages: &[Message]) -> Vec<Message> {
     }
     selected.reverse();
     selected
+}
+
+/// Append messages from the running turn that are not persisted yet.
+///
+/// A busy snapshot reads its persisted page from storage so paging keeps a
+/// stable boundary, but the prompt that started the turn is only written when
+/// it ends. Without that live tail the initiating client replaces the
+/// transcript with one that omits the message the user just sent.
+fn append_live_tail(snapshot: &mut Vec<Message>, live: &[Message]) {
+    if live.is_empty() {
+        return;
+    }
+    if snapshot.is_empty() {
+        // System instructions are agent context, not transcript history.
+        let conversation: Vec<Message> = live
+            .iter()
+            .filter(|message| !matches!(message, Message::System { .. }))
+            .cloned()
+            .collect();
+        snapshot.extend(bounded_snapshot_messages(&conversation));
+        return;
+    }
+    if let Some(start) = live
+        .windows(snapshot.len())
+        .rposition(|window| window == snapshot.as_slice())
+    {
+        snapshot.extend(
+            live[start + snapshot.len()..]
+                .iter()
+                .filter(|message| !matches!(message, Message::System { .. }))
+                .cloned(),
+        );
+        return;
+    }
+    // Memory may retain less than the stored page. Match what remains and
+    // keep anything the turn added after it.
+    for shared in (1..=snapshot.len().min(live.len())).rev() {
+        if snapshot[snapshot.len() - shared..] == live[..shared] {
+            snapshot.extend(
+                live[shared..]
+                    .iter()
+                    .filter(|message| !matches!(message, Message::System { .. }))
+                    .cloned(),
+            );
+            return;
+        }
+    }
 }
 
 pub(crate) fn bounded_snapshot_frames(frames: &[ServerMessage]) -> Vec<ServerMessage> {
@@ -201,6 +278,25 @@ pub(crate) fn bounded_snapshot_frames(frames: &[ServerMessage]) -> Vec<ServerMes
     }
     selected.reverse();
     selected
+}
+
+/// History for an authoritative snapshot, together with the cursor that
+/// continues into older stored messages. The stored page keeps the snapshot
+/// and the GUI's paging state on the same boundary.
+async fn snapshot_history(
+    state: &ServerState,
+    session_id: &str,
+    fallback: &[Message],
+) -> (Vec<Message>, Option<i64>) {
+    match gewu_storage::load_session_page(&state.bootstrap.pool, session_id, None, 100).await {
+        Ok((rows, cursor)) => {
+            let mut messages: Vec<Message> =
+                rows.into_iter().map(|row| row.message).collect();
+            append_live_tail(&mut messages, fallback);
+            (messages, cursor)
+        }
+        Err(_) => (bounded_snapshot_messages(fallback), None),
+    }
 }
 
 /// How often a running turn is probed for progress.
@@ -408,6 +504,7 @@ fn narrow_tools(
 /// Sending the stored messages lets them replace the local transcript instead
 /// of keeping a phantom revert point (#44).
 async fn publish_idle_snapshot(state: &ServerState, session_id: &str, messages: Vec<Message>) {
+    let (snapshot_messages, history_cursor) = snapshot_history(state, session_id, &messages).await;
     let turn = state.turns.lock().await.get(session_id).cloned();
     let Some(turn) = turn else {
         return;
@@ -417,12 +514,12 @@ async fn publish_idle_snapshot(state: &ServerState, session_id: &str, messages: 
     let seq = live.seq + 1;
     let model = live.model.clone();
     let reasoning_effort = live.reasoning_effort.clone();
-    let messages = bounded_snapshot_messages(&live.messages);
     live.publish(ServerMessage::SessionSnapshot {
         child: None,
         bash_jobs: state.bash_jobs.summaries(session_id),
         session_id: session_id.into(),
-        messages,
+        messages: snapshot_messages,
+        history_cursor,
         frames: vec![],
         busy: false,
         seq,
@@ -3916,19 +4013,13 @@ async fn handle_request(
                     "op 'get_session' requires a 'session_id' string".to_string(),
                 ));
             };
-            let (stored, _) =
-                gewu_storage::load_session_page(&state.bootstrap.pool, &session_id, None, 200)
-                    .await
-                    .map_err(|e| RequestError::Failed(e.to_string()))?;
+            let stored = gewu_storage::load_session(&state.bootstrap.pool, &session_id)
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
             Ok(Handled::Reply(ServerMessage::Session {
                 id: request.id,
                 session_id,
-                messages: bounded_snapshot_messages(
-                    &stored
-                        .into_iter()
-                        .map(|stored| stored.message)
-                        .collect::<Vec<_>>(),
-                ),
+                messages: stored.into_iter().map(|stored| stored.message).collect(),
             }))
         }
 
@@ -3987,6 +4078,53 @@ async fn handle_request(
             Ok(Handled::Reply(ServerMessage::Deleted {
                 id: request.id,
                 session_id,
+            }))
+        }
+
+        Op::ForkSession => {
+            let source_id = request
+                .session_id
+                .ok_or_else(|| RequestError::Invalid("fork_session requires session_id".into()))?;
+            if !state.claim_session(&source_id).await {
+                return Err(RequestError::Failed("session is busy".into()));
+            }
+            let result = async {
+                let source = gewu_storage::list_sessions(&state.bootstrap.pool)
+                    .await?
+                    .into_iter()
+                    .find(|summary| summary.session_id == source_id)
+                    .ok_or_else(|| anyhow::anyhow!("source session does not exist"))?;
+                let target_id = crate::bootstrap::new_session_id();
+                let base = source
+                    .title
+                    .as_deref()
+                    .or(source.first_prompt.as_deref())
+                    .unwrap_or("conversation");
+                let title = format!("Fork of {base}");
+                gewu_storage::fork_session(&state.bootstrap.pool, &source_id, &target_id, &title)
+                    .await?;
+                Ok::<_, anyhow::Error>(gewu_protocol::SessionSummary {
+                    agent: source.agent,
+                    session_id: target_id,
+                    message_count: source.message_count,
+                    updated_at: source.updated_at,
+                    updated_at_ms: source.updated_at_ms,
+                    title: Some(title),
+                    workspace: source.workspace,
+                    first_prompt: source.first_prompt,
+                    model: source.model,
+                    reasoning_effort: source.reasoning_effort,
+                    has_children: false,
+                })
+            }
+            .await
+            .map_err(|error| RequestError::Failed(error.to_string()));
+            state.release_session(&source_id).await;
+            let session = result?;
+            Ok(Handled::Reply(ServerMessage::Forked {
+                id: request.id,
+                source_session_id: source_id,
+                session,
             }))
         }
 
@@ -4709,12 +4847,14 @@ async fn start_session_turn(
                     let seq = live.seq + 1;
                     let model = live.model.clone();
                     let reasoning_effort = live.reasoning_effort.clone();
-                    let messages = bounded_snapshot_messages(&live.messages);
+                    let (messages, history_cursor) =
+                        snapshot_history(&state, &session.session_id, &live.messages).await;
                     live.publish(ServerMessage::SessionSnapshot {
                         child: None,
                         bash_jobs: state.bash_jobs.summaries(&session.session_id),
                         session_id: session.session_id.clone(),
                         messages,
+                        history_cursor,
                         frames: vec![],
                         busy: false,
                         seq,
@@ -5190,6 +5330,71 @@ mod tests {
         let snapshot = bounded_snapshot_messages(&messages);
         assert_eq!(snapshot.len(), 1);
         assert!(serde_json::to_vec(&snapshot).unwrap().len() < MAX_SNAPSHOT_BYTES);
+    }
+
+    fn user_message(text: &str) -> Message {
+        Message::User {
+            content: vec![gewu_core::types::ContentPart::Text { text: text.into() }],
+        }
+    }
+
+    #[test]
+    fn busy_snapshot_keeps_the_prompt_from_the_running_turn() {
+        let persisted = vec![user_message("first"), user_message("answer")];
+        let live = [persisted.clone(), vec![user_message("just sent")]].concat();
+        let mut snapshot = persisted.clone();
+        append_live_tail(&mut snapshot, &live);
+        assert_eq!(snapshot, live);
+    }
+
+    #[test]
+    fn busy_snapshot_appends_the_prompt_after_a_persisted_system_message() {
+        let system = Message::System {
+            content: "agent instructions".into(),
+        };
+        let mut snapshot = vec![system.clone()];
+        append_live_tail(&mut snapshot, &[system, user_message("just sent")]);
+        assert_eq!(
+            snapshot,
+            [
+                Message::System {
+                    content: "agent instructions".into(),
+                },
+                user_message("just sent"),
+            ]
+        );
+    }
+
+    #[test]
+    fn busy_snapshot_keeps_live_messages_after_a_trimmed_history() {
+        let mut snapshot = vec![
+            user_message("one"),
+            user_message("two"),
+            user_message("three"),
+        ];
+        append_live_tail(
+            &mut snapshot,
+            &[
+                user_message("two"),
+                user_message("three"),
+                user_message("four"),
+            ],
+        );
+        assert_eq!(snapshot.len(), 4);
+        assert_eq!(snapshot.last(), Some(&user_message("four")));
+    }
+
+    #[test]
+    fn busy_snapshot_without_stored_rows_starts_from_live_messages() {
+        let mut snapshot = Vec::new();
+        let live = vec![
+            Message::System {
+                content: "agent instructions".into(),
+            },
+            user_message("first prompt"),
+        ];
+        append_live_tail(&mut snapshot, &live);
+        assert_eq!(snapshot, [user_message("first prompt")]);
     }
 
     #[cfg(unix)]
@@ -6496,7 +6701,10 @@ mod tests {
         let snapshot = recv_json(&mut output).await;
         assert_eq!(snapshot["type"], "session_snapshot");
         assert_eq!(snapshot["busy"], true);
-        assert_eq!(snapshot["messages"][0]["role"], "user");
+        assert_eq!(
+            snapshot["messages"].as_array().unwrap().last().unwrap()["role"],
+            "user"
+        );
         input
             .send(ClientRequest::interrupt(3).with_session(&id).to_line())
             .await
