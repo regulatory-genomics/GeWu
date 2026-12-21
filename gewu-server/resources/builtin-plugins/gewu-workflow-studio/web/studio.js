@@ -2,7 +2,7 @@ import {createInspector} from './inspector.mjs';
 import {createTrace} from './trace.mjs';
 const $=id=>document.getElementById(id);
 let port,context,seq=0,epoch=0,target=null,data=null,selected=null,view={x:0,y:0,scale:1},saved={views:{}},checked=null;
-let timer,busy=false,backoff=1000,lastHeaders=0,definitionCursor=null,runCursor=null,outputCursor=null,saveChain=Promise.resolve();
+let timer,busy=false,backoff=1000,lastHeaders=0,definitionCursor=null,runCursor=null,outputCursor=null,pendingSave=null,savingState=false;
 let outputReader=null,selectedConfiguration=null;
 const viewRound=new Map();
 let follow=false,lastFollow=null;
@@ -30,8 +30,13 @@ function remember(){
   saved.views[key()]=state();saved.target=target;
   // Keep layout state within the host's 16 KiB limit; full workflow history stays on the server.
   const keys=Object.keys(saved.views);for(const old of keys.slice(0,Math.max(0,keys.length-12)))delete saved.views[old];
-  const snapshot=JSON.parse(JSON.stringify(saved));
-  saveChain=saveChain.then(()=>rpc('saveState',{state:snapshot})).catch(fail);
+  pendingSave=JSON.parse(JSON.stringify(saved));
+  if(!savingState)flushSaves();
+}
+async function flushSaves(){
+  savingState=true;
+  try{while(pendingSave){const snapshot=pendingSave;pendingSave=null;try{await rpc('saveState',{state:snapshot});}catch(error){fail(error);}}}
+  finally{savingState=false;}
 }
 function transform(){
   $('stage').style.transform=`translate(${view.x}px, ${view.y}px) scale(${view.scale})`;
@@ -50,9 +55,11 @@ function updateSelection(){
 }
 async function selectNode(id,{center=false,restore=false}={}){
   if(!data?.graph.nodes.some(n=>n.id===id))return;
-  selected=id;selectedConfiguration=null;$('node-title').textContent=id;inspector.clear();$('node-details').textContent='Loading node…';outputs(id);updateSelection();remember();const generation=epoch;
-  if(!restore&&view.scale<.8){view.scale=.85;centerNode(id);}
-  if(center)centerNode(id);
+  selected=id;selectedConfiguration=null;$('node-title').textContent=id;inspector.clear();$('node-details').textContent='Loading node…';outputs(id);updateSelection();const generation=epoch;
+  const zoomed=!restore&&view.scale<.8;
+  if(zoomed)view.scale=.85;
+  if(zoomed||center)centerNode(id);
+  else remember();
   if(innerWidth<1100&&!center&&!restore)setPane('node');
   try {
     await rpc('selectWorkflow',{target,nodeId:id});
