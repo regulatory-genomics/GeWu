@@ -213,11 +213,11 @@ pub(super) async fn snapshot(
         )
     } else {
         let (messages, cursor) = if live.busy {
-            super::snapshot_history(state, session_id, &live.messages).await
+            super::snapshot_history(state, session_id, &live.messages, live.history_upper).await
         } else {
             match state.bootstrap.backend.page(session_id, None, 100).await {
                 Ok((rows, cursor)) => (rows.into_iter().map(|row| row.message).collect(), cursor),
-                Err(_) => super::snapshot_history(state, session_id, &live.messages).await,
+                Err(_) => super::snapshot_history(state, session_id, &live.messages, None).await,
             }
         };
         (

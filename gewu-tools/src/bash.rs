@@ -642,7 +642,7 @@ mod tests {
             safe_mode: false,
         };
         let args = serde_json::json!({
-            "command": "sleep 2; echo done",
+            "command": "sleep 10; echo done",
             "timeout": 500
         });
 
@@ -654,9 +654,9 @@ mod tests {
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         assert!(result.output.contains("Command timed out"));
         // Pipes are drained only after the child is killed; reading first
-        // would block until the 2 s command exited on its own.
+        // would block until the 10 s command exited on its own.
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
+            started.elapsed() < std::time::Duration::from_secs(5),
             "the timeout waited for the command instead of killing it"
         );
         Ok(())

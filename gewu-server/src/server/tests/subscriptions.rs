@@ -245,6 +245,68 @@ async fn child_watch_is_scoped_public_and_detach_never_stops_execution() {
 }
 
 #[tokio::test]
+async fn busy_parent_snapshot_replays_steered_delivery_without_duplicating_history() {
+    let provider = RecordingLlm::gated();
+    let (_root, state, parent) = fixture(provider.clone()).await;
+    parent
+        .inbox
+        .steering
+        .notify_tracked(
+            "report:parent-canary",
+            "Background task child: succeeded\nparent-report-canary",
+            true,
+        )
+        .unwrap();
+    let (input, mut output, connection) = spawn_connection(state.clone()).await;
+    input
+        .send(
+            ClientRequest::ask(1, "go")
+                .with_session(parent.session_id.clone())
+                .to_line(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recv_json(&mut output).await["type"], "ready");
+    provider.wait_for_first_send().await;
+
+    let (watch, mut watched, watch_connection) = spawn_connection(state.clone()).await;
+    watch
+        .send(ClientRequest::subscribe_session(2, &parent.session_id).to_line())
+        .await
+        .unwrap();
+    assert_eq!(recv_json(&mut watched).await["type"], "ready");
+    let snapshot = recv_json(&mut watched).await;
+    assert_eq!(snapshot["type"], "session_snapshot");
+    assert_eq!(snapshot["busy"], true);
+    assert_eq!(
+        snapshot.to_string().matches("parent-report-canary").count(),
+        1,
+        "committed steered report must not duplicate its replayed frame: {snapshot}"
+    );
+    assert!(
+        snapshot["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|frame| frame["event"]["type"] == "steered"),
+        "expected the steered frame in the snapshot: {snapshot}"
+    );
+
+    provider.release_first_send();
+    loop {
+        if recv_json(&mut output).await["type"] == "result" {
+            break;
+        }
+    }
+    drop(input);
+    drop(watch);
+    drop(watched);
+    connection.await.unwrap().unwrap();
+    watch_connection.await.unwrap().unwrap();
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn saved_only_watch_never_constructs_an_agent_and_wrong_owner_is_refused() {
     let (_root, state, parent) = fixture(TestLlm::plain()).await;
     gewu_storage::record_subagent_session(

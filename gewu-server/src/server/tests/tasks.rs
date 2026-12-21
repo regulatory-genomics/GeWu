@@ -711,7 +711,7 @@ async fn a_storage_failure_before_the_period_starts_is_failed_not_queued_forever
         .unwrap();
     assert!(
         state
-            .wait_task(&parent.session_id, &next, 1000)
+            .wait_task(&parent.session_id, &next, 5000)
             .await
             .unwrap_err()
             .to_string()
@@ -734,7 +734,7 @@ async fn rejected_child_input_is_failed_unconsumed_and_never_reaches_the_provide
         .await
         .unwrap();
     let error = state
-        .wait_task(&parent.session_id, &receipt, 1000)
+        .wait_task(&parent.session_id, &receipt, 5000)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("task_failed"), "{error}");

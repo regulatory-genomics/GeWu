@@ -282,13 +282,17 @@ pub(crate) fn bounded_snapshot_frames(frames: &[ServerMessage]) -> Vec<ServerMes
 
 /// History for an authoritative snapshot, together with the cursor that
 /// continues into older stored messages. The stored page keeps the snapshot
-/// and the GUI's paging state on the same boundary.
+/// and the GUI's paging state on the same boundary. A running turn passes its
+/// start boundary so `messages` holds only history before the turn: messages
+/// the turn persists are reconstructed from its replayed frames instead.
 async fn snapshot_history(
     state: &ServerState,
     session_id: &str,
     fallback: &[Message],
+    upper: Option<i64>,
 ) -> (Vec<Message>, Option<i64>) {
-    match state.bootstrap.backend.page(session_id, None, 100).await {
+    let before = upper.map(|upper| upper.saturating_add(1));
+    match state.bootstrap.backend.page(session_id, before, 100).await {
         Ok((rows, cursor)) => {
             let mut messages: Vec<Message> = rows.into_iter().map(|row| row.message).collect();
             append_live_tail(&mut messages, fallback);
@@ -534,7 +538,8 @@ fn narrow_tools(
 /// Sending the stored messages lets them replace the local transcript instead
 /// of keeping a phantom revert point (#44).
 async fn publish_idle_snapshot(state: &ServerState, session_id: &str, messages: Vec<Message>) {
-    let (snapshot_messages, history_cursor) = snapshot_history(state, session_id, &messages).await;
+    let (snapshot_messages, history_cursor) =
+        snapshot_history(state, session_id, &messages, None).await;
     let turn = state.turns.lock().await.get(session_id).cloned();
     let Some(turn) = turn else {
         return;
@@ -4606,7 +4611,12 @@ async fn start_session_turn(
                 }
             }
         } else {
-            None
+            state
+                .bootstrap
+                .backend
+                .high_water(&session.session_id)
+                .await
+                .ok()
         };
         let plugins = &state.bootstrap.plugins;
         let root = PathBuf::from(&session.workspace.path);
@@ -4911,7 +4921,7 @@ async fn start_session_turn(
                     let model = live.model.clone();
                     let reasoning_effort = live.reasoning_effort.clone();
                     let (messages, history_cursor) =
-                        snapshot_history(&state, &session.session_id, &live.messages).await;
+                        snapshot_history(&state, &session.session_id, &live.messages, None).await;
                     live.publish(ServerMessage::SessionSnapshot {
                         child: None,
                         bash_jobs: state.bash_jobs.summaries(&session.session_id),
