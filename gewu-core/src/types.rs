@@ -9,7 +9,6 @@
 //! - [`Capabilities`] - Model capabilities for input/output modalities
 //! - [`ToolResult`] - Structured result from tool execution
 //! - [`ToolContext`] - Execution context passed to tools
-//! - [`PathEnforcement`] - File-path confinement level for tools
 //! - [`SessionState`] - Typed handle for per-session tool state
 //! - [`FileAttachment`] - File attachment in tool results
 //! - [`TruncationResult`] - Result of output truncation
@@ -801,26 +800,6 @@ impl ToolResult {
     }
 }
 
-/// How strictly file-touching tools confine paths to the working directory.
-///
-/// The level is server configuration (config key `sandbox`), travels to tools
-/// on [`ToolContext`], and defaults to [`PathEnforcement::None`] — paths are
-/// used as provided with no containment checks.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PathEnforcement {
-    /// No checks: relative paths are joined to the working directory and
-    /// absolute paths are used as-is.
-    #[default]
-    None,
-    /// Lexical containment: `.`/`..` are normalized and paths that resolve
-    /// outside the working directory are rejected. Symlinks are followed.
-    Contain,
-    /// Containment plus canonicalization and symlink-component rejection;
-    /// resolved paths must land inside the real (canonicalized) root.
-    Strict,
-}
-
 /// Outbound progress channel a long-running tool uses to surface live
 /// status (`AgentEvent::ToolProgress`) while it executes. The agent loop
 /// wires one per tool call, bound to the tool's name; tools report through
@@ -905,8 +884,6 @@ pub struct ToolContext {
     pub message_id: String,
     pub abort: Arc<std::sync::atomic::AtomicBool>,
     pub metadata: std::collections::HashMap<String, serde_json::Value>,
-    /// File-path confinement level for this execution.
-    pub enforcement: PathEnforcement,
     /// Per-session key/value state tools can persist across turns.
     pub session_state: SessionState,
     pub inbox: Option<crate::agent::Steering>,
@@ -932,7 +909,6 @@ impl ToolContext {
             message_id: message_id.into(),
             abort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             metadata: Default::default(),
-            enforcement: PathEnforcement::default(),
             session_state: SessionState::in_memory(),
             inbox: None,
             progress: None,
@@ -991,12 +967,6 @@ impl ToolContext {
                 answers,
             });
         }
-    }
-
-    /// Returns the context with a different path-enforcement level.
-    pub fn with_enforcement(mut self, enforcement: PathEnforcement) -> Self {
-        self.enforcement = enforcement;
-        self
     }
 
     /// Returns the context backed by a different session-state store.

@@ -71,7 +71,7 @@ async fn prepare(
 ) -> Result<Response, DownloadError> {
     authorize(&state, &headers)?;
     let root = session_root(&state, &query.session_id).await?;
-    let path = super::resolve_workspace_path(&root, &query.path, state.bootstrap.enforcement)
+    let path = super::resolve_workspace_path(&root, &query.path)
         .map_err(|error| DownloadError::BadRequest(error.to_string()))?;
     let metadata = std::fs::metadata(&path)
         .map_err(|error| DownloadError::NotFound(format!("cannot read path: {error}")))?;

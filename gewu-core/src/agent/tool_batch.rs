@@ -13,8 +13,8 @@ use uuid::Uuid;
 use crate::middleware::TruncationService;
 use crate::traits::{Memory, Tool};
 use crate::types::{
-    AgentEvent, ExecutionLink, Message, PathEnforcement, ProgressSink, SessionState, ToolCall,
-    ToolContext, ToolResult,
+    AgentEvent, ExecutionLink, Message, ProgressSink, SessionState, ToolCall, ToolContext,
+    ToolResult,
 };
 
 use super::execution::{
@@ -254,7 +254,6 @@ pub(super) struct ToolExecution<'a> {
     pub(super) policy: &'a ToolPolicy,
     pub(super) session_id: &'a str,
     pub(super) session_state: &'a SessionState,
-    pub(super) enforcement: PathEnforcement,
     pub(super) abort: Option<&'a Arc<AtomicBool>>,
     pub(super) truncation: &'a TruncationService,
     pub(super) inbox: &'a Steering,
@@ -288,7 +287,6 @@ impl ToolExecution<'_> {
             .cloned();
         let session_id = self.session_id.to_owned();
         let session_state = self.session_state.clone();
-        let enforcement = self.enforcement;
         let tool_abort = self.abort.cloned();
         let truncation = self.truncation.clone();
         let semaphore = semaphore.clone();
@@ -301,9 +299,8 @@ impl ToolExecution<'_> {
         tasks.spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok();
             let tool_name = call.function.name.clone();
-            let mut ctx = ToolContext::new(&session_id, &message_id)
-                .with_enforcement(enforcement)
-                .with_session_state(session_state);
+            let mut ctx =
+                ToolContext::new(&session_id, &message_id).with_session_state(session_state);
             if let Some(abort) = tool_abort {
                 ctx.abort = abort;
             }

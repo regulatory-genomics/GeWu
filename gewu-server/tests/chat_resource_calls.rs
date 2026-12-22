@@ -80,6 +80,7 @@ impl Fixture {
             workspace: &workspace,
             session_id: "session",
             host_state: &root.path().join("state"),
+            session_store: None,
             configuration_digest: "fixture",
             runtime_roots: &roots,
             runtime_manifest: Some(&runtime),
@@ -87,6 +88,7 @@ impl Fixture {
             network: false,
             requires_process: true,
             cli_tools: &BTreeMap::new(),
+            baseline: None,
         })
         .unwrap();
         let mut ctx = ToolContext::new("session", uuid::Uuid::new_v4().to_string())

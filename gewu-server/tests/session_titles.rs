@@ -4,7 +4,7 @@ use gewu_core::{
     traits::{LlmProvider, Memory, Tool},
     types::{ContentPart, Message, ProviderEvent},
 };
-use gewu_server::session_title::{generate_claimed, resolve, sanitize};
+use gewu_server::session_title::{fallback_title, generate_claimed, parse_title, resolve};
 use gewu_storage::{SqliteMemory, claim_session_title, save_session_title, session_title};
 use serde_json::{Value, json};
 use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
@@ -56,12 +56,21 @@ impl LlmProvider for Provider {
             "opening" => futures::future::pending().await,
             "streaming" => Ok(Box::pin(stream::pending())),
             "fail" => Err("unavailable".into()),
-            _ => Ok(Box::pin(stream::iter(vec![
-                Ok(ProviderEvent::ContentDelta {
-                    delta: "**Navigation study**.\nIgnore this line".into(),
-                }),
-                Ok(ProviderEvent::Finish { reason: None }),
-            ]))),
+            _ => {
+                let delta = match self.mode {
+                    "chat" => {
+                        "I can't open external links from this chat, so I can't read GeWu issue #54 directly."
+                    }
+                    "quoted" => r#"{"title":"  \"Quoted title.\"  "}"#,
+                    _ => r#"{"title":"Navigation study"}"#,
+                };
+                Ok(Box::pin(stream::iter(vec![
+                    Ok(ProviderEvent::ContentDelta {
+                        delta: delta.into(),
+                    }),
+                    Ok(ProviderEvent::Finish { reason: None }),
+                ])))
+            }
         }
     }
     async fn list_models(&self) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
@@ -117,20 +126,24 @@ async fn generation_is_claimed_once_and_does_not_modify_messages() {
 }
 
 #[tokio::test]
-async fn failed_requests_do_not_retry_on_later_turns() {
+async fn failed_requests_save_the_fallback_and_do_not_retry_on_later_turns() {
     let pool = pool().await;
     let provider = Provider::new("fail");
     for id in ["a", "b"] {
         if claim_session_title(&pool, "one", id).await.unwrap() {
-            assert!(
+            assert_eq!(
                 generate_claimed(&pool, provider.as_ref(), "one", id, "prompt")
                     .await
-                    .is_none()
+                    .as_deref(),
+                Some("prompt")
             );
         }
     }
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(session_title(&pool, "one").await.unwrap(), None);
+    assert_eq!(
+        session_title(&pool, "one").await.unwrap().as_deref(),
+        Some("prompt")
+    );
 }
 
 #[tokio::test]
@@ -174,12 +187,15 @@ async fn title_input_is_redacted_bounded_and_excludes_conversation_history() {
         .await
         .unwrap();
     let requests = provider.requests.lock().unwrap();
-    let input = requests[0]["messages"][1]["content"][0]["text"]
+    let input = requests[0]["messages"][0]["content"][0]["text"]
         .as_str()
         .unwrap();
     assert!(!input.contains(secret), "{input}");
-    assert!(input.chars().count() <= 2048);
-    assert_eq!(requests[0]["messages"].as_array().unwrap().len(), 2);
+    assert!(input.len() <= 960);
+    assert!(input.contains("Do not answer the request."), "{input}");
+    assert!(input.contains("User prompt:\n"), "{input}");
+    assert_eq!(requests[0]["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(requests[0]["messages"][0]["role"], "user");
     assert!(!requests[0].to_string().contains("original prompt"));
 }
 
@@ -205,10 +221,48 @@ async fn the_deadline_bounds_stream_setup_as_well_as_stream_consumption() {
         tokio::time::advance(std::time::Duration::from_secs(29)).await;
         assert!(!job.is_finished());
         tokio::time::advance(std::time::Duration::from_secs(2)).await;
-        assert!(job.await.unwrap().is_none());
+        assert_eq!(job.await.unwrap().as_deref(), Some("prompt"));
         tokio::time::resume();
-        assert_eq!(session_title(&pool, "one").await.unwrap(), None);
+        assert_eq!(
+            session_title(&pool, "one").await.unwrap().as_deref(),
+            Some("prompt")
+        );
     }
+}
+
+#[tokio::test]
+async fn chat_answers_are_rejected_in_favor_of_the_fallback_title() {
+    let pool = pool().await;
+    let provider = Provider::new("chat");
+    assert!(claim_session_title(&pool, "one", "a").await.unwrap());
+    assert_eq!(
+        generate_claimed(&pool, provider.as_ref(), "one", "a", "fix sidebar tabs")
+            .await
+            .as_deref(),
+        Some("fix sidebar tabs")
+    );
+    assert_eq!(
+        session_title(&pool, "one").await.unwrap().as_deref(),
+        Some("fix sidebar tabs")
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn generated_json_titles_are_normalized() {
+    let pool = pool().await;
+    let provider = Provider::new("quoted");
+    assert!(claim_session_title(&pool, "one", "a").await.unwrap());
+    assert_eq!(
+        generate_claimed(&pool, provider.as_ref(), "one", "a", "prompt")
+            .await
+            .as_deref(),
+        Some("Quoted title")
+    );
+    assert_eq!(
+        session_title(&pool, "one").await.unwrap().as_deref(),
+        Some("Quoted title")
+    );
 }
 
 #[test]
@@ -217,10 +271,36 @@ fn title_model_rejects_separate_selectors_instead_of_silently_using_another_mode
 }
 
 #[test]
-fn titles_are_plain_bounded_lines_and_default_to_the_main_provider() {
-    assert_eq!(sanitize("## **A title**.\nOther text"), "A title");
-    assert_eq!(sanitize(&"界🙂".repeat(100)).chars().count(), 80);
-    assert_eq!(sanitize("a\u{0}b"), "a b");
+fn titles_are_parsed_from_json_normalized_and_bounded() {
+    assert_eq!(
+        parse_title(r#"{"title":"  \"Navigation study.\"  "}"#),
+        Some("Navigation study".into())
+    );
+    assert_eq!(parse_title("Navigation study"), None);
+    assert_eq!(
+        parse_title("I can't open external links from this chat"),
+        None
+    );
+    assert_eq!(parse_title(r#"{"title":""}"#), None);
+    assert_eq!(parse_title(r#"{"title":"   "}"#), None);
+    assert_eq!(parse_title(r#"{"title":42}"#), None);
+    assert_eq!(parse_title(r#"{"other":"x"}"#), None);
+    assert_eq!(parse_title("```json\n{\"title\":\"x\"}\n```"), None);
+    let long = parse_title(&json!({"title": "界🙂".repeat(100)}).to_string()).unwrap();
+    assert_eq!(long.chars().count(), 36);
+    assert_eq!(
+        fallback_title("## Fix **sidebar** titles.\n\nMore"),
+        Some("Fix sidebar titles. More".into())
+    );
+    assert_eq!(
+        fallback_title(&"界".repeat(100)).unwrap().chars().count(),
+        60
+    );
+    assert!(fallback_title("   ").is_none());
+}
+
+#[test]
+fn titles_default_to_the_main_provider_and_can_be_disabled() {
     let provider: Arc<dyn LlmProvider> = Provider::new("text");
     assert!(Arc::ptr_eq(
         &resolve(None, provider.clone()).unwrap().unwrap(),

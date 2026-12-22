@@ -55,12 +55,12 @@ they have no restorable code identity.
 `GraphTool::new` keeps its existing input/final-state JSON schema and transient
 default execution. `GraphTool::from_runtime` accepts an explicitly managed runtime
 and returns its new instance ID in result metadata. Both bridge tool abort into
-runtime cancellation and drain cleanup before returning. Only session/message IDs,
-selected working directory and path-enforcement level become frozen invocation
-provenance (also inherited by children); metadata, inbox and session-state objects
-are never persisted. Live progress uses GeWu's redacting `ProgressSink`. The handler
-must honor the supplied path-enforcement policy when invoking its tools; provenance
-alone is not filesystem containment.
+runtime cancellation and drain cleanup before returning. Only session/message IDs
+and the selected working directory become frozen invocation provenance (also
+inherited by children); metadata, inbox and session-state objects are never
+persisted. Live progress uses GeWu's redacting `ProgressSink`. Filesystem
+containment, when desired, is the handler's responsibility; provenance alone is
+not containment.
 
 The `gewu-tools` workflow adapter binds shared plans: workflow nodes contain
 independent item subgraphs, and work/reviewer calls are separate activations with

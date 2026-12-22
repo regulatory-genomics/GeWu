@@ -33,7 +33,7 @@ use anyhow::{Context, Result};
 use futures::StreamExt;
 use gewu_core::ToolRegistry;
 use gewu_core::traits::SessionStateStore;
-use gewu_core::types::{AgentEvent, Message, PathEnforcement};
+use gewu_core::types::{AgentEvent, Message};
 pub use gewu_protocol as protocol;
 use gewu_protocol::{FileEntry, WorkflowNodeState, WorkflowRunState, WorkspaceSummary};
 use registry::create_agent;
@@ -1279,6 +1279,7 @@ impl ServerState {
         previous_agent: Option<&str>,
     ) -> Result<PreparedChatProfile> {
         let workspace_path = PathBuf::from(&workspace.path);
+        let sandbox_session_store = self.bootstrap.attachment_store.join(session_id);
         let service = self.workflow_service().await?;
         let host = service.host();
         let catalog = host.expert_catalog();
@@ -1321,6 +1322,14 @@ impl ServerState {
         let configured = configured
             .map(|(name, binding)| anyhow::Ok((name, binding.with_network_support()?)))
             .transpose()?;
+        let sandbox_policy = self.bootstrap.sandboxes.for_agent(&resolved.agent);
+        let scoped_network = crate::sandbox::network_allowed(
+            sandbox_policy,
+            configured
+                .as_ref()
+                .map(|(_, binding)| binding.network)
+                .unwrap_or(true),
+        );
         if let Some(explicit) = &resolved.environment {
             anyhow::ensure!(
                 configured
@@ -1330,7 +1339,12 @@ impl ServerState {
             );
         }
         let (mut runtime_identity, runtime_manifest_sha256) = if scoped {
-            chat_runtime_identity(configured.as_ref())?
+            let (mut identity, runtime_manifest_sha256) =
+                chat_runtime_identity(configured.as_ref())?;
+            if let Some(object) = identity.as_object_mut() {
+                object.insert("network".into(), serde_json::json!(scoped_network));
+            }
+            (identity, runtime_manifest_sha256)
         } else {
             (serde_json::Value::Null, None)
         };
@@ -1413,6 +1427,7 @@ impl ServerState {
                         .attachment_store
                         .parent()
                         .unwrap_or(Path::new(".")),
+                    session_store: Some(sandbox_session_store.as_path()),
                     configuration_digest: &provisional,
                     runtime_roots: configured_binding
                         .map(|binding| binding.runtime_roots.as_slice())
@@ -1423,6 +1438,12 @@ impl ServerState {
                     network: configured_binding.is_some_and(|binding| binding.network),
                     requires_process,
                     cli_tools: &resolved.tools,
+                    baseline: sandbox_policy.map(|baseline| crate::experts::SandboxBaseline {
+                        read: baseline.read.clone(),
+                        write: baseline.write.clone(),
+                        network: baseline.network,
+                        runtime: baseline.runtime,
+                    }),
                 })?;
             let skill_infos =
                 crate::experts::stage_skills(&environment.profile_dir, &resolved.skills)
@@ -1436,9 +1457,30 @@ impl ServerState {
                 environment.process,
                 skill_infos,
             )
+        } else if let Some(sandbox) = sandbox_policy {
+            let skill_dirs: Vec<PathBuf> = self
+                .bootstrap
+                .skills
+                .iter()
+                .filter_map(|skill| skill.location.parent().map(Path::to_path_buf))
+                .collect();
+            let environment = crate::sandbox::build_environment(
+                sandbox,
+                &workspace_path,
+                Some(sandbox_session_store.as_path()),
+                &skill_dirs,
+            )
+            .context("building the agent filesystem sandbox")?;
+            (
+                environment.grants,
+                Some(environment.scope),
+                environment.process,
+                Vec::new(),
+            )
         } else {
-            // Builtin/config profiles keep the host's legacy unscoped shell;
-            // no Expert grant is inherited from the previous selection.
+            // Builtin/config profiles without a sandbox keep the host's
+            // unscoped shell; no Expert grant is inherited from the previous
+            // selection.
             (Vec::new(), None, None, Vec::new())
         };
 
@@ -1491,7 +1533,6 @@ impl ServerState {
                 } else {
                     self.bootstrap.skills.clone()
                 },
-                enforcement: self.bootstrap.enforcement,
                 image_limits: self.bootstrap.image_limits,
                 context_limit: Some(context_limit),
                 agents: self.bootstrap.agents.clone(),
@@ -1501,6 +1542,8 @@ impl ServerState {
                 // session-creation path has the `Arc<ServerState>` needed to
                 // hand out a live task host.
                 task_host: None,
+                sandboxes: Some(&self.bootstrap.sandboxes),
+                sandbox_session_store: None,
                 session_id,
             },
             registry::ChatBundleRequest {
@@ -1509,12 +1552,7 @@ impl ServerState {
                 instructions: &resolved.instructions,
                 skill_infos,
                 extra_tools,
-                scope_network: scoped.then(|| {
-                    configured
-                        .as_ref()
-                        .map(|(_, binding)| binding.network)
-                        .unwrap_or(true)
-                }),
+                scope_network: scoped.then_some(scoped_network),
             },
         )
         .map_err(|error| anyhow::anyhow!("building the chat tool bundle: {error:#}"))?;
@@ -1546,16 +1584,28 @@ impl ServerState {
         } else {
             tools
         };
-        let tools = if let Some(calls) = resource_calls {
+        let mut tools = if let Some(calls) = resource_calls {
             tools.into_iter().map(|tool| calls.wrap(tool)).collect()
         } else {
             tools
         };
-        let (tools, tools_unavailable) =
+        let mut sandbox_withheld = Vec::new();
+        if !scoped && let Some(sandbox) = sandbox_policy {
+            let (filtered, withheld) =
+                crate::sandbox::filter_tools_withheld(sandbox.network, tools);
+            tools = filtered;
+            sandbox_withheld = withheld;
+        }
+        let (tools, mut tools_unavailable) =
             match gewu_storage::session_tools(&self.bootstrap.pool, session_id).await? {
                 Some(declared) => narrow_tools(&tools, &declared),
                 None => (tools, Vec::new()),
             };
+        for name in sandbox_withheld {
+            if !tools_unavailable.contains(&name) {
+                tools_unavailable.push(name);
+            }
+        }
         let tool_policy = registry::profile_tool_policy(
             &resolved.base,
             &self.bootstrap.agents,
@@ -1567,42 +1617,16 @@ impl ServerState {
                     .as_ref()
                     .is_some_and(|(_, binding)| binding.schema_version == 2))
         {
-            let network = configured
-                .as_ref()
-                .map(|(_, binding)| binding.network)
-                .unwrap_or(true);
-            let mut unavailable_tools = BTreeMap::new();
-            for name in [
-                "webfetch",
-                "websearch",
-                "task",
-                "workflow_start",
-                "workflow_status",
-                "workflow_cancel",
-                "workflow",
-            ] {
-                if !tools.iter().any(|tool| tool.name() == name) {
-                    let reason = crate::tool_policy::check_scoped_tool(name, network)
-                        .err()
-                        .map(|error| error.to_string())
-                        .unwrap_or_else(|| "Not selected by this profile's exact tool list".into());
-                    unavailable_tools.insert(name.into(), reason);
-                }
-            }
-            let context = gewu_protocol::expert::ExecutionContext {
-                schema_version: 1,
-                network,
-                environment: configured.as_ref().map(|(name, _)| name.clone()),
-                filesystem_scoped: true,
-                tools: tools.iter().map(|tool| tool.name().to_string()).collect(),
-                unavailable_tools,
-            };
-            let context = serde_json::to_value(context)?;
-            system_prompt.push_str(
-                "\n\nEffective host execution context (authority, not a domain request):\n",
+            let context = crate::sandbox::execution_context(
+                scoped_network,
+                configured.as_ref().map(|(name, _)| name.clone()),
+                &tools,
             );
-            system_prompt.push_str(&serde_json::to_string(&context)?);
-            runtime_identity["execution_context"] = context;
+            crate::sandbox::append_execution_context(&mut system_prompt, &context)?;
+            runtime_identity["execution_context"] = serde_json::to_value(context)?;
+        } else if !scoped && let Some(sandbox) = sandbox_policy {
+            let context = crate::sandbox::execution_context(sandbox.network, None, &tools);
+            crate::sandbox::append_execution_context(&mut system_prompt, &context)?;
         }
         let root_digest = crate::experts::workspace_root_digest(&workspace_path)?;
         let scope_digest = crate::experts::scope_digest(&grants)?;
@@ -1664,7 +1688,14 @@ impl ServerState {
             .host()
             .chat_environment_binding(&workspace.id)
             .is_some_and(|(_, binding)| binding.schema_version == 2);
-        if stored.selection.is_none() && !versioned_workspace {
+        // A sandboxed shell has to be rebuilt for the new root: its grants
+        // name the old workspace and would confine every tool to it.
+        let sandboxed = self
+            .bootstrap
+            .sandboxes
+            .for_agent(&current.agent_name)
+            .is_some();
+        if stored.selection.is_none() && !versioned_workspace && !sandboxed {
             gewu_storage::set_session_workspace(
                 &self.bootstrap.pool,
                 &current.session_id,
@@ -1760,7 +1791,8 @@ impl ServerState {
                 .with_memory(self.bootstrap.backend.clone())
                 .with_experts(catalog)
                 .with_resources(self.bootstrap.workflow_resources.clone())
-                .with_workspace_roots(self.bootstrap.workspace_roots.clone());
+                .with_workspace_roots(self.bootstrap.workspace_roots.clone())
+                .with_sandboxes(self.bootstrap.sandboxes.clone());
                 let service = crate::workflows::WorkflowService::new_with_worker_capacity(
                     self.bootstrap.pool.clone(),
                     self.bootstrap
@@ -1988,6 +2020,7 @@ impl ServerState {
                 anyhow::anyhow!("reasoning effort is unavailable for model '{model}'")
             })?;
 
+        let sandbox_session_store = self.bootstrap.attachment_store.join(&session_id);
         let (agent, _registry) = create_agent(
             registry::ProfileInputs {
                 bash_jobs: Some(self.bootstrap.bash_jobs.clone()),
@@ -2002,13 +2035,14 @@ impl ServerState {
                 working_directory: workspace_path.clone(),
                 additional_tools: self.workflow_tools(&workspace_path).await?,
                 skills: self.bootstrap.skills.clone(),
-                enforcement: self.bootstrap.enforcement,
                 image_limits: self.bootstrap.image_limits,
                 context_limit: Some(entry.context_limit),
                 agents: self.bootstrap.agents.clone(),
                 workflow_progress: Some(self.workflow_progress.clone()),
                 question_broker: Some(self.questions.clone()),
                 task_host: Some(self.task_host()),
+                sandboxes: Some(&self.bootstrap.sandboxes),
+                sandbox_session_store: Some(sandbox_session_store.as_path()),
                 session_id: &session_id,
             },
             self.bootstrap.log_writer.clone(),
@@ -2029,7 +2063,7 @@ impl ServerState {
         // session advertises or executes anything. Declared order is kept so
         // the advertised list is stable across restarts.
         let mut agent = agent;
-        let tools_unavailable = match &declared_tools {
+        let mut tools_unavailable = match &declared_tools {
             Some(declared) => {
                 let (kept, unavailable) = narrow_tools(agent.tools(), declared);
                 agent.replace_tools(Arc::new(kept));
@@ -2037,6 +2071,13 @@ impl ServerState {
             }
             None => Vec::new(),
         };
+        if let Some(sandbox) = self.bootstrap.sandboxes.for_agent(&agent_name) {
+            for name in crate::sandbox::withheld_tool_names(sandbox.network, agent.tools()) {
+                if !tools_unavailable.contains(&name) {
+                    tools_unavailable.push(name);
+                }
+            }
+        }
 
         let agent = Arc::new(Mutex::new(agent));
         {
@@ -2398,7 +2439,6 @@ fn attachment_part(mime_type: &str, bytes: Vec<u8>) -> protocol::ContentPart {
 /// the agent can follow with `read_file`.
 fn resolve_ask_attachments(
     root: &str,
-    enforcement: PathEnforcement,
     store_dir: Option<&std::path::Path>,
     attachments: &[gewu_protocol::AskAttachment],
 ) -> Result<Vec<protocol::ContentPart>, RequestError> {
@@ -2436,10 +2476,10 @@ fn resolve_ask_attachments(
                 if candidate.is_file() {
                     candidate
                 } else {
-                    resolve_workspace_path(root, path, enforcement)?
+                    resolve_workspace_path(root, path)?
                 }
             } else {
-                resolve_workspace_path(root, path, enforcement)?
+                resolve_workspace_path(root, path)?
             };
             let metadata = std::fs::metadata(&file)
                 .map_err(|e| RequestError::Failed(format!("cannot read attachment: {e}")))?;
@@ -2458,8 +2498,8 @@ fn resolve_ask_attachments(
                 let in_store = store_dir.is_some_and(|dir| file.starts_with(dir));
                 let location = if in_store {
                     // Outside every workspace: give the agent the absolute
-                    // path (readable by read_file under the default sandbox,
-                    // and by bash under containment).
+                    // path so a sandboxed agent with a grant for the
+                    // attachment store can read it.
                     format!("stored at \"{}\"", file.display())
                 } else {
                     format!("at workspace path \"{path}\"")
@@ -2525,30 +2565,9 @@ fn format_attachment_size(bytes: u64) -> String {
     }
 }
 
-/// Resolve `path` inside `root`, applying the configured containment level.
-fn resolve_workspace_path(
-    root: &str,
-    path: &str,
-    enforcement: PathEnforcement,
-) -> Result<PathBuf, RequestError> {
-    match enforcement {
-        PathEnforcement::None => Ok(Path::new(root).join(path)),
-        _ => {
-            let file = gewu_tools::fs_utils::resolve_safe_path(root, path)
-                .map_err(|e| RequestError::Invalid(e.to_string()))?;
-            let canonical_root = std::fs::canonicalize(root).map_err(|e| {
-                RequestError::Failed(format!("cannot resolve working directory: {e}"))
-            })?;
-            let canonical_file = std::fs::canonicalize(&file)
-                .map_err(|e| RequestError::Failed(format!("cannot read file: {e}")))?;
-            if !canonical_file.starts_with(&canonical_root) {
-                return Err(RequestError::Invalid(
-                    "file is outside the working directory".into(),
-                ));
-            }
-            Ok(canonical_file)
-        }
-    }
+/// Resolve `path` inside `root`.
+fn resolve_workspace_path(root: &str, path: &str) -> Result<PathBuf, RequestError> {
+    Ok(Path::new(root).join(path))
 }
 
 /// Refresh a session under a fresh claim.
@@ -2732,7 +2751,9 @@ async fn apply_agent_switch(
             "switch_agent supports build or plan".into(),
         ));
     }
-    let (tools, prompt, _) = registry::agent_profile(registry::ProfileInputs {
+    let workspace = std::path::PathBuf::from(&session.workspace.path);
+    let sandbox_session_store = state.bootstrap.attachment_store.join(&session.session_id);
+    let (tools, mut prompt, _) = registry::agent_profile(registry::ProfileInputs {
         model_catalog: Some(registry::ModelCatalog {
             entries: Arc::new(state.bootstrap.models.clone()),
             default: state.bootstrap.model_selector.clone(),
@@ -2741,13 +2762,12 @@ async fn apply_agent_switch(
         provider: session.provider.clone(),
         pool: state.bootstrap.pool.clone(),
         memory: state.bootstrap.backend.clone(),
-        working_directory: std::path::PathBuf::from(&session.workspace.path),
+        working_directory: workspace.clone(),
         additional_tools: state
-            .workflow_tools(Path::new(&session.workspace.path))
+            .workflow_tools(&workspace)
             .await
             .map_err(|e| RequestError::Failed(e.to_string()))?,
         skills: state.bootstrap.skills.clone(),
-        enforcement: state.bootstrap.enforcement,
         image_limits: state.bootstrap.image_limits,
         context_limit: Some(session.context_limit),
         agents: state.bootstrap.agents.clone(),
@@ -2755,15 +2775,43 @@ async fn apply_agent_switch(
         question_broker: Some(state.questions.clone()),
         bash_jobs: Some(state.bash_jobs.clone()),
         task_host: Some(state.task_host()),
+        sandboxes: Some(&state.bootstrap.sandboxes),
+        sandbox_session_store: None,
         session_id: &session.session_id,
     })
     .map_err(|e| RequestError::Failed(e.to_string()))?;
+    let sandbox = state.bootstrap.sandboxes.for_agent(target);
+    // A sandboxed profile never regains delegation or network tools through
+    // the legacy switch path.
+    let (tools, environment, sandbox_withheld) = match sandbox {
+        Some(sandbox) => {
+            let skill_dirs: Vec<_> = state
+                .bootstrap
+                .skills
+                .iter()
+                .filter_map(|skill| skill.location.parent().map(Path::to_path_buf))
+                .collect();
+            let (tools, environment, withheld) = crate::sandbox::scope_tools(
+                sandbox,
+                &workspace,
+                Some(sandbox_session_store.as_path()),
+                &skill_dirs,
+                tools,
+            )
+            .map_err(|e| RequestError::Failed(e.to_string()))?;
+            let context = crate::sandbox::execution_context(sandbox.network, None, &tools);
+            crate::sandbox::append_execution_context(&mut prompt, &context)
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
+            (tools, Some(environment), withheld)
+        }
+        None => (tools, None, Vec::new()),
+    };
     gewu_storage::set_session_agent(&state.bootstrap.pool, &session.session_id, target)
         .await
         .map_err(|e| RequestError::Failed(e.to_string()))?;
     // A bound session keeps its declared allowlist when it switches profile;
     // the new profile only decides which of those names it can offer.
-    let (tools, tools_unavailable) =
+    let (tools, mut tools_unavailable) =
         match gewu_storage::session_tools(&state.bootstrap.pool, &session.session_id).await {
             Ok(Some(declared)) => narrow_tools(&tools, &declared),
             Ok(None) => (tools, Vec::new()),
@@ -2772,10 +2820,35 @@ async fn apply_agent_switch(
                 (tools, Vec::new())
             }
         };
+    for name in sandbox_withheld {
+        if !tools_unavailable.contains(&name) {
+            tools_unavailable.push(name);
+        }
+    }
     let reminder = registry::profile_reminder(Some(&session.agent_name), target);
     let policy =
         registry::profile_tool_policy(target, &state.bootstrap.agents, &state.bootstrap.mcp_tools);
-    agent.set_profile(prompt, tools, reminder, policy);
+    let scope = environment
+        .as_ref()
+        .map(|environment| environment.scope.clone());
+    let process = environment.and_then(|environment| environment.process);
+    let mut truncation = gewu_core::middleware::TruncationService::new()
+        .with_dir(workspace.join(".gewu-truncation"));
+    if let Some(scope) = &scope {
+        truncation = truncation.with_filesystem_scope(scope.clone());
+    }
+    agent
+        .install_profile(gewu_core::agent::ExecutionProfile {
+            system_prompt: prompt,
+            tools,
+            reminder,
+            tool_policy: policy,
+            working_directory: Some(workspace),
+            filesystem_scope: scope,
+            process_environment: process,
+            truncation,
+        })
+        .map_err(|e| RequestError::Failed(e.to_string()))?;
     if let Err(e) =
         gewu_storage::set_reminder(&state.bootstrap.pool, &session.session_id, agent.reminder())
             .await
@@ -3845,33 +3918,10 @@ async fn handle_request(
                 .as_ref()
                 .map(|current| current.workspace.path.clone())
                 .unwrap_or_else(|| state.bootstrap.working_directory.clone());
-            let dir = match state.bootstrap.enforcement {
-                PathEnforcement::None => {
-                    let dir = std::path::Path::new(&root).join(&path);
-                    if !dir.is_dir() {
-                        return Err(RequestError::Invalid("path is not a directory".into()));
-                    }
-                    dir
-                }
-                _ => {
-                    let dir = gewu_tools::fs_utils::resolve_safe_path(&root, &path)
-                        .map_err(|e| RequestError::Invalid(e.to_string()))?;
-                    let canonical_root = std::fs::canonicalize(&root).map_err(|e| {
-                        RequestError::Failed(format!("cannot resolve working directory: {e}"))
-                    })?;
-                    let canonical_dir = std::fs::canonicalize(&dir)
-                        .map_err(|e| RequestError::Failed(format!("cannot read directory: {e}")))?;
-                    if !canonical_dir.starts_with(&canonical_root) {
-                        return Err(RequestError::Invalid(
-                            "directory is outside the working directory".into(),
-                        ));
-                    }
-                    if !canonical_dir.is_dir() {
-                        return Err(RequestError::Invalid("path is not a directory".into()));
-                    }
-                    canonical_dir
-                }
-            };
+            let dir = std::path::Path::new(&root).join(&path);
+            if !dir.is_dir() {
+                return Err(RequestError::Invalid("path is not a directory".into()));
+            }
             let mut entries = Vec::new();
             // Only dotfiles are hidden here; ignore rules (`.gitignore`,
             // `.ignore`, git excludes) must not filter the file tree.
@@ -3913,7 +3963,7 @@ async fn handle_request(
                 .as_ref()
                 .map(|current| current.workspace.path.clone())
                 .unwrap_or_else(|| state.bootstrap.working_directory.clone());
-            let file = resolve_workspace_path(&root, &path, state.bootstrap.enforcement)?;
+            let file = resolve_workspace_path(&root, &path)?;
             let metadata = std::fs::metadata(&file)
                 .map_err(|e| RequestError::Failed(format!("cannot read file: {e}")))?;
             if !metadata.is_file() {
@@ -4395,12 +4445,7 @@ async fn handle_request(
             // attachment cannot strand a claim.
             let root = current.workspace.path.clone();
             let store_dir = state.bootstrap.attachment_store.join(&current.session_id);
-            let media = resolve_ask_attachments(
-                &root,
-                state.bootstrap.enforcement,
-                Some(&store_dir),
-                &request.attachments,
-            )?;
+            let media = resolve_ask_attachments(&root, Some(&store_dir), &request.attachments)?;
             // Claim the session across connections so two connections cannot
             // interleave writes into one conversation.
             if !state.claim_session(&current.session_id).await {
@@ -5731,15 +5776,26 @@ mod tests {
         first_send: tokio::sync::Notify,
         release_first: tokio::sync::Notify,
         first_send_seen: AtomicBool,
+        reply: &'static str,
     }
 
     impl RecordingLlm {
         fn gated() -> Arc<Self> {
+            Self::gated_with("ok")
+        }
+
+        /// A gated model whose reply is a valid generated title object.
+        fn gated_title() -> Arc<Self> {
+            Self::gated_with(r#"{"title":"ok"}"#)
+        }
+
+        fn gated_with(reply: &'static str) -> Arc<Self> {
             Arc::new(Self {
                 requests: std::sync::Mutex::new(Vec::new()),
                 first_send: tokio::sync::Notify::new(),
                 release_first: tokio::sync::Notify::new(),
                 first_send_seen: AtomicBool::new(false),
+                reply,
             })
         }
 
@@ -5801,7 +5857,7 @@ mod tests {
             }
             let s = async_stream::try_stream! {
                 yield gewu_core::types::ProviderEvent::ContentDelta {
-                    delta: "ok".to_string(),
+                    delta: self.reply.to_string(),
                 };
                 yield gewu_core::types::ProviderEvent::Finish {
                     reason: Some("stop".to_string()),
@@ -7097,7 +7153,7 @@ mod tests {
                     "cwd".to_string(),
                     std::path::PathBuf::from(test_workspace()),
                 )])),
-                enforcement: PathEnforcement::None,
+                sandboxes: Default::default(),
                 image_limits: gewu_tools::ImageLimits::default(),
                 workflow_max_concurrency: 4,
                 workflow_resources: Default::default(),
@@ -7574,50 +7630,6 @@ mod tests {
             1,
             "cadence realigns with retained history"
         );
-    }
-
-    #[tokio::test]
-    async fn file_tree_ops_follow_enforcement_setting() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let outside_file = outside.path().join("outside.txt");
-        std::fs::write(&outside_file, "outside").unwrap();
-        let outside_path = outside_file.to_string_lossy().to_string();
-        let mut session = None;
-        let mut running = None;
-
-        // Default (None): paths outside the working root are served.
-        let mut state = server_state_with(TestLlm::plain());
-        {
-            let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
-            bootstrap.working_directory = root.path().to_string_lossy().to_string();
-            bootstrap.enforcement = PathEnforcement::None;
-        }
-        let handled = handle_request(
-            &state,
-            &mut session,
-            &mut running,
-            ClientRequest::read_file(1, &outside_path),
-        )
-        .await
-        .unwrap();
-        match handled {
-            Handled::Reply(ServerMessage::FileContent { content, .. }) => {
-                assert_eq!(content, "outside")
-            }
-            _ => panic!("unexpected reply"),
-        }
-
-        // Contain: the same request is rejected as outside the root.
-        Arc::get_mut(&mut state).unwrap().bootstrap.enforcement = PathEnforcement::Contain;
-        let result = handle_request(
-            &state,
-            &mut session,
-            &mut running,
-            ClientRequest::read_file(2, &outside_path),
-        )
-        .await;
-        assert!(result.is_err(), "expected containment rejection");
     }
 
     #[tokio::test]
@@ -8567,51 +8579,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn path_attachments_cannot_escape_the_workspace() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let secret = outside.path().join("secret.png");
-        std::fs::write(&secret, [0x89, 0x50, 0x4e, 0x47]).unwrap();
-        let mut state = server_state_with(TestLlm::plain());
-        {
-            let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
-            bootstrap.working_directory = root.path().to_string_lossy().to_string();
-            bootstrap.workspace_roots =
-                Arc::new(BTreeMap::from([("cwd".into(), root.path().to_path_buf())]));
-            bootstrap.enforcement = PathEnforcement::Contain;
-        }
-        let relative = secret
-            .strip_prefix(root.path())
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| format!("../{}", secret.file_name().unwrap().to_string_lossy()));
-        let mut session = None;
-        let mut running = None;
-        let result = handle_request(
-            &state,
-            &mut session,
-            &mut running,
-            ClientRequest::ask_with_attachments(
-                1,
-                "look",
-                vec![gewu_protocol::AskAttachment {
-                    name: "secret.png".into(),
-                    mime_type: "image/png".into(),
-                    data: None,
-                    path: Some(relative),
-                }],
-            ),
-        )
-        .await;
-        assert!(
-            matches!(
-                result,
-                Err(RequestError::Failed(_)) | Err(RequestError::Invalid(_))
-            ),
-            "an outside-workspace attachment must be rejected"
-        );
-    }
-
-    #[tokio::test]
     async fn inline_attachments_reject_unsupported_mime_and_oversize() {
         let state = server_state_with(TestLlm::plain());
         let mut session = None;
@@ -9397,7 +9364,7 @@ mod tests {
                     "cwd".to_string(),
                     std::path::PathBuf::from(test_workspace()),
                 )])),
-                enforcement: PathEnforcement::None,
+                sandboxes: Default::default(),
                 image_limits: gewu_tools::ImageLimits::default(),
                 workflow_max_concurrency: 4,
                 workflow_resources: Default::default(),
@@ -10291,6 +10258,265 @@ mod tests {
     // -- session binding (Bug 9) ----------------------------------------------
 
     #[tokio::test]
+    async fn sandboxed_chat_profile_withholds_delegation_and_network_tools() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        std::fs::write(root.join("notes.txt"), "inside").unwrap();
+        let mut state = server_state_with(TestLlm::plain());
+        {
+            let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+            bootstrap.working_directory = root.to_string_lossy().to_string();
+            bootstrap.workspace_roots =
+                Arc::new(BTreeMap::from([("cwd".to_string(), root.clone())]));
+            bootstrap.sandboxes = crate::sandbox::Sandboxes {
+                global: Some(crate::sandbox::AgentSandbox {
+                    read: Vec::new(),
+                    write: Vec::new(),
+                    network: false,
+                    runtime: false,
+                }),
+                agents: BTreeMap::new(),
+            };
+        }
+        let (input, mut output, handle) = spawn_connection(state.clone()).await;
+        input
+            .send(ClientRequest::ask(1, "hello").to_line())
+            .await
+            .unwrap();
+        assert_eq!(recv_json(&mut output).await["type"], "ready");
+        loop {
+            if recv_json(&mut output).await["type"] == "result" {
+                break;
+            }
+        }
+        input
+            .send(ClientRequest::list_tools(2).to_line())
+            .await
+            .unwrap();
+        let reply = recv_json(&mut output).await;
+        assert_eq!(reply["type"], "tools", "{reply}");
+        let tools: Vec<String> = serde_json::from_value(reply["tools"].clone()).unwrap();
+        for local in ["read_file", "write_file", "bash", "grep"] {
+            assert!(
+                tools.contains(&local.to_string()),
+                "{local} is kept: {tools:?}"
+            );
+        }
+        for withheld in [
+            "task",
+            "workflow_start",
+            "workflow_status",
+            "workflow_cancel",
+            "webfetch",
+            "websearch",
+        ] {
+            assert!(
+                !tools.contains(&withheld.to_string()),
+                "{withheld} must not be advertised inside a sandbox: {tools:?}"
+            );
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn prepared_profile_installs_configured_sandbox_and_unscoped_switch_clears_it() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        std::fs::write(root.join("inside.txt"), "inside").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let mut state = server_state_with(TestLlm::plain());
+        {
+            let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+            bootstrap.working_directory = root.to_string_lossy().to_string();
+            bootstrap.workspace_roots =
+                Arc::new(BTreeMap::from([("cwd".to_string(), root.clone())]));
+            bootstrap.attachment_store = state_dir.path().join("attachments");
+            bootstrap.sandboxes = crate::sandbox::Sandboxes {
+                global: None,
+                agents: BTreeMap::from([(
+                    "plan".to_string(),
+                    crate::sandbox::AgentSandbox {
+                        read: Vec::new(),
+                        write: Vec::new(),
+                        network: false,
+                        runtime: false,
+                    },
+                )]),
+            };
+        }
+        let mut bound = None;
+        let initial = state
+            .get_or_create_session(&mut bound, Some("sbx-profile".into()), Some("build".into()))
+            .await
+            .unwrap();
+        assert!(initial.agent.lock().await.filesystem_scope().is_none());
+
+        let reply = handle_request(
+            &state,
+            &mut bound,
+            &mut None,
+            ClientRequest::switch_agent(1, "plan"),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reply,
+            Handled::Reply(ServerMessage::AgentSwitched { .. })
+        ));
+        let session = bound.clone().unwrap();
+        assert_eq!(session.agent_name, "plan");
+        let store_dir = state.bootstrap.attachment_store.join("sbx-profile");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::write(store_dir.join("note.txt"), "stored").unwrap();
+        {
+            let agent = session.agent.lock().await;
+            assert!(agent.filesystem_scope().is_some());
+            assert!(
+                agent.system_prompt().contains(
+                    "Effective host execution context (authority, not a domain request):"
+                ),
+                "sandboxed profiles must advertise their execution authority"
+            );
+            assert!(
+                !agent
+                    .list_tools()
+                    .iter()
+                    .any(|name| name == "task" || name == "webfetch"),
+                "sandboxed tools must stay withheld: {:?}",
+                agent.list_tools()
+            );
+            let ctx = ToolContext::new("sbx-profile", "m");
+            let inside = agent
+                .execute(
+                    "read_file",
+                    serde_json::json!({"file_path": root.join("inside.txt").to_string_lossy()}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(inside.output.contains("inside"));
+            assert!(
+                agent
+                    .execute(
+                        "read_file",
+                        serde_json::json!({"file_path": secret.to_string_lossy()}),
+                        &ctx,
+                    )
+                    .await
+                    .is_err(),
+                "a path outside the workspace must be denied"
+            );
+            let stored = agent
+                .execute(
+                    "read_file",
+                    serde_json::json!({"file_path": store_dir.join("note.txt").to_string_lossy()}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(stored.output.contains("stored"));
+        }
+        assert!(
+            session
+                .tools_unavailable
+                .iter()
+                .any(|name| name == "task" || name == "webfetch"),
+            "withheld sandbox tools must be surfaced: {:?}",
+            session.tools_unavailable
+        );
+
+        handle_request(
+            &state,
+            &mut bound,
+            &mut None,
+            ClientRequest::switch_agent(2, "build"),
+        )
+        .await
+        .unwrap();
+        let session = bound.clone().unwrap();
+        assert_eq!(session.agent_name, "build");
+        let agent = session.agent.lock().await;
+        assert!(agent.filesystem_scope().is_none());
+        let outside_read = agent
+            .execute(
+                "read_file",
+                serde_json::json!({"file_path": secret.to_string_lossy()}),
+                &ToolContext::new("sbx-profile", "m"),
+            )
+            .await
+            .unwrap();
+        assert!(outside_read.output.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn legacy_agent_switch_applies_and_clears_configured_sandbox() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        std::fs::write(root.join("inside.txt"), "inside").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        let mut state = server_state_with(TestLlm::plain());
+        {
+            let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+            bootstrap.working_directory = root.to_string_lossy().to_string();
+            bootstrap.workspace_roots =
+                Arc::new(BTreeMap::from([("cwd".to_string(), root.clone())]));
+            bootstrap.attachment_store = workspace.path().join("attachments");
+            bootstrap.sandboxes = crate::sandbox::Sandboxes {
+                global: None,
+                agents: BTreeMap::from([(
+                    "plan".to_string(),
+                    crate::sandbox::AgentSandbox {
+                        read: Vec::new(),
+                        write: Vec::new(),
+                        network: false,
+                        runtime: false,
+                    },
+                )]),
+            };
+        }
+        let mut bound = None;
+        let mut session = state
+            .get_or_create_session(&mut bound, Some("sbx-legacy".into()), Some("build".into()))
+            .await
+            .unwrap();
+        let agent_arc = session.agent.clone();
+        let mut agent = agent_arc.lock().await;
+        apply_agent_switch(&state, &mut session, &mut agent, "plan")
+            .await
+            .unwrap();
+        assert!(agent.filesystem_scope().is_some());
+        assert!(
+            agent
+                .execute(
+                    "read_file",
+                    serde_json::json!({"file_path": secret.to_string_lossy()}),
+                    &ToolContext::new("sbx-legacy", "m"),
+                )
+                .await
+                .is_err(),
+            "a switched sandboxed profile must deny outside paths"
+        );
+        apply_agent_switch(&state, &mut session, &mut agent, "build")
+            .await
+            .unwrap();
+        assert!(agent.filesystem_scope().is_none());
+        let outside_read = agent
+            .execute(
+                "read_file",
+                serde_json::json!({"file_path": secret.to_string_lossy()}),
+                &ToolContext::new("sbx-legacy", "m"),
+            )
+            .await
+            .unwrap();
+        assert!(outside_read.output.contains("secret"));
+    }
+
+    #[tokio::test]
     async fn declared_tool_allowlist_narrows_a_built_in_profile() {
         let state = server_state_with(TestLlm::plain());
         let (input, mut output, handle) = spawn_connection(state.clone()).await;
@@ -11032,6 +11258,102 @@ mod tests {
         drop(tx);
         handle.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&source);
+    }
+
+    #[tokio::test]
+    async fn baseline_sandbox_change_requires_expert_reselection_then_restores() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, reference) = context_chat_fixture(root.path(), Some(true)).await;
+        let mut bound = None;
+        let switched = handle_request(
+            &state,
+            &mut bound,
+            &mut None,
+            ClientRequest::switch_agent(1, &reference),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            switched,
+            Handled::Reply(ServerMessage::AgentSwitched { .. })
+        ));
+        let id = bound.clone().unwrap().session_id;
+        drop(bound);
+        state.sessions.lock().await.remove(&id);
+
+        let extra = root.path().join("baseline-read");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::write(extra.join("shared.txt"), "shared").unwrap();
+        let canonical_extra = extra.canonicalize().unwrap();
+        let mut restarted = server_state_with(TestLlm::plain());
+        {
+            let first = &state.bootstrap;
+            let bootstrap = &mut Arc::get_mut(&mut restarted).unwrap().bootstrap;
+            bootstrap.pool = first.pool.clone();
+            bootstrap.backend = first.backend.clone();
+            bootstrap.store_id = first.store_id.clone();
+            bootstrap.provider = first.provider.clone();
+            bootstrap.provider_name = first.provider_name.clone();
+            bootstrap.models = first.models.clone();
+            bootstrap.model_selector = first.model_selector.clone();
+            bootstrap.working_directory = first.working_directory.clone();
+            bootstrap.workspace_roots = first.workspace_roots.clone();
+            bootstrap.attachment_store = first.attachment_store.clone();
+            bootstrap.expert_config = first.expert_config.clone();
+            bootstrap.workflow_resources = first.workflow_resources.clone();
+            bootstrap.workflow_max_concurrency = first.workflow_max_concurrency;
+            bootstrap.sandboxes = crate::sandbox::Sandboxes {
+                global: Some(crate::sandbox::AgentSandbox {
+                    read: vec![canonical_extra.clone()],
+                    write: Vec::new(),
+                    network: true,
+                    runtime: false,
+                }),
+                agents: BTreeMap::new(),
+            };
+        }
+        drop(state);
+        let state = restarted;
+
+        let blocked = state
+            .get_or_create_session(&mut None, Some(id.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            blocked
+                .profile_error
+                .as_ref()
+                .map(|error| error.code.as_str()),
+            Some("PROFILE_RESTORE_FAILED"),
+            "a changed sandbox baseline changes the expert scope digest"
+        );
+
+        state.sessions.lock().await.remove(&id);
+        let mut bound = None;
+        let reselected = handle_request(
+            &state,
+            &mut bound,
+            &mut None,
+            ClientRequest::switch_agent(2, &reference).with_session(&id),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reselected,
+            Handled::Reply(ServerMessage::AgentSwitched { .. })
+        ));
+        let session = state.sessions.lock().await.get(&id).cloned().unwrap();
+        assert!(session.profile_error.is_none());
+        let agent = session.agent.lock().await;
+        let read = agent
+            .execute(
+                "read_file",
+                serde_json::json!({"file_path": canonical_extra.join("shared.txt").to_string_lossy()}),
+                &ToolContext::new(&id, "baseline"),
+            )
+            .await
+            .unwrap();
+        assert!(read.output.contains("shared"));
     }
 
     #[tokio::test]

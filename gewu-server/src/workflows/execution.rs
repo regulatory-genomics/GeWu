@@ -41,8 +41,9 @@ async fn run_script(
     script: &ResolvedScript,
     input: &Value,
     context: &NodeContext,
+    baseline: Option<&crate::sandbox::AgentSandbox>,
 ) -> Result<Value, NodeError> {
-    let environment = super::environment::from_context(context)
+    let environment = super::environment::from_context(context, baseline)
         .map_err(|error| NodeError::new("ENVIRONMENT_UNAVAILABLE", error.to_string(), false))?;
     gewu_tools::workflow::evaluation::run_script_in_environment(
         script,
@@ -135,7 +136,12 @@ pub(crate) fn registry(
         }
     })?;
     loops::register(&mut registry)?;
-    registry.register_validator("workflow-delivery", 1, Arc::new(DeliveryValidator))?;
+    let baseline = host.baseline_sandbox().cloned();
+    registry.register_validator(
+        "workflow-delivery",
+        1,
+        Arc::new(DeliveryValidator { baseline }),
+    )?;
     Ok(registry)
 }
 
@@ -244,7 +250,13 @@ async fn execute(
         Some("@script@1") => {
             let script: ResolvedScript = serde_json::from_value(ctx.config["resolved"].clone())
                 .map_err(|e| error("INVALID_PACKAGE", e, false))?;
-            run_script(&script, &json!({"schema_version":1,"inputs":inputs}), &ctx).await?
+            run_script(
+                &script,
+                &json!({"schema_version":1,"inputs":inputs}),
+                &ctx,
+                host.baseline_sandbox(),
+            )
+            .await?
         }
         _ => return Err(error("UNKNOWN_COMPONENT", "Unknown saved component", false)),
     };
@@ -718,7 +730,9 @@ async fn stage_previous_candidate(
     Ok(json!({"path":target,"bytes":receipt.bytes,"sha256":receipt.sha256,"origin":origin}))
 }
 
-struct DeliveryValidator;
+struct DeliveryValidator {
+    baseline: Option<crate::sandbox::AgentSandbox>,
+}
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Verdict {
@@ -744,6 +758,7 @@ impl OutputValidator for DeliveryValidator {
                     &script,
                     &json!({"schema_version":1,"candidate":candidate,"work_dir":ctx.work_dir}),
                     ctx,
+                    self.baseline.as_ref(),
                 )
                 .await?;
                 let verdict: Verdict = serde_json::from_value(result.clone())

@@ -2,7 +2,7 @@ import {expect, test} from '@playwright/test';
 import {DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
 import {closeSession, startFixture, reply} from './fixtures.mjs';
-const isTitle = turn => turn.messages.some(m => m.role==='system' && String(m.content).startsWith('Name this conversation'));
+const isTitle = turn => turn.messages.some(m => m.role==='user' && JSON.stringify(m.content).includes('Generate a concise, single-line task title'));
 
 function savedMessages(home) {
   const db = new DatabaseSync(join(home, 'test.db'), {readOnly:true});
@@ -19,7 +19,7 @@ test('a late title survives a newer turn without replacing the transcript or dra
     disabled:true, titleModel:null,
     respond(turn, response) {
       if (isTitle(turn)) return new Promise(resolve => {
-        releaseTitle = () => { releaseTitle = undefined; reply(response, '**Session navigation**'); resolve(); };
+        releaseTitle = () => { releaseTitle = undefined; reply(response, '{"title":"Session navigation"}'); resolve(); };
       });
       reply(response, 'Normal answer');
     },

@@ -7,10 +7,8 @@
 #![allow(dead_code)]
 #![allow(clippy::collapsible_if)]
 use anyhow::{Context, Result};
-use gewu_core::types::PathEnforcement;
 use mime_guess;
 use serde::{Serialize, de::DeserializeOwned};
-use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use tokio::fs;
 
@@ -59,43 +57,6 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     ret
 }
 
-/// Resolves a user-provided path against a root directory, ensuring it stays within the root.
-/// Returns the absolute path if safe, or an error if it attempts to traverse outside.
-pub fn resolve_safe_path(root: impl AsRef<Path>, user_path: impl AsRef<Path>) -> Result<PathBuf> {
-    let root = root.as_ref();
-    let user_path = user_path.as_ref();
-
-    // If user_path is absolute, it must still be within root.
-    // If it is relative, we join it to root.
-    let joined: PathBuf = if user_path.is_absolute() {
-        // SECURITY: Absolute paths must start with root to prevent escaping
-        // via paths like /etc/passwd or /home/user/../root
-        if !user_path.starts_with(root) {
-            return Err(anyhow::anyhow!(
-                "Absolute path {:?} is outside of working directory {:?}",
-                user_path,
-                root
-            ));
-        }
-        user_path.to_path_buf()
-    } else {
-        root.join(user_path)
-    };
-
-    let normalized = normalize_path(&joined);
-
-    // Check if the normalized path starts with the root
-    if normalized.starts_with(root) {
-        Ok(normalized)
-    } else {
-        Err(anyhow::anyhow!(
-            "Path traversal detected: {:?} is outside of root {:?}",
-            normalized,
-            root
-        ))
-    }
-}
-
 /// Canonicalizes a filesystem root used to constrain mutating operations.
 pub async fn canonicalize_root(root: impl AsRef<Path>) -> Result<PathBuf> {
     let root = fs::canonicalize(root.as_ref())
@@ -110,117 +71,11 @@ pub async fn canonicalize_root(root: impl AsRef<Path>) -> Result<PathBuf> {
     Ok(root)
 }
 
-async fn reject_symlink_components(root: &Path, path: &Path) -> Result<()> {
-    let relative = path
-        .strip_prefix(root)
-        .with_context(|| format!("Path {:?} is outside working directory {:?}", path, root))?;
-    let mut current = root.to_path_buf();
-
-    for component in relative.components() {
-        current.push(component.as_os_str());
-        match fs::symlink_metadata(&current).await {
-            Ok(metadata) => anyhow::ensure!(
-                !metadata.file_type().is_symlink(),
-                "Symbolic links are not allowed in patch paths: {:?}",
-                current
-            ),
-            Err(error) if error.kind() == ErrorKind::NotFound => break,
-            Err(error) => {
-                return Err(error).with_context(|| format!("Failed to inspect {:?}", current));
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Resolves an existing path and rejects traversal or symbolic-link escapes.
-pub async fn resolve_safe_existing_path(
-    root: impl AsRef<Path>,
-    user_path: impl AsRef<Path>,
-) -> Result<PathBuf> {
-    let root = canonicalize_root(root).await?;
-    let path = resolve_safe_path(&root, user_path)?;
-    reject_symlink_components(&root, &path).await?;
-    let canonical = fs::canonicalize(&path)
-        .await
-        .with_context(|| format!("Path does not exist: {:?}", path))?;
-    anyhow::ensure!(
-        canonical.starts_with(&root),
-        "Path {:?} is outside working directory {:?}",
-        canonical,
-        root
-    );
-    Ok(canonical)
-}
-
-/// Resolves a potential destination and verifies its existing parent chain.
-pub async fn resolve_safe_write_path(
-    root: impl AsRef<Path>,
-    user_path: impl AsRef<Path>,
-) -> Result<PathBuf> {
-    let root = canonicalize_root(root).await?;
-    let path = resolve_safe_path(&root, user_path)?;
-    reject_symlink_components(&root, &path).await?;
-
-    let mut parent = path.parent();
-    while let Some(candidate) = parent {
-        match fs::canonicalize(candidate).await {
-            Ok(canonical) => {
-                anyhow::ensure!(
-                    canonical.starts_with(&root),
-                    "Path {:?} is outside working directory {:?}",
-                    path,
-                    root
-                );
-                return Ok(path);
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                parent = candidate.parent();
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Failed to resolve parent of {:?}", path));
-            }
-        }
-    }
-
-    anyhow::bail!("Unable to resolve a safe parent for {:?}", path)
-}
-
 /// Joins a user path to the root with no containment checks. Relative paths
 /// are joined; absolute paths replace the root entirely. The result is
 /// normalized lexically (`.`/`..` resolved).
 pub fn resolve_unchecked(root: impl AsRef<Path>, user_path: impl AsRef<Path>) -> PathBuf {
     normalize_path(&root.as_ref().join(user_path))
-}
-
-/// Resolves a path that is read or must already exist, honoring the
-/// configured [`PathEnforcement`] level.
-pub async fn resolve_read_path(
-    root: impl AsRef<Path>,
-    user_path: impl AsRef<Path>,
-    enforcement: PathEnforcement,
-) -> Result<PathBuf> {
-    match enforcement {
-        PathEnforcement::None => Ok(resolve_unchecked(root, user_path)),
-        PathEnforcement::Contain => resolve_safe_path(root, user_path),
-        PathEnforcement::Strict => resolve_safe_existing_path(root, user_path).await,
-    }
-}
-
-/// Resolves a path that may be created or overwritten, honoring the
-/// configured [`PathEnforcement`] level.
-pub async fn resolve_write_path(
-    root: impl AsRef<Path>,
-    user_path: impl AsRef<Path>,
-    enforcement: PathEnforcement,
-) -> Result<PathBuf> {
-    match enforcement {
-        PathEnforcement::None => Ok(resolve_unchecked(root, user_path)),
-        PathEnforcement::Contain => resolve_safe_path(root, user_path),
-        PathEnforcement::Strict => resolve_safe_write_path(root, user_path).await,
-    }
 }
 
 /// Authorize a path; scoped tools retain descriptors for the actual I/O.
@@ -242,7 +97,7 @@ pub async fn context_read_path(
         ctx.process_environment.is_none(),
         "Process environment requires a filesystem scope"
     );
-    resolve_read_path(root, user_path, ctx.enforcement).await
+    Ok(resolve_unchecked(root, user_path))
 }
 
 pub fn check_context_write(
@@ -280,7 +135,7 @@ pub async fn context_write_path(
             )?
             .source);
     }
-    resolve_write_path(root, user_path, ctx.enforcement).await
+    Ok(resolve_unchecked(root, user_path))
 }
 
 /// Checks if a path exists.
@@ -527,183 +382,24 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn safe_write_path_rejects_parent_traversal() -> Result<()> {
-        let dir = tempdir()?;
-        let result = resolve_safe_write_path(dir.path(), "../outside.txt").await;
-        assert!(result.is_err());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn safe_existing_path_resolves_inside_root() -> Result<()> {
-        let dir = tempdir()?;
-        let path = dir.path().join("inside.txt");
-        fs::write(&path, "inside").await?;
-        let resolved = resolve_safe_existing_path(dir.path(), "inside.txt").await?;
-        assert_eq!(resolved, fs::canonicalize(path).await?);
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn safe_write_path_rejects_symlink_components() -> Result<()> {
-        use std::os::unix::fs::symlink;
-
-        let root = tempdir()?;
-        let outside = tempdir()?;
-        symlink(outside.path(), root.path().join("escape"))?;
-        let result = resolve_safe_write_path(root.path(), "escape/file.txt").await;
-        assert!(result.is_err());
-        Ok(())
-    }
-
-    // ============================================
-    // Tests for resolve_safe_path security fix
-    // ============================================
-
     #[test]
-    fn resolve_safe_path_rejects_absolute_outside_root() {
-        // Absolute paths outside root should be rejected
+    fn unchecked_resolution_joins_and_normalizes() {
         let root = Path::new("/home/user/project");
-        let result = resolve_safe_path(root, "/etc/passwd");
-        assert!(
-            result.is_err(),
-            "Absolute path /etc/passwd should be rejected"
-        );
-
-        let result = resolve_safe_path(root, "/var/log");
-        assert!(result.is_err(), "Absolute path /var/log should be rejected");
-
-        let result = resolve_safe_path(root, "/home/user/../root");
-        assert!(
-            result.is_err(),
-            "Path with parent traversal should be rejected"
-        );
-    }
-
-    #[test]
-    fn resolve_safe_path_accepts_absolute_inside_root() {
-        // Absolute paths inside root should be accepted
-        let root = Path::new("/home/user/project");
-        let result = resolve_safe_path(root, "/home/user/project/src/main.rs");
-        assert!(
-            result.is_ok(),
-            "Absolute path inside root should be accepted"
-        );
-
-        let result = resolve_safe_path(root, "/home/user/project/./src");
-        assert!(
-            result.is_ok(),
-            "Absolute path with current dir should be accepted"
-        );
-    }
-
-    #[test]
-    fn resolve_safe_path_accepts_relative_paths() {
-        // Relative paths joined to root should work
-        let root = Path::new("/home/user/project");
-        let result = resolve_safe_path(root, "src/main.rs");
-        assert!(result.is_ok());
-
-        let result = resolve_safe_path(root, "./src/../src/lib.rs");
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn resolve_safe_path_rejects_parent_traversal_relative() {
-        // Parent traversal from relative paths should be rejected
-        let root = Path::new("/home/user/project");
-        let result = resolve_safe_path(root, "../outside.txt");
-        assert!(result.is_err(), "Parent traversal should be rejected");
-
-        let result = resolve_safe_path(root, "foo/../../bar");
-        assert!(result.is_err(), "Deep parent traversal should be rejected");
-    }
-
-    #[test]
-    fn resolve_safe_path_normalizes_dots() {
-        // Verify that the function properly normalizes paths
-        let root = Path::new("/home/user/project");
-
-        // ./foo becomes /home/user/project/foo
-        let result = resolve_safe_path(root, "./foo").unwrap();
-        assert_eq!(result, Path::new("/home/user/project/foo"));
-
-        // foo/./bar becomes /home/user/project/foo/bar
-        let result = resolve_safe_path(root, "foo/./bar").unwrap();
-        assert_eq!(result, Path::new("/home/user/project/foo/bar"));
-    }
-
-    #[test]
-    fn resolve_safe_path_edge_case_root() {
-        // Edge case: root is root itself
-        let root = Path::new("/");
-
-        // Absolute path outside / should be rejected
-        let result = resolve_safe_path(root, "/etc");
-        // Since / is root, /etc is not inside /
-        // Actually, all absolute paths start with / so they're "inside" /
-        // The check is: does /etc start with /? Yes it does.
-        // But after normalization, we should still be inside /
-        assert!(result.is_ok(), "/etc should be valid relative to /");
-
-        // Relative path should work
-        let result = resolve_safe_path(root, "home");
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn enforcement_levels_control_containment() -> Result<()> {
-        let dir = tempdir()?;
-        let outside = tempdir()?;
-        let outside_file = outside.path().join("secret.txt");
-        fs::write(&outside_file, "secret").await?;
-
-        // None: paths resolve as given, even outside the root.
-        let resolved = resolve_read_path(dir.path(), &outside_file, PathEnforcement::None).await?;
-        assert_eq!(resolved, fs::canonicalize(&outside_file).await?);
         assert_eq!(
-            resolve_unchecked(dir.path(), "../sibling.txt"),
-            dir.path().parent().unwrap().join("sibling.txt")
+            resolve_unchecked(root, "src/main.rs"),
+            Path::new("/home/user/project/src/main.rs")
         );
-        let written = resolve_write_path(dir.path(), "../new.txt", PathEnforcement::None).await?;
-        assert_eq!(written, dir.path().parent().unwrap().join("new.txt"));
-
-        // Contain: outside absolutes and traversal rejected.
-        assert!(
-            resolve_read_path(dir.path(), &outside_file, PathEnforcement::Contain)
-                .await
-                .is_err()
+        assert_eq!(
+            resolve_unchecked(root, "./src/../src/lib.rs"),
+            Path::new("/home/user/project/src/lib.rs")
         );
-        assert!(
-            resolve_write_path(dir.path(), "../escape.txt", PathEnforcement::Contain)
-                .await
-                .is_err()
+        assert_eq!(
+            resolve_unchecked(root, "../outside.txt"),
+            Path::new("/home/user/outside.txt")
         );
-        assert!(
-            resolve_read_path(dir.path(), &outside_file, PathEnforcement::Strict)
-                .await
-                .is_err()
+        assert_eq!(
+            resolve_unchecked(root, "/etc/passwd"),
+            Path::new("/etc/passwd")
         );
-
-        #[cfg(unix)]
-        {
-            let link = dir.path().join("link");
-            std::os::unix::fs::symlink(outside.path(), &link)?;
-            // Contain is lexical only: it follows a symlink out of the root.
-            assert!(
-                resolve_read_path(dir.path(), "link/secret.txt", PathEnforcement::Contain)
-                    .await
-                    .is_ok()
-            );
-            // Strict rejects the symlinked component.
-            assert!(
-                resolve_read_path(dir.path(), "link/secret.txt", PathEnforcement::Strict)
-                    .await
-                    .is_err()
-            );
-        }
-        Ok(())
     }
 }

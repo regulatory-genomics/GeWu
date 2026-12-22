@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use gewu_core::QuestionBroker;
 use gewu_core::traits::{LlmProvider, MemoryFactory, RequestLog, Tool, ToolRegistry};
-use gewu_core::types::{PathEnforcement, SessionState, ToolContext, ToolResult};
+use gewu_core::types::{SessionState, ToolContext, ToolResult};
 use gewu_core::{Agent, AgentTemplate};
 use gewu_storage::SqliteSessionStateStore;
 use gewu_tools::task::{AgentFactory, AgentOverrides};
@@ -59,7 +59,6 @@ pub struct ProfileInputs<'a> {
     pub working_directory: std::path::PathBuf,
     pub additional_tools: Vec<Arc<dyn Tool>>,
     pub skills: Vec<SkillInfo>,
-    pub enforcement: PathEnforcement,
     /// Image limits applied by `read_file` before media reaches the model.
     pub image_limits: ImageLimits,
     pub context_limit: Option<usize>,
@@ -74,6 +73,11 @@ pub struct ProfileInputs<'a> {
     pub question_broker: Option<Arc<QuestionBroker>>,
     pub bash_jobs: Option<Arc<gewu_tools::bash_jobs::BashJobs>>,
     pub task_host: Option<Arc<dyn gewu_tools::task::TaskHost>>,
+    /// Resolved per-agent sandboxes. A profile that resolves to one is built
+    /// inside its scope and only keeps tools the scope permits.
+    pub sandboxes: Option<&'a crate::sandbox::Sandboxes>,
+    /// Per-session attachment directory granted read-only inside a sandbox.
+    pub sandbox_session_store: Option<&'a std::path::Path>,
     pub session_id: &'a str,
 }
 
@@ -189,7 +193,6 @@ pub struct SqliteAgentFactory {
     memory: Arc<dyn MemoryFactory>,
     skills: Vec<SkillInfo>,
     working_directory: std::path::PathBuf,
-    enforcement: PathEnforcement,
     image_limits: ImageLimits,
     /// Model context window forwarded to subagent agents for compaction.
     context_limit: Option<usize>,
@@ -197,6 +200,8 @@ pub struct SqliteAgentFactory {
     agents: Arc<BTreeMap<String, AgentEntry>>,
     /// Live workflow progress channel shared with the server.
     workflow_progress: Option<tokio::sync::broadcast::Sender<RunProgress>>,
+    sandboxes: Option<crate::sandbox::Sandboxes>,
+    sandbox_session_store: Option<std::path::PathBuf>,
     /// Cached per-profile templates: the expensive tool-registry/prompt
     /// build runs once per profile, spawns clone it.
     templates: Mutex<HashMap<String, AgentTemplate>>,
@@ -215,11 +220,12 @@ pub struct AgentFactoryConfig {
     pub pool: SqlitePool,
     pub skills: Vec<SkillInfo>,
     pub working_directory: std::path::PathBuf,
-    pub enforcement: PathEnforcement,
     pub image_limits: ImageLimits,
     pub context_limit: Option<usize>,
     pub agents: Arc<BTreeMap<String, AgentEntry>>,
     pub workflow_progress: Option<tokio::sync::broadcast::Sender<RunProgress>>,
+    pub sandboxes: Option<crate::sandbox::Sandboxes>,
+    pub sandbox_session_store: Option<std::path::PathBuf>,
 }
 
 /// How deep `task` calls may nest: a top-level session may spawn subagents,
@@ -337,11 +343,12 @@ impl SqliteAgentFactory {
             memory,
             skills: config.skills,
             working_directory: config.working_directory,
-            enforcement: config.enforcement,
             image_limits: config.image_limits,
             context_limit: config.context_limit,
             agents: config.agents,
             workflow_progress: config.workflow_progress,
+            sandboxes: config.sandboxes,
+            sandbox_session_store: config.sandbox_session_store,
             templates: Mutex::new(HashMap::new()),
         })
     }
@@ -416,6 +423,35 @@ impl SqliteAgentFactory {
             .map_err(|e| -> Box<dyn Error + Send + Sync> { e.to_string().into() })?;
         let template = adjust(template)
             .map_err(|e| -> Box<dyn Error + Send + Sync> { e.to_string().into() })?;
+        let skill_dirs: Vec<std::path::PathBuf> = self
+            .skills
+            .iter()
+            .filter_map(|skill| skill.location.parent().map(std::path::Path::to_path_buf))
+            .collect();
+        let (template, environment) = if let Some(sandbox) = self
+            .sandboxes
+            .as_ref()
+            .and_then(|sandboxes| sandboxes.for_agent(profile))
+        {
+            let (tools, environment, _withheld) = crate::sandbox::scope_tools(
+                sandbox,
+                &self.working_directory,
+                self.sandbox_session_store.as_deref(),
+                &skill_dirs,
+                template.tools().to_vec(),
+            )
+            .map_err(|e| -> Box<dyn Error + Send + Sync> { e.to_string().into() })?;
+            let context = crate::sandbox::execution_context(sandbox.network, None, &tools);
+            let mut prompt = template.system_prompt().to_string();
+            crate::sandbox::append_execution_context(&mut prompt, &context)
+                .map_err(|e| -> Box<dyn Error + Send + Sync> { e.to_string().into() })?;
+            (
+                template.with_tools(tools).with_system_prompt(prompt),
+                Some(environment),
+            )
+        } else {
+            (template, None)
+        };
         let memory = self.memory.open(&session_id).await?;
         // Restore the durable reminder state; a session without one (fresh,
         // or created before reminders were persisted) starts from the
@@ -440,6 +476,11 @@ impl SqliteAgentFactory {
         let mut agent = template
             .with_llm(provider)
             .spawn(session_id.as_str(), memory, reminder);
+        if let Some(environment) = environment {
+            agent
+                .set_filesystem_environment(environment.scope, environment.process)
+                .map_err(|e| -> Box<dyn Error + Send + Sync> { e.to_string().into() })?;
+        }
         // The context meter's provider-measured anchor is durable: a resumed
         // session reports the same measured figure it had before the restart.
         agent.restore_prompt_measurement().await;
@@ -472,7 +513,6 @@ impl SqliteAgentFactory {
             working_directory: working_directory.clone(),
             additional_tools: Vec::new(),
             skills: self.skills.clone(),
-            enforcement: self.enforcement,
             image_limits: self.image_limits,
             context_limit: self.context_limit,
             agents: self.agents.clone(),
@@ -480,6 +520,8 @@ impl SqliteAgentFactory {
             question_broker: None,
             bash_jobs: self.bash_jobs.clone(),
             task_host: None,
+            sandboxes: self.sandboxes.as_ref(),
+            sandbox_session_store: None,
             session_id: "",
         })?;
         let session_state =
@@ -489,7 +531,6 @@ impl SqliteAgentFactory {
             .with_tools(tools)
             .system_prompt(&system_prompt)
             .working_directory(working_directory)
-            .with_enforcement(self.enforcement)
             .with_tool_policy(profile_tool_policy(profile, &self.agents, &[]))
             .with_session_state(session_state)
             .build()?
@@ -515,11 +556,12 @@ pub(crate) async fn create_hosted_task(
             pool: inputs.pool,
             skills: inputs.skills,
             working_directory: inputs.working_directory,
-            enforcement: inputs.enforcement,
             image_limits: inputs.image_limits,
             context_limit: inputs.context_limit,
             agents: inputs.agents,
             workflow_progress: inputs.workflow_progress,
+            sandboxes: inputs.sandboxes.cloned(),
+            sandbox_session_store: inputs.sandbox_session_store.map(ToOwned::to_owned),
         },
         inputs.memory,
     );
@@ -588,7 +630,6 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
         working_directory,
         additional_tools,
         skills,
-        enforcement,
         image_limits,
         context_limit,
         agents,
@@ -607,11 +648,12 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
                     pool: pool.clone(),
                     skills: skills.clone(),
                     working_directory: working_directory.clone(),
-                    enforcement: *enforcement,
                     image_limits: *image_limits,
                     context_limit: *context_limit,
                     agents: agents.clone(),
                     workflow_progress: workflow_progress.clone(),
+                    sandboxes: inputs.sandboxes.cloned(),
+                    sandbox_session_store: None,
                 },
                 memory.clone(),
             );
@@ -780,7 +822,6 @@ fn build_custom_agent_tools(
             Vec::new()
         },
         skills: inputs.skills.clone(),
-        enforcement: inputs.enforcement,
         image_limits: inputs.image_limits,
         context_limit: inputs.context_limit,
         agents: inputs.agents.clone(),
@@ -791,6 +832,8 @@ fn build_custom_agent_tools(
             None
         },
         task_host: inputs.task_host.clone(),
+        sandboxes: inputs.sandboxes,
+        sandbox_session_store: None,
         session_id: inputs.session_id,
     })?;
     let tools: Vec<Arc<dyn Tool>> = match &entry.tools {
@@ -834,7 +877,6 @@ pub async fn create_agent(
         memory: memory_factory,
         additional_tools,
         skills,
-        enforcement,
         image_limits,
         context_limit,
         agents,
@@ -842,14 +884,20 @@ pub async fn create_agent(
         question_broker,
         bash_jobs,
         task_host,
+        sandboxes,
+        sandbox_session_store,
         session_id,
         working_directory,
     } = inputs;
 
     let memory = memory_factory.open(session_id).await?;
     let tool_policy = profile_tool_policy(name, &agents, &additional_tools);
+    let skill_dirs: Vec<std::path::PathBuf> = skills
+        .iter()
+        .filter_map(|skill| skill.location.parent().map(std::path::Path::to_path_buf))
+        .collect();
 
-    let (all_tools, system_prompt, registry) = agent_profile(ProfileInputs {
+    let (all_tools, mut system_prompt, registry) = agent_profile(ProfileInputs {
         model_catalog,
         name,
         provider: provider.clone(),
@@ -858,7 +906,6 @@ pub async fn create_agent(
         working_directory: working_directory.clone(),
         additional_tools,
         skills,
-        enforcement,
         image_limits,
         context_limit,
         agents,
@@ -866,15 +913,34 @@ pub async fn create_agent(
         question_broker,
         bash_jobs,
         task_host,
+        sandboxes,
+        sandbox_session_store: None,
         session_id,
     })?;
+    // A sandboxed profile loses the tools that would escape its scope:
+    // delegation, workflow control and (without network) web tools.
+    let sandbox = sandboxes.and_then(|sandboxes| sandboxes.for_agent(name));
+    let (all_tools, environment) = match sandbox {
+        Some(sandbox) => {
+            let (tools, environment, _withheld) = crate::sandbox::scope_tools(
+                sandbox,
+                &working_directory,
+                sandbox_session_store,
+                &skill_dirs,
+                all_tools,
+            )?;
+            let context = crate::sandbox::execution_context(sandbox.network, None, &tools);
+            crate::sandbox::append_execution_context(&mut system_prompt, &context)?;
+            (tools, Some(environment))
+        }
+        None => (all_tools, None),
+    };
     let mut builder = Agent::builder()
         .llm(provider)
         .with_tools(all_tools)
         .memory(memory)
         .system_prompt(&system_prompt)
         .working_directory(working_directory)
-        .with_enforcement(enforcement)
         .with_tool_policy(tool_policy)
         // Tools observe the real conversation identity (e.g. the task tool
         // records subagent lineage against it), not a random UUID.
@@ -884,6 +950,12 @@ pub async fn create_agent(
         .with_session_state(SessionState::new(Arc::new(SqliteSessionStateStore::new(
             pool.clone(),
         ))));
+    if let Some(environment) = environment {
+        builder = builder.with_filesystem_scope(environment.scope);
+        if let Some(process) = environment.process {
+            builder = builder.with_process_environment(process);
+        }
+    }
     // Restore the durable reminder state; a session without one (fresh, or
     // created before reminders were persisted) starts from the profile
     // default. The initial state is written immediately so it is durable
@@ -929,7 +1001,6 @@ pub fn agent_profile(inputs: ProfileInputs) -> Result<ProfileBundle> {
         working_directory,
         additional_tools,
         skills,
-        enforcement,
         image_limits,
         context_limit,
         agents,
@@ -937,6 +1008,8 @@ pub fn agent_profile(inputs: ProfileInputs) -> Result<ProfileBundle> {
         question_broker,
         bash_jobs,
         task_host,
+        sandboxes,
+        sandbox_session_store,
         session_id,
     } = inputs;
     let (registry, tools_arc) = build_tool_registry_and_list(&ProfileInputs {
@@ -948,7 +1021,6 @@ pub fn agent_profile(inputs: ProfileInputs) -> Result<ProfileBundle> {
         working_directory,
         additional_tools,
         skills: skills.clone(),
-        enforcement,
         image_limits,
         context_limit,
         agents: agents.clone(),
@@ -956,6 +1028,8 @@ pub fn agent_profile(inputs: ProfileInputs) -> Result<ProfileBundle> {
         question_broker,
         bash_jobs,
         task_host,
+        sandboxes,
+        sandbox_session_store,
         session_id,
     })?;
 
@@ -1012,13 +1086,14 @@ pub fn chat_profile_bundle(
         } else {
             host_skills.clone()
         },
-        enforcement: inputs.enforcement,
         image_limits: inputs.image_limits,
         context_limit: inputs.context_limit,
         agents: inputs.agents.clone(),
         workflow_progress: inputs.workflow_progress.clone(),
         question_broker: inputs.question_broker.clone(),
         task_host: inputs.task_host.clone(),
+        sandboxes: inputs.sandboxes,
+        sandbox_session_store: None,
         session_id: inputs.session_id,
     })?;
 
@@ -1177,11 +1252,12 @@ mod tests {
             memory: Arc::new(gewu_storage::SqliteBackend::new(pool.clone())),
             skills: vec![],
             working_directory: std::env::current_dir().unwrap(),
-            enforcement: PathEnforcement::None,
             image_limits: ImageLimits::default(),
             context_limit: Some(10_000),
             agents: Arc::new(BTreeMap::new()),
             workflow_progress: None,
+            sandboxes: None,
+            sandbox_session_store: None,
             templates: Mutex::new(HashMap::new()),
         };
         gewu_storage::set_session_model(&pool, "parent", "new")
@@ -1303,7 +1379,6 @@ mod tests {
             working_directory,
             additional_tools,
             skills,
-            enforcement: PathEnforcement::Contain,
             image_limits: ImageLimits::default(),
             context_limit: None,
             agents: Arc::new(BTreeMap::new()),
@@ -1311,6 +1386,8 @@ mod tests {
             question_broker: None,
             bash_jobs: None,
             task_host: None,
+            sandboxes: None,
+            sandbox_session_store: None,
             session_id,
         }
     }
@@ -1323,6 +1400,7 @@ mod tests {
             description: "test agent".to_string(),
             instructions: instructions.map(str::to_string),
             tools: tools.map(|list| list.iter().map(|t| t.to_string()).collect()),
+            sandbox: None,
         }
     }
 
@@ -1883,11 +1961,12 @@ mod tests {
             memory: Arc::new(gewu_storage::SqliteBackend::new(pool.clone())),
             skills: Vec::new(),
             working_directory: std::env::current_dir().unwrap(),
-            enforcement: PathEnforcement::None,
             image_limits: ImageLimits::default(),
             context_limit: None,
             agents: Arc::new(BTreeMap::new()),
             workflow_progress: None,
+            sandboxes: None,
+            sandbox_session_store: None,
             templates: Mutex::new(HashMap::new()),
         };
         // The parent conversation is passed per call, not held by the factory.
@@ -2140,7 +2219,6 @@ mod tests {
             memory: Arc::new(gewu_storage::SqliteBackend::new(pool.clone())),
             skills: Vec::new(),
             working_directory: std::env::current_dir().unwrap(),
-            enforcement: PathEnforcement::None,
             image_limits: ImageLimits::default(),
             context_limit: None,
             agents: Arc::new(BTreeMap::from([(
@@ -2148,6 +2226,8 @@ mod tests {
                 custom_entry("general", Some("Be meticulous."), Some(&["read_file"])),
             )])),
             workflow_progress: None,
+            sandboxes: None,
+            sandbox_session_store: None,
             templates: Mutex::new(HashMap::new()),
         };
         let (agent, session_id) = factory.create("reviewer", None, "parent").await.unwrap();
@@ -2187,11 +2267,12 @@ mod tests {
             memory: Arc::new(gewu_storage::SqliteBackend::new(pool.clone())),
             skills: Vec::new(),
             working_directory: std::env::current_dir().unwrap(),
-            enforcement: PathEnforcement::None,
             image_limits: ImageLimits::default(),
             context_limit: None,
             agents: Arc::new(BTreeMap::new()),
             workflow_progress: None,
+            sandboxes: None,
+            sandbox_session_store: None,
             templates: Mutex::new(HashMap::new()),
         };
 
@@ -2307,11 +2388,12 @@ mod tests {
             pool,
             skills: Vec::new(),
             working_directory: std::env::current_dir().unwrap(),
-            enforcement: PathEnforcement::None,
             image_limits: ImageLimits::default(),
             context_limit: None,
             agents: Arc::new(BTreeMap::new()),
             workflow_progress: None,
+            sandboxes: None,
+            sandbox_session_store: None,
         });
 
         // A workflow agent derived from build never carries the delegation
@@ -2381,11 +2463,12 @@ mod tests {
             pool,
             skills: Vec::new(),
             working_directory: std::env::current_dir().unwrap(),
-            enforcement: PathEnforcement::None,
             image_limits: ImageLimits::default(),
             context_limit: None,
             agents: Arc::new(BTreeMap::new()),
             workflow_progress: None,
+            sandboxes: None,
+            sandbox_session_store: None,
         });
 
         let (agent, _) = factory

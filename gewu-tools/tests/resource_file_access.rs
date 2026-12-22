@@ -3,7 +3,7 @@
 use gewu_core::{
     filesystem::{FilesystemScope, PathAccess, PathGrant, PathScope},
     traits::Tool,
-    types::{PathEnforcement, ToolContext},
+    types::ToolContext,
 };
 use gewu_tools::{
     apply_patch::ApplyPatchTool,
@@ -60,37 +60,35 @@ use std::{path::Path, sync::Arc};
 
 fn context(root: &Path, data: &Path) -> ToolContext {
     std::fs::create_dir_all(root.join("inputs")).unwrap();
-    ToolContext::new("fixture", "files")
-        .with_enforcement(PathEnforcement::Strict)
-        .with_filesystem_scope(Arc::new(
-            FilesystemScope::new(vec![
-                PathGrant {
-                    source: root.into(),
-                    target: root.into(),
-                    access: PathAccess::ReadWrite,
-                    scope: PathScope::DirectoryTree,
-                },
-                PathGrant {
-                    source: root.join("resources"),
-                    target: root.join("resources"),
-                    access: PathAccess::Read,
-                    scope: PathScope::DirectoryTree,
-                },
-                PathGrant {
-                    source: root.join("inputs"),
-                    target: root.join("inputs"),
-                    access: PathAccess::Read,
-                    scope: PathScope::DirectoryTree,
-                },
-                PathGrant {
-                    source: data.into(),
-                    target: root.join("resources/genome"),
-                    access: PathAccess::Read,
-                    scope: PathScope::DirectoryTree,
-                },
-            ])
-            .unwrap(),
-        ))
+    ToolContext::new("fixture", "files").with_filesystem_scope(Arc::new(
+        FilesystemScope::new(vec![
+            PathGrant {
+                source: root.into(),
+                target: root.into(),
+                access: PathAccess::ReadWrite,
+                scope: PathScope::DirectoryTree,
+            },
+            PathGrant {
+                source: root.join("resources"),
+                target: root.join("resources"),
+                access: PathAccess::Read,
+                scope: PathScope::DirectoryTree,
+            },
+            PathGrant {
+                source: root.join("inputs"),
+                target: root.join("inputs"),
+                access: PathAccess::Read,
+                scope: PathScope::DirectoryTree,
+            },
+            PathGrant {
+                source: data.into(),
+                target: root.join("resources/genome"),
+                access: PathAccess::Read,
+                scope: PathScope::DirectoryTree,
+            },
+        ])
+        .unwrap(),
+    ))
 }
 
 #[tokio::test]

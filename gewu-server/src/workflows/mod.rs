@@ -548,7 +548,6 @@ impl WorkflowService {
             .verified_runtime(&package)?
             .with_invocation(InvocationContext {
                 working_directory: Some(root.to_path_buf()),
-                enforcement: gewu_core::types::PathEnforcement::Strict,
                 ..invocation
             });
         let instance = runtime.prepare(run_id, WorkflowState::default())?;

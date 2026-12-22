@@ -398,6 +398,7 @@ async fn live_expert_discovers_and_executes_the_pinned_template() {
         workspace: &workspace,
         session_id: "discovery-live",
         host_state: &root.join("state"),
+        session_store: None,
         configuration_digest: "discovery-live",
         runtime_roots: &roots,
         runtime_manifest: Some(&runtime),
@@ -405,6 +406,7 @@ async fn live_expert_discovers_and_executes_the_pinned_template() {
         network: false,
         requires_process: true,
         cli_tools: &tools,
+        baseline: None,
     })
     .unwrap();
     write_activation(&environment.profile_dir, &slots).unwrap();

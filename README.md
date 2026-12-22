@@ -127,6 +127,40 @@ the bound set, plus an `unavailable` list naming declared tools the profile coul
 not offer (for example `skill` when no skills are loaded). Asking the same
 session for a different set is rejected rather than silently widening it.
 
+### Filesystem sandbox
+
+A `sandbox` table confines an agent to granted directories. The session's
+workspace is always readable and writable; `read` and `write` add roots beyond
+it (relative paths resolve against the server's startup directory and must
+exist):
+
+```jsonc
+{
+  "sandbox": {"read": ["../shared"], "write": ["../shared"], "network": false},
+  "agents": {
+    "reviewer": {
+      "base": "explore", "description": "Reviews notes",
+      "sandbox": {"read": ["../shared"], "network": false}
+    }
+  }
+}
+```
+
+The top-level table is the baseline every agent inherits, including Expert chat
+environments and bound workflow environments; an agent's own `sandbox` can only
+narrow it (drop roots, turn `network` or `runtime` off), never widen it, and a
+closed baseline caps network for bound environments too. Confinement uses the
+same `FilesystemScope` and bubblewrap launcher
+the expert environments use: file tools, `glob`/`grep` and `bash` only reach
+granted roots, `runtime` (default `true`) grants read-only `/usr`, `/bin`,
+`/lib`, `/lib64` so shell commands work, and delegation, workflow and (without
+network) web tools are withheld. The configured sandbox follows sessions across
+profile and workspace switches and applies to task subagents and `@basic_agent`
+workflow nodes; `@script` nodes remain trusted host code. Session attachment
+uploads are granted read-only so uploaded files stay reachable. `bash` needs
+Linux with `/usr/bin/bwrap`; on other hosts the sandbox still confines file
+tools and `bash` refuses to run.
+
 ### Domain Experts
 
 Package domain instructions, custom skills and custom tools as a versioned

@@ -57,9 +57,8 @@ use crate::filesystem::FilesystemScope;
 use crate::middleware::TruncationService;
 use crate::traits::{LlmProvider, Memory, ProviderRequestContext, RequestLog, Tool, ToolRegistry};
 use crate::types::{
-    AgentEvent, ContentPart, ContinuationState, Message, PathEnforcement, ProcessEnvironment,
-    ProviderEvent, SessionState, StreamInterruption, StreamPhase, TokenUsage, ToolContext,
-    ToolResult,
+    AgentEvent, ContentPart, ContinuationState, Message, ProcessEnvironment, ProviderEvent,
+    SessionState, StreamInterruption, StreamPhase, TokenUsage, ToolContext, ToolResult,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -151,8 +150,6 @@ pub struct Agent {
     truncation: TruncationService,
     /// Unique session identifier.
     session_id: String,
-    /// File-path confinement level passed to tools on every [`ToolContext`].
-    enforcement: PathEnforcement,
     /// Optional request log; when set, every LLM request is recorded by the
     /// provider's `stream_response` (see [`crate::traits::RequestLog`]).
     log: Option<RequestLog>,
@@ -198,8 +195,6 @@ pub struct AgentBuilder {
     context_limit: usize,
     /// Request log for recording LLM requests (optional).
     log: Option<RequestLog>,
-    /// File-path confinement level passed to tools (defaults to none).
-    enforcement: PathEnforcement,
     /// Per-session tool state (defaults to a fresh in-memory store).
     session_state: Option<SessionState>,
     /// Session id surfaced to tools via [`ToolContext`]; defaults to a fresh
@@ -249,7 +244,6 @@ impl Default for AgentBuilder {
             memory: None,
             context_limit: 256_000,
             log: None,
-            enforcement: PathEnforcement::default(),
             session_state: None,
             session_id: None,
             working_directory: None,
@@ -292,6 +286,32 @@ impl Agent {
         // The measured prompt carried the old system prompt and tool
         // schemas; re-anchor on the next request under the new profile.
         self.last_request = None;
+    }
+
+    /// Confine this agent to `scope` and its process launcher, replacing any
+    /// previous sandbox. The launcher must belong to `scope`.
+    /// The caller must ensure the agent is idle.
+    pub fn set_filesystem_environment(
+        &mut self,
+        scope: Arc<FilesystemScope>,
+        process: Option<Arc<ProcessEnvironment>>,
+    ) -> Result<()> {
+        if let Some(environment) = &process {
+            anyhow::ensure!(
+                environment.filesystem_scope_id == scope.id(),
+                "Process environment must match the installed filesystem scope"
+            );
+        }
+        let working_directory = self
+            .working_directory
+            .clone()
+            .context("Scoped agents require an explicit working directory")?;
+        self.truncation = TruncationService::new()
+            .with_dir(working_directory.join(".gewu-truncation"))
+            .with_filesystem_scope(scope.clone());
+        self.filesystem_scope = Some(scope);
+        self.process_environment = process;
+        Ok(())
     }
 
     /// Replace the complete execution profile (prompt, tools, reminder,
@@ -852,7 +872,6 @@ impl Agent {
                         policy: &self.tool_policy,
                         session_id: &self.session_id,
                         session_state: &self.session_state,
-                        enforcement: self.enforcement,
                         abort: self.tool_abort.as_ref(),
                         truncation: &self.truncation,
                         inbox: &inbox,
@@ -1173,7 +1192,6 @@ impl Agent {
             max_turns: self.max_turns,
             context_limit: self.context_limit,
             truncation: self.truncation.clone(),
-            enforcement: self.enforcement,
             log: self.log.clone(),
             session_state: self.session_state.clone(),
             working_directory: self.working_directory.clone(),
@@ -1198,7 +1216,6 @@ pub struct AgentTemplate {
     max_turns: Option<usize>,
     context_limit: usize,
     truncation: TruncationService,
-    enforcement: PathEnforcement,
     log: Option<RequestLog>,
     session_state: SessionState,
     working_directory: Option<PathBuf>,
@@ -1277,7 +1294,6 @@ impl AgentTemplate {
             context_limit: self.context_limit,
             truncation: self.truncation,
             session_id: session_id.into(),
-            enforcement: self.enforcement,
             log: self.log,
             session_state: self.session_state,
             provider_usage: TokenUsage::default(),
@@ -1309,7 +1325,6 @@ impl ToolRegistry for Agent {
         if self.filesystem_scope.is_some() {
             context.filesystem_scope = self.filesystem_scope.clone();
             context.working_directory = self.working_directory.clone();
-            context.enforcement = self.enforcement;
             // A caller-supplied launcher cannot bypass this agent's scope.
             context.process_environment = self.process_environment.clone();
         }
@@ -1415,13 +1430,6 @@ impl AgentBuilder {
         self
     }
 
-    /// Sets the file-path confinement level handed to tools on every
-    /// [`ToolContext`]. Defaults to [`PathEnforcement::None`] (no checks).
-    pub fn with_enforcement(mut self, enforcement: PathEnforcement) -> Self {
-        self.enforcement = enforcement;
-        self
-    }
-
     /// Sets the per-session state store handed to tools on every
     /// [`ToolContext`]. Defaults to a fresh in-memory store.
     pub fn with_session_state(mut self, session_state: SessionState) -> Self {
@@ -1500,7 +1508,6 @@ impl AgentBuilder {
                 .session_id
                 .unwrap_or_else(|| Uuid::new_v4().to_string()),
             log: self.log,
-            enforcement: self.enforcement,
             provider_usage: TokenUsage::default(),
             last_request: None,
             reminder: self.reminder,

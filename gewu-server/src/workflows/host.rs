@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use gewu_core::{Agent, traits::Tool, types::PathEnforcement};
+use gewu_core::{Agent, traits::Tool};
 use gewu_graph::runtime::NodeContext;
 use gewu_tools::{
     ImageLimits, SkillInfo,
@@ -71,6 +71,7 @@ pub struct WorkflowHost {
     pub(super) experts: Option<Arc<crate::experts::ExpertCatalog>>,
     pub(super) resources: super::resources::ResourceRegistry,
     workspace_roots: Option<Arc<BTreeMap<String, PathBuf>>>,
+    sandboxes: Option<crate::sandbox::Sandboxes>,
 }
 
 impl WorkflowHost {
@@ -91,6 +92,17 @@ impl WorkflowHost {
     pub fn with_workspace_roots(mut self, roots: Arc<BTreeMap<String, PathBuf>>) -> Self {
         self.workspace_roots = Some(roots);
         self
+    }
+
+    pub fn with_sandboxes(mut self, sandboxes: crate::sandbox::Sandboxes) -> Self {
+        self.sandboxes = Some(sandboxes);
+        self
+    }
+
+    pub(super) fn baseline_sandbox(&self) -> Option<&crate::sandbox::AgentSandbox> {
+        self.sandboxes
+            .as_ref()
+            .and_then(|sandboxes| sandboxes.baseline())
     }
 
     pub(super) fn workspace_id(&self, path: &Path) -> Option<String> {
@@ -200,6 +212,7 @@ impl WorkflowHost {
             experts: None,
             resources: Default::default(),
             workspace_roots: None,
+            sandboxes: None,
         }
     }
 
@@ -228,7 +241,6 @@ impl WorkflowHost {
             working_directory: work.into(),
             additional_tools: vec![],
             skills,
-            enforcement: PathEnforcement::Strict,
             image_limits: self.image_limits,
             context_limit: Some(entry.context_limit),
             agents: self.agents.clone(),
@@ -236,13 +248,22 @@ impl WorkflowHost {
             question_broker: None,
             bash_jobs: None,
             task_host: None,
+            sandboxes: None,
+            sandbox_session_store: None,
             session_id: "",
         })?;
         let policy = registry::profile_tool_policy(base, &self.agents, &[]);
+        let sandbox = self.sandboxes.as_ref().and_then(|s| s.for_agent(base));
         Ok((
             tools
                 .into_iter()
-                .filter(|t| !FORBIDDEN.contains(&t.name()) && !policy.is_denied(t.name()))
+                .filter(|t| {
+                    !FORBIDDEN.contains(&t.name())
+                        && !policy.is_denied(t.name())
+                        && sandbox.is_none_or(|sandbox| {
+                            crate::sandbox::tool_allowed(sandbox.network, t.name())
+                        })
+                })
                 .collect(),
             prompt,
         ))
@@ -440,13 +461,16 @@ impl WorkflowHost {
                 .environments
                 .get(&binding.binding)
                 .context("Unknown bound environment")?;
+            let policy = self
+                .sandboxes
+                .as_ref()
+                .and_then(|s| s.for_agent(&params.base));
+            let network = crate::sandbox::network_allowed(policy, environment.network);
             if params.tools.is_none() {
-                resolved.retain(|name, _| {
-                    crate::tool_policy::check_scoped_tool(name, environment.network).is_ok()
-                });
+                resolved.retain(|name, _| crate::sandbox::tool_allowed(network, name));
             } else {
                 for name in resolved.keys() {
-                    crate::tool_policy::check_scoped_tool(name, environment.network)?;
+                    crate::tool_policy::check_scoped_tool(name, network)?;
                 }
             }
         }
@@ -576,12 +600,21 @@ impl WorkflowHost {
             .into_iter()
             .filter(|t| resource.tools.contains_key(t.name()))
             .collect();
-        let environment = super::environment::from_context(context)?;
-        if let Some(environment) = &environment {
-            for tool in &tools {
-                crate::tool_policy::check_scoped_tool(tool.name(), environment.network)?;
-            }
-        }
+        let policy = self
+            .sandboxes
+            .as_ref()
+            .and_then(|s| s.for_agent(&resource.base));
+        let bound_environment = super::environment::from_context(context, policy)?;
+        let (scope, process) = if let Some(environment) = bound_environment {
+            crate::sandbox::check_tools(environment.network, &tools)?;
+            (Some(environment.scope), Some(environment.process))
+        } else if let Some(sandbox) = policy {
+            crate::sandbox::check_tools(sandbox.network, &tools)?;
+            let environment = crate::sandbox::build_environment(sandbox, root, None, &[])?;
+            (Some(environment.scope), environment.process)
+        } else {
+            (None, None)
+        };
         let session = uuid::Uuid::new_v4().to_string();
         let memory = self.memory.open(&session).await?;
         gewu_storage::record_subagent_session(
@@ -601,16 +634,16 @@ impl WorkflowHost {
             .session_id(&session)
             .context_limit(entry.context_limit)
             .working_directory(root.clone())
-            .with_enforcement(PathEnforcement::Strict)
             .with_tool_policy(registry::profile_tool_policy(
                 &resource.base,
                 &self.agents,
                 &[],
             ));
-        if let Some(environment) = environment {
-            builder = builder
-                .with_filesystem_scope(environment.scope)
-                .with_process_environment(environment.process);
+        if let Some(scope) = scope {
+            builder = builder.with_filesystem_scope(scope);
+        }
+        if let Some(process) = process {
+            builder = builder.with_process_environment(process);
         }
         let agent = builder.build()?;
         Ok((agent, session))
@@ -698,6 +731,44 @@ mod tests {
             Arc::new(BTreeMap::from([("alias".into(), entry)])),
             image_limits,
         )
+    }
+
+    #[tokio::test]
+    async fn configured_sandbox_restricts_workflow_agents_and_installs_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let sandboxes = crate::sandbox::Sandboxes {
+            global: None,
+            agents: BTreeMap::from([(
+                "alias".to_string(),
+                crate::sandbox::AgentSandbox {
+                    read: Vec::new(),
+                    write: Vec::new(),
+                    network: false,
+                    runtime: false,
+                },
+            )]),
+        };
+        let host = host(pool, "build", ImageLimits::default()).with_sandboxes(sandboxes);
+        let params = serde_json::from_value(json!({"base":"alias","prompt":"Work"})).unwrap();
+        let resolved = host.resolve(&params, root.path()).unwrap();
+        assert!(resolved.tools.contains_key("read_file"));
+        assert!(resolved.tools.contains_key("bash"));
+        assert!(!resolved.tools.contains_key("webfetch"));
+        assert!(!resolved.tools.contains_key("task"));
+        let context = NodeContext {
+            work_dir: Some(root.path().into()),
+            config: json!({"environment": null}),
+            ..Default::default()
+        };
+        let (agent, _) = host.agent(&resolved, &context).await.unwrap();
+        assert!(agent.filesystem_scope().is_some());
+        assert!(
+            !agent
+                .tools()
+                .iter()
+                .any(|tool| tool.name() == "webfetch" || tool.name() == "workflow_start")
+        );
     }
 
     #[tokio::test]

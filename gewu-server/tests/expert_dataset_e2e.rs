@@ -80,6 +80,7 @@ async fn authorized_project_is_scoped_to_one_bash_invocation() {
             workspace: &workspace,
             session_id: id,
             host_state: &root.join("state"),
+            session_store: None,
             configuration_digest: "fixture",
             runtime_roots: &roots,
             runtime_manifest: Some(&runtime),
@@ -87,6 +88,7 @@ async fn authorized_project_is_scoped_to_one_bash_invocation() {
             network: false,
             requires_process: true,
             cli_tools: &BTreeMap::new(),
+            baseline: None,
         })
         .unwrap();
         let context = || {

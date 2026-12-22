@@ -137,6 +137,7 @@ async fn generic_provider_contract_resolves_without_domain_reader_knowledge() {
             workspace: &workspace,
             session_id: version,
             host_state: root.path(),
+            session_store: None,
             configuration_digest: "fixture",
             runtime_roots: &roots,
             runtime_manifest: Some(&runtime),
@@ -144,6 +145,7 @@ async fn generic_provider_contract_resolves_without_domain_reader_knowledge() {
             network: false,
             requires_process: true,
             cli_tools: &Default::default(),
+            baseline: None,
         })
         .unwrap();
         let mut ctx = ToolContext::new(version, uuid::Uuid::new_v4().to_string())

@@ -32,7 +32,6 @@ pub struct EndpointConfig {
     pub models: BTreeMap<String, ModelConfig>,
 }
 
-use gewu_core::types::PathEnforcement;
 use gewu_tools::mcp::types::McpServerConfig;
 use gewu_tools::{DEFAULT_MAX_BASE64_BYTES, DEFAULT_MAX_DIMENSION, ImageLimits};
 
@@ -56,6 +55,35 @@ pub struct AgentEntry {
     pub instructions: Option<String>,
     /// Narrows the base profile's tool set to these names.
     pub tools: Option<Vec<String>>,
+    /// Restricts this agent's filesystem access to a sandbox. Extends the
+    /// server-wide `sandbox` roots when it is set, and can only narrow
+    /// them; an agent never widens the server policy.
+    pub sandbox: Option<SandboxConfig>,
+}
+
+/// A filesystem sandbox around an agent: the workspace root stays readable and
+/// writable, and these lists grant extra roots beyond it. Relative paths are
+/// resolved against the server's startup directory and must be existing
+/// directories. The sandbox is enforced by the same `FilesystemScope` and
+/// bubblewrap launcher the expert chat environments use.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxConfig {
+    /// Extra readable roots. `None` inherits the server-wide list; `Some`
+    /// narrows it (or, without a server-wide table, sets it outright).
+    #[serde(default)]
+    pub read: Option<Vec<String>>,
+    /// Extra writable roots, narrowed the same way as `read`.
+    #[serde(default)]
+    pub write: Option<Vec<String>>,
+    /// Allow outbound network inside the sandbox (default false). An agent can
+    /// turn it off but never on.
+    #[serde(default)]
+    pub network: Option<bool>,
+    /// Grant read-only system runtime roots so shell commands can run
+    /// (default true). An agent can turn it off but never on.
+    #[serde(default)]
+    pub runtime: Option<bool>,
 }
 
 /// Image attachment limits for `read_file`, mirroring opencode's
@@ -170,12 +198,10 @@ pub struct Config {
     /// Relative paths are resolved against the server's startup directory.
     #[serde(default)]
     pub workspaces: BTreeMap<String, String>,
-    /// File-path confinement for tools and file-tree operations:
-    /// `"none"` (default) applies no checks, `"contain"` rejects paths that
-    /// escape the working directory, `"strict"` also canonicalizes and
-    /// rejects symlinks.
+    /// Filesystem sandbox scoping every agent (see [`SandboxConfig`]); agents
+    /// may narrow it with their own `sandbox`. Absent leaves tools unscoped.
     #[serde(default)]
-    pub sandbox: PathEnforcement,
+    pub sandbox: Option<SandboxConfig>,
     #[serde(rename = "mcpServers", default)]
     pub mcp_servers: std::collections::HashMap<String, McpServerConfig>,
     #[serde(default)]
@@ -659,22 +685,41 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_defaults_to_no_enforcement() {
+    fn sandbox_defaults_to_none() {
         let config: Config = serde_json::from_str("{}").unwrap();
-        assert_eq!(config.sandbox, PathEnforcement::None);
+        assert!(config.sandbox.is_none());
     }
 
     #[test]
-    fn parses_sandbox_levels() {
-        for (text, expected) in [
-            (r#""none""#, PathEnforcement::None),
-            (r#""contain""#, PathEnforcement::Contain),
-            (r#""strict""#, PathEnforcement::Strict),
-        ] {
-            let config: Config = serde_json::from_str(&format!("{{\"sandbox\": {text}}}")).unwrap();
-            assert_eq!(config.sandbox, expected, "parsing {text}");
-        }
-        assert!(serde_json::from_str::<Config>("{\"sandbox\": \"yolo\"}").is_err());
+    fn parses_scoped_sandbox_table_and_agent_narrowing() {
+        let config: Config = serde_json::from_str(
+            r#"{"sandbox":{"read":["../shared","/srv/wiki"],"write":["../shared"],"network":true,"runtime":false},
+                "agents":{"reviewer":{"base":"explore","description":"Reviews","sandbox":{"read":["/srv/wiki"],"network":false}}}}"#,
+        )
+        .unwrap();
+        let scope = config.sandbox.as_ref().expect("sandbox table");
+        assert_eq!(
+            scope.read,
+            Some(vec!["../shared".to_string(), "/srv/wiki".to_string()])
+        );
+        assert_eq!(scope.write, Some(vec!["../shared".to_string()]));
+        assert_eq!(scope.network, Some(true));
+        assert_eq!(scope.runtime, Some(false));
+        let agent = config.agents.get("reviewer").unwrap();
+        assert_eq!(
+            agent.sandbox.as_ref().unwrap().read,
+            Some(vec!["/srv/wiki".to_string()])
+        );
+        assert_eq!(agent.sandbox.as_ref().unwrap().network, Some(false));
+        assert!(agent.sandbox.as_ref().unwrap().write.is_none());
+        assert!(
+            serde_json::from_str::<Config>(r#"{"sandbox":{"read":["."],"bogus":1}}"#).is_err(),
+            "unknown sandbox keys are rejected"
+        );
+        assert!(
+            serde_json::from_str::<Config>(r#"{"sandbox":"strict"}"#).is_err(),
+            "the removed string form is rejected"
+        );
     }
 
     #[test]

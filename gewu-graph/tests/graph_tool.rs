@@ -350,7 +350,7 @@ async fn test_graph_tool_schema_generation() {
 
 #[tokio::test]
 async fn managed_graph_tool_maps_only_safe_context_and_keeps_the_input_schema() {
-    use gewu_core::types::{AgentEvent, PathEnforcement, ProgressSink};
+    use gewu_core::types::{AgentEvent, ProgressSink};
     use gewu_graph::{
         runtime::GraphRuntime,
         store::{GraphStore, memory::MemoryStore},
@@ -366,7 +366,6 @@ async fn managed_graph_tool_maps_only_safe_context_and_keeps_the_input_schema() 
             assert_eq!(context.invocation.session_id.as_deref(), Some("session"));
             assert_eq!(context.invocation.message_id.as_deref(), Some("message"));
             assert_eq!(context.invocation.working_directory, Some(expected));
-            assert_eq!(context.invocation.enforcement, PathEnforcement::Strict);
             context.progress.as_ref().unwrap().send("handler active");
             sender.send(context.instance_id).unwrap();
             partial(Some(state.count + 1), None)
@@ -389,9 +388,7 @@ async fn managed_graph_tool_maps_only_safe_context_and_keeps_the_input_schema() 
         serde_json::to_value(plain.schema()).unwrap()
     );
     let (events, mut progress) = tokio::sync::mpsc::unbounded_channel();
-    let mut context = ToolContext::new("session", "message")
-        .with_working_directory(root.path())
-        .with_enforcement(PathEnforcement::Strict);
+    let mut context = ToolContext::new("session", "message").with_working_directory(root.path());
     context
         .metadata
         .insert("private".into(), serde_json::json!("do-not-store"));

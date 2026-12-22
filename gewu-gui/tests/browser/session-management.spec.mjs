@@ -393,8 +393,8 @@ test('open views follow the session store across server and GUI restarts', async
 test('default-model titles do not override manual rename or touch transcript and draft', async ({page}) => {
   let release;
   const fixture = await startFixture({disabled:true, titleModel:null, respond(turn,res) {
-    if (turn.messages.some(m => m.role==='system' && String(m.content).startsWith('Name this conversation'))) {
-      return new Promise(resolve => { release = () => { release=undefined; reply(res,'Automatic title'); resolve(); }; });
+    if (turn.messages.some(m => m.role==='user' && JSON.stringify(m.content).includes('Generate a concise, single-line task title'))) {
+      return new Promise(resolve => { release = () => { release=undefined; reply(res,'{"title":"Automatic title"}'); resolve(); }; });
     }
     reply(res,'Normal answer');
   }});

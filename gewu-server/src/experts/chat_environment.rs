@@ -1,5 +1,6 @@
 //! Chat lifecycle adapter: workspace grants + registered runtime, no workflow
 //! attempt directory or `.workflow-agent.json`.
+use crate::sandbox;
 use anyhow::{Context, Result, ensure};
 use gewu_core::filesystem::{FilesystemScope, PathAccess, PathGrant, PathScope};
 use gewu_core::types::ProcessEnvironment;
@@ -19,10 +20,22 @@ pub struct ChatEnvironment {
     pub runtime_manifest_sha256: Option<String>,
 }
 
+/// Server-wide sandbox policy merged into a scoped chat environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxBaseline {
+    pub read: Vec<PathBuf>,
+    pub write: Vec<PathBuf>,
+    pub network: bool,
+    pub runtime: bool,
+}
+
 pub struct ChatEnvironmentRequest<'a> {
     pub workspace: &'a Path,
     pub session_id: &'a str,
     pub host_state: &'a Path,
+    /// Per-session attachment directory, granted read-only so the agent can
+    /// follow attachment paths returned by the server.
+    pub session_store: Option<&'a Path>,
     pub configuration_digest: &'a str,
     pub runtime_roots: &'a [PathBuf],
     pub runtime_manifest: Option<&'a Path>,
@@ -32,6 +45,8 @@ pub struct ChatEnvironmentRequest<'a> {
     pub network: bool,
     pub requires_process: bool,
     pub cli_tools: &'a BTreeMap<String, gewu_protocol::expert::PreparedTool>,
+    /// Server-wide sandbox policy merged into this environment.
+    pub baseline: Option<SandboxBaseline>,
 }
 
 fn bounded_read(path: &Path, max: u64) -> Result<Vec<u8>> {
@@ -99,6 +114,17 @@ fn base64_decode(data: &str) -> Result<Vec<u8>> {
 
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_chat_environment(request: ChatEnvironmentRequest<'_>) -> Result<ChatEnvironment> {
+    let baseline = request
+        .baseline
+        .as_ref()
+        .map(|baseline| crate::sandbox::AgentSandbox {
+            read: baseline.read.clone(),
+            write: baseline.write.clone(),
+            network: baseline.network,
+            runtime: baseline.runtime,
+        });
+    let network = sandbox::network_allowed(baseline.as_ref(), request.network);
+    let runtime_enabled = baseline.as_ref().is_some_and(|baseline| baseline.runtime);
     let workspace = request.workspace.canonicalize()?;
     let session_hash = gewu_protocol::expert::canonical_digest(&request.session_id.to_string())?;
     let profile_dir = request
@@ -141,9 +167,27 @@ pub fn prepare_chat_environment(request: ChatEnvironmentRequest<'_>) -> Result<C
         access: PathAccess::Read,
         scope: PathScope::DirectoryTree,
     });
+    if let Some(store) = request.session_store {
+        std::fs::create_dir_all(store)
+            .with_context(|| format!("creating session attachment store {}", store.display()))?;
+        let source = store
+            .canonicalize()
+            .with_context(|| format!("resolving session attachment store {}", store.display()))?;
+        ensure!(
+            source.is_dir(),
+            "session attachment store is not a directory: {}",
+            source.display()
+        );
+        grants.push(PathGrant {
+            source: source.clone(),
+            target: source,
+            access: PathAccess::Read,
+            scope: PathScope::DirectoryTree,
+        });
+    }
 
     let mut runtime_manifest_sha256 = None;
-    let process = match request.runtime_manifest {
+    let process_supported = match request.runtime_manifest {
         Some(runtime_manifest_path) => {
             ensure!(
                 !request.runtime_roots.is_empty(),
@@ -182,7 +226,7 @@ pub fn prepare_chat_environment(request: ChatEnvironmentRequest<'_>) -> Result<C
                     },
                 });
             }
-            Some(())
+            true
         }
         None => {
             ensure!(
@@ -190,15 +234,15 @@ pub fn prepare_chat_environment(request: ChatEnvironmentRequest<'_>) -> Result<C
                 "ENVIRONMENT_REQUIRED: a runtime digest was supplied without a manifest"
             );
             ensure!(
-                !request.requires_process,
+                !request.requires_process || runtime_enabled,
                 "ENVIRONMENT_REQUIRED: this profile uses process tools but the workspace has no registered chat runtime"
             );
-            None
+            runtime_enabled
         }
     };
 
     // A scoped process launcher always needs /bin/bash available read-only.
-    if process.is_some() {
+    if process_supported {
         grants.push(PathGrant {
             source: PathBuf::from("/bin/bash"),
             target: PathBuf::from("/bin/bash"),
@@ -206,14 +250,7 @@ pub fn prepare_chat_environment(request: ChatEnvironmentRequest<'_>) -> Result<C
             scope: PathScope::File,
         });
     }
-    grants.sort_by(|a, b| {
-        a.target
-            .components()
-            .count()
-            .cmp(&b.target.components().count())
-            .then(a.target.cmp(&b.target))
-    });
-    grants.dedup_by(|a, b| a.target == b.target);
+    sandbox::merge_baseline_grants(&mut grants, baseline.as_ref())?;
     let scope = Arc::new(FilesystemScope::new(grants.clone())?);
     super::cli::verify_chat_cli(
         request.cli_tools,
@@ -224,16 +261,26 @@ pub fn prepare_chat_environment(request: ChatEnvironmentRequest<'_>) -> Result<C
         &profile_dir.join("expert-tools.json"),
         &super::cli::cli_contract(request.cli_tools)?,
     )?;
-    let process = process
-        .map(|_| {
-            let variables = BTreeMap::from([
-                ("HOME".into(), "/tmp".into()),
-                ("TMPDIR".into(), "/tmp".into()),
-                ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
-            ]);
-            gewu_tools::process::scoped_environment(&scope, request.network, variables)
-        })
-        .transpose()?;
+    let process = if process_supported
+        && (request.runtime_manifest.is_some()
+            || (cfg!(target_os = "linux") && Path::new("/usr/bin/bwrap").is_file()))
+    {
+        let variables = BTreeMap::from([
+            ("HOME".into(), "/tmp".into()),
+            ("TMPDIR".into(), "/tmp".into()),
+            ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
+        ]);
+        Some(gewu_tools::process::scoped_environment(
+            &scope, network, variables,
+        )?)
+    } else {
+        if process_supported {
+            tracing::warn!(
+                "chat environment built without a process launcher: bash is unavailable until bubblewrap is present on Linux"
+            );
+        }
+        None
+    };
 
     Ok(ChatEnvironment {
         workspace,
@@ -243,4 +290,124 @@ pub fn prepare_chat_environment(request: ChatEnvironmentRequest<'_>) -> Result<C
         process,
         runtime_manifest_sha256,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn directories(names: &[&str]) -> (tempfile::TempDir, Vec<PathBuf>) {
+        let root = tempfile::tempdir().unwrap();
+        let paths = names
+            .iter()
+            .map(|name| {
+                let path = root.path().join(name);
+                std::fs::create_dir(&path).unwrap();
+                path
+            })
+            .collect();
+        (root, paths)
+    }
+
+    #[test]
+    fn baseline_roots_and_network_apply_to_a_registered_chat_runtime() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let (root, paths) = directories(&["workspace", "read", "write"]);
+        let (workspace, read_root, write_root) = (&paths[0], &paths[1], &paths[2]);
+        std::fs::write(read_root.join("shared.txt"), "shared").unwrap();
+        let runtime_manifest = root.path().join("runtime.json");
+        std::fs::write(&runtime_manifest, "{}").unwrap();
+        let roots = vec![PathBuf::from("/usr")];
+        let environment = prepare_chat_environment(ChatEnvironmentRequest {
+            workspace,
+            session_id: "baseline-session",
+            host_state: root.path(),
+            session_store: None,
+            configuration_digest: "baseline",
+            runtime_roots: &roots,
+            runtime_manifest: Some(&runtime_manifest),
+            runtime_manifest_sha256: None,
+            network: true,
+            requires_process: true,
+            cli_tools: &BTreeMap::new(),
+            baseline: Some(SandboxBaseline {
+                read: vec![read_root.canonicalize().unwrap()],
+                write: vec![write_root.canonicalize().unwrap()],
+                network: false,
+                runtime: false,
+            }),
+        })
+        .unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let shared = read_root.canonicalize().unwrap().join("shared.txt");
+        assert!(
+            environment
+                .scope
+                .resolve(&workspace, &shared, PathAccess::Read)
+                .is_ok(),
+            "baseline read root is readable"
+        );
+        assert!(
+            environment
+                .scope
+                .resolve(&workspace, &shared, PathAccess::ReadWrite)
+                .is_err(),
+            "baseline read root stays read-only"
+        );
+        let written = write_root.canonicalize().unwrap().join("out.txt");
+        assert!(
+            environment
+                .scope
+                .resolve(&workspace, &written, PathAccess::ReadWrite)
+                .is_ok(),
+            "baseline write root is writable"
+        );
+        let process = environment
+            .process
+            .expect("runtime manifest builds a launcher");
+        assert!(
+            process.args.iter().any(|arg| arg == "--unshare-net"),
+            "a closed baseline must cap the environment network"
+        );
+    }
+
+    #[test]
+    fn baseline_runtime_enables_process_tools_without_a_registered_runtime() {
+        let (root, paths) = directories(&["workspace"]);
+        let workspace = &paths[0];
+        let environment = prepare_chat_environment(ChatEnvironmentRequest {
+            workspace,
+            session_id: "baseline-runtime",
+            host_state: root.path(),
+            session_store: None,
+            configuration_digest: "baseline-runtime",
+            runtime_roots: &[],
+            runtime_manifest: None,
+            runtime_manifest_sha256: None,
+            network: true,
+            requires_process: true,
+            cli_tools: &BTreeMap::new(),
+            baseline: Some(SandboxBaseline {
+                read: vec![],
+                write: vec![],
+                network: false,
+                runtime: true,
+            }),
+        })
+        .expect("the runtime baseline grants the launcher roots");
+        if Path::new("/usr").is_dir() {
+            assert!(
+                environment
+                    .grants
+                    .iter()
+                    .any(|grant| grant.target == Path::new("/usr")),
+                "runtime baseline grants /usr"
+            );
+        }
+        if let Some(process) = environment.process {
+            assert!(process.args.iter().any(|arg| arg == "--unshare-net"));
+        }
+    }
 }

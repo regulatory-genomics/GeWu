@@ -202,7 +202,7 @@ async fn generic_alias_search_results_feed_reads_without_exposing_backing_paths(
 }
 
 #[tokio::test]
-async fn readonly_file_children_and_patch_moves_cannot_be_overridden_by_legacy_none() {
+async fn readonly_file_children_and_patch_moves_respect_the_scope() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("keep.txt"), "keep\n").unwrap();
     std::fs::write(root.path().join("change.txt"), "old\n").unwrap();

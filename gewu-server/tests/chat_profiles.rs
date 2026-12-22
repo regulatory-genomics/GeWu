@@ -182,6 +182,7 @@ fn chat_runtime_roots_are_mounted_at_their_configured_paths() {
             workspace: &workspace,
             session_id: "runtime-paths",
             host_state: &state,
+            session_store: None,
             configuration_digest: "digest",
             runtime_roots: &roots,
             runtime_manifest: Some(&manifest),
@@ -189,6 +190,7 @@ fn chat_runtime_roots_are_mounted_at_their_configured_paths() {
             network: false,
             requires_process: true,
             cli_tools: &BTreeMap::new(),
+            baseline: None,
         },
     )
     .unwrap();

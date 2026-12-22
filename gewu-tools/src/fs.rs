@@ -6,13 +6,10 @@
 //!
 //! # Security
 //!
-//! File paths are resolved according to the
-//! [`PathEnforcement`](gewu_core::types::PathEnforcement) level carried
-//! on the [`ToolContext`]. The level is server configuration (config key
-//! `sandbox`) and defaults to `None`: paths are used as provided with no
-//! containment checks. `Contain` rejects paths escaping the working directory
-//! via [`resolve_safe_path`](crate::fs_utils::resolve_safe_path), and
-//! `Strict` additionally canonicalizes and rejects symlinks.
+//! File paths are resolved according to the filesystem scope carried on the
+//! [`ToolContext`] when one is present: only granted roots are reachable and
+//! writes require a writable grant. Unscoped tools resolve paths against the
+//! working directory without containment checks.
 //!
 //! # Available Tools
 //!
@@ -719,17 +716,8 @@ impl Tool for GlobTool {
                 input.hidden,
                 input.limit,
             );
-            let workdir = working_directory.to_path_buf();
-            let contain = ctx.enforcement != gewu_core::types::PathEnforcement::None;
             tokio::task::spawn_blocking(move || {
-                let mut matches = glob_with_gitignore(&search_dir, &pattern, hidden, limit)?;
-                if contain {
-                    // The walker follows symlinks, so drop entries that
-                    // resolve (lexically) outside the working directory.
-                    matches.entries.retain(|(path, _)| {
-                        crate::fs_utils::normalize_path(path).starts_with(&workdir)
-                    });
-                }
+                let matches = glob_with_gitignore(&search_dir, &pattern, hidden, limit)?;
                 Ok::<_, anyhow::Error>(matches)
             })
             .await
@@ -862,7 +850,6 @@ mod tests {
         );
     }
     use anyhow::Result;
-    use gewu_core::types::PathEnforcement;
     use tempfile::tempdir;
     use tokio::fs;
 
@@ -1221,7 +1208,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_file_without_enforcement_reads_outside_root() -> Result<()> {
+    async fn read_file_unscoped_reads_outside_root() -> Result<()> {
         let root = tempdir()?;
         let outside = tempdir()?;
         let file_path = outside.path().join("outside.txt");
@@ -1231,7 +1218,7 @@ mod tests {
             working_directory: root.path().to_path_buf(),
             image_limits: ImageLimits::default(),
         };
-        let ctx = ToolContext::new("test", "msg").with_enforcement(PathEnforcement::None);
+        let ctx = ToolContext::new("test", "msg");
         let result = tool
             .execute(
                 serde_json::json!({ "file_path": file_path.to_str().unwrap() }),
@@ -1244,17 +1231,6 @@ mod tests {
             "{}",
             result.output
         );
-
-        // With containment on, the same request is rejected.
-        let ctx = ToolContext::new("test", "msg").with_enforcement(PathEnforcement::Contain);
-        let result = tool
-            .execute(
-                serde_json::json!({ "file_path": file_path.to_str().unwrap() }),
-                &ctx,
-            )
-            .await;
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("outside of working directory"), "{error}");
         Ok(())
     }
 }

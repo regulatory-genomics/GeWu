@@ -487,6 +487,7 @@ impl ServerState {
             root.is_dir(),
             "task_workspace_unavailable: original workspace no longer exists"
         );
+        let session_store = self.bootstrap.attachment_store.join(task_id);
         let (agent, _) = registry::create_hosted_task(
             registry::ProfileInputs {
                 model_catalog: Some(registry::ModelCatalog {
@@ -497,10 +498,9 @@ impl ServerState {
                 provider: parent.provider.clone(),
                 pool: pool.clone(),
                 memory: self.bootstrap.backend.clone(),
-                working_directory: root,
+                working_directory: root.clone(),
                 additional_tools: vec![],
                 skills: self.bootstrap.skills.clone(),
-                enforcement: self.bootstrap.enforcement,
                 image_limits: self.bootstrap.image_limits,
                 context_limit: Some(parent.context_limit),
                 agents: self.bootstrap.agents.clone(),
@@ -508,6 +508,8 @@ impl ServerState {
                 question_broker: None,
                 bash_jobs: Some(self.bash_jobs.clone()),
                 task_host: None,
+                sandboxes: Some(&self.bootstrap.sandboxes),
+                sandbox_session_store: Some(session_store.as_path()),
                 session_id: task_id,
             },
             task_id.into(),
@@ -515,6 +517,14 @@ impl ServerState {
         )
         .await?;
         let tools = agent.list_tools();
+        let mut tools_unavailable = parent.tools_unavailable.clone();
+        if let Some(sandbox) = self.bootstrap.sandboxes.for_agent(&child.profile) {
+            for name in crate::sandbox::withheld_tool_names(sandbox.network, agent.tools()) {
+                if !tools_unavailable.contains(&name) {
+                    tools_unavailable.push(name);
+                }
+            }
+        }
         let mut inbox = SessionInbox::default();
         inbox.child = Some(child.clone());
         let session = ConnectionSession {
@@ -526,7 +536,7 @@ impl ServerState {
             reasoning_effort: parent.reasoning_effort.clone(),
             context_limit: parent.context_limit,
             tools,
-            tools_unavailable: parent.tools_unavailable.clone(),
+            tools_unavailable,
             profile_error: None,
             workspace: parent.workspace.clone(),
             inbox: Arc::new(inbox),

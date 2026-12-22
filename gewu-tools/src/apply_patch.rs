@@ -1,11 +1,8 @@
-use crate::fs_utils::{
-    canonicalize_root, into_tool_error, resolve_read_path, resolve_safe_existing_path,
-    resolve_safe_write_path, resolve_write_path,
-};
+use crate::fs_utils::{canonicalize_root, into_tool_error, resolve_unchecked};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use gewu_core::traits::Tool;
-use gewu_core::types::{PathEnforcement, ToolContext, ToolResult};
+use gewu_core::types::{ToolContext, ToolResult};
 use schemars::schema::RootSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -208,7 +205,7 @@ impl Tool for ApplyPatchTool {
         let mut operations = parse_patch(&args.patch_text).map_err(into_tool_error)?;
         let working_directory = ctx.active_working_directory(&self.working_directory);
         let mut options = CommitOptions::default();
-        let mut context = ctx.clone();
+        let context = ctx.clone();
         let mut labels = std::collections::HashMap::new();
         let root = if let Some(scope) = &ctx.filesystem_scope {
             let mut pinned = std::collections::HashMap::new();
@@ -247,7 +244,6 @@ impl Tool for ApplyPatchTool {
                 }
             }
             options.anchors = pinned.into_values().collect();
-            context.enforcement = PathEnforcement::None;
             working_directory.to_path_buf()
         } else {
             canonicalize_root(working_directory)
@@ -267,7 +263,7 @@ impl Tool for ApplyPatchTool {
                 }
             }
         }
-        let mut changes = build_plan(&root, operations, context.enforcement)
+        let mut changes = build_plan(&root, operations)
             .await
             .map_err(into_tool_error)?;
         for change in &mut changes {
@@ -282,7 +278,7 @@ impl Tool for ApplyPatchTool {
         }
         let (output, metadata) = describe_changes(&changes);
 
-        run_commit_task(root, changes, context, options)
+        run_commit_task(changes, context, options)
             .await
             .map_err(into_tool_error)?;
 
@@ -293,7 +289,6 @@ impl Tool for ApplyPatchTool {
 }
 
 async fn run_commit_task(
-    root: PathBuf,
     mut changes: Vec<PlannedChange>,
     ctx: ToolContext,
     options: CommitOptions,
@@ -301,7 +296,7 @@ async fn run_commit_task(
     #[cfg(test)]
     let completed = options.completed.clone();
     tokio::spawn(async move {
-        let result = commit_changes(&root, &mut changes, &ctx, options).await;
+        let result = commit_changes(&mut changes, &ctx, options).await;
         #[cfg(test)]
         if let Some(completed) = completed {
             completed.notify_one();
@@ -625,11 +620,7 @@ fn is_file_header(line: &str) -> bool {
         || line == "*** End Patch"
 }
 
-async fn build_plan(
-    root: &Path,
-    operations: Vec<PatchOperation>,
-    enforcement: PathEnforcement,
-) -> Result<Vec<PlannedChange>> {
+async fn build_plan(root: &Path, operations: Vec<PatchOperation>) -> Result<Vec<PlannedChange>> {
     let mut sources = HashSet::new();
     let mut destinations = HashSet::new();
     let mut changes = Vec::with_capacity(operations.len());
@@ -638,7 +629,7 @@ async fn build_plan(
     for operation in operations {
         match operation {
             PatchOperation::Add { path, lines } => {
-                let destination = resolve_write_path(root, &path, enforcement).await?;
+                let destination = resolve_unchecked(root, &path);
                 anyhow::ensure!(
                     destinations.insert(destination.clone()),
                     "Duplicate patch destination: {path}"
@@ -673,7 +664,7 @@ async fn build_plan(
                 )?;
             }
             PatchOperation::Delete { path } => {
-                let source = resolve_read_path(root, &path, enforcement).await?;
+                let source = resolve_unchecked(root, &path);
                 anyhow::ensure!(
                     sources.insert(source.clone()),
                     "Duplicate patch source: {path}"
@@ -701,7 +692,7 @@ async fn build_plan(
                 move_to,
                 chunks,
             } => {
-                let source = resolve_read_path(root, &path, enforcement).await?;
+                let source = resolve_unchecked(root, &path);
                 anyhow::ensure!(
                     sources.insert(source.clone()),
                     "Duplicate patch source: {path}"
@@ -711,7 +702,7 @@ async fn build_plan(
                 let after = apply_chunks(&text, &chunks, &path)?.into_bytes();
 
                 let (kind, destination, destination_label) = if let Some(move_to) = move_to {
-                    let destination = resolve_write_path(root, &move_to, enforcement).await?;
+                    let destination = resolve_unchecked(root, &move_to);
                     anyhow::ensure!(
                         destination != source,
                         "Move destination must differ from source: {path}"
@@ -1386,18 +1377,17 @@ fn describe_changes(
 }
 
 async fn commit_changes(
-    root: &Path,
     changes: &mut [PlannedChange],
     ctx: &ToolContext,
     _options: CommitOptions,
 ) -> Result<()> {
     let _anchors = &_options.anchors;
     anyhow::ensure!(!ctx.is_aborted(), "Patch execution was aborted");
-    validate_current_state(root, changes, ctx.enforcement).await?;
+    validate_current_state(changes).await?;
     anyhow::ensure!(!ctx.is_aborted(), "Patch execution was aborted");
 
     let mut created_dirs = Vec::new();
-    if let Err(error) = stage_changes(root, changes, &mut created_dirs, ctx.enforcement).await {
+    if let Err(error) = stage_changes(changes, &mut created_dirs).await {
         cleanup_staged(changes).await;
         cleanup_directories(&created_dirs).await;
         return Err(error);
@@ -1412,7 +1402,7 @@ async fn commit_changes(
     for (index, change) in changes.iter_mut().enumerate() {
         let result = async {
             anyhow::ensure!(!ctx.is_aborted(), "Patch execution was aborted");
-            validate_change_current(root, change, ctx.enforcement).await?;
+            validate_change_current(change).await?;
             anyhow::ensure!(!ctx.is_aborted(), "Patch execution was aborted");
             #[cfg(test)]
             if _options.fail_after == Some(index) {
@@ -1455,31 +1445,16 @@ async fn commit_changes(
     Ok(())
 }
 
-async fn validate_current_state(
-    root: &Path,
-    changes: &[PlannedChange],
-    enforcement: PathEnforcement,
-) -> Result<()> {
+async fn validate_current_state(changes: &[PlannedChange]) -> Result<()> {
     for change in changes {
-        validate_change_current(root, change, enforcement).await?;
+        validate_change_current(change).await?;
     }
     Ok(())
 }
 
-async fn validate_change_current(
-    root: &Path,
-    change: &PlannedChange,
-    enforcement: PathEnforcement,
-) -> Result<()> {
+async fn validate_change_current(change: &PlannedChange) -> Result<()> {
     if let Some(source) = &change.source {
         let label = change.source_label.as_deref().unwrap_or("source");
-        if enforcement != PathEnforcement::None {
-            let resolved = resolve_safe_existing_path(root, source).await?;
-            anyhow::ensure!(
-                &resolved == source,
-                "Patch source changed location: {label}"
-            );
-        }
         let (metadata, current) = read_source_snapshot(source, label).await?;
         if let Some(expected) = &change.source_identity {
             anyhow::ensure!(
@@ -1496,13 +1471,6 @@ async fn validate_change_current(
     if matches!(change.kind, ChangeKind::Add | ChangeKind::Move) {
         let destination = change.destination.as_ref().expect("destination");
         let label = change.destination_label.as_deref().unwrap_or("destination");
-        if enforcement != PathEnforcement::None {
-            let resolved = resolve_safe_write_path(root, destination).await?;
-            anyhow::ensure!(
-                &resolved == destination,
-                "Patch destination changed location: {label}"
-            );
-        }
         anyhow::ensure!(
             path_is_missing(destination).await?,
             "Patch destination was created after validation: {label}"
@@ -1512,10 +1480,8 @@ async fn validate_change_current(
 }
 
 async fn stage_changes(
-    root: &Path,
     changes: &mut [PlannedChange],
     created_dirs: &mut Vec<PathBuf>,
-    enforcement: PathEnforcement,
 ) -> Result<()> {
     for change in changes {
         if !matches!(
@@ -1525,10 +1491,7 @@ async fn stage_changes(
             continue;
         }
         let destination = change.destination.as_ref().expect("destination");
-        create_parent_directories(root, destination, created_dirs, enforcement).await?;
-        if enforcement != PathEnforcement::None {
-            resolve_safe_write_path(root, destination).await?;
-        }
+        create_parent_directories(destination, created_dirs).await?;
         let staged = create_temp_file(
             destination,
             "stage",
@@ -1541,12 +1504,7 @@ async fn stage_changes(
     Ok(())
 }
 
-async fn create_parent_directories(
-    root: &Path,
-    path: &Path,
-    created: &mut Vec<PathBuf>,
-    enforcement: PathEnforcement,
-) -> Result<()> {
+async fn create_parent_directories(path: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
     let mut missing = Vec::new();
     let mut parent = path.parent();
     while let Some(directory) = parent {
@@ -1558,9 +1516,6 @@ async fn create_parent_directories(
     }
 
     for directory in missing.into_iter().rev() {
-        if enforcement != PathEnforcement::None {
-            resolve_safe_write_path(root, &directory).await?;
-        }
         match fs::create_dir(&directory).await {
             Ok(()) => created.push(directory),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -1923,20 +1878,12 @@ mod tests {
         root: &Path,
         patch: &str,
     ) -> Result<ToolResult, Box<dyn Error + Send + Sync>> {
-        run_patch_with(root, patch, PathEnforcement::Strict).await
-    }
-
-    async fn run_patch_with(
-        root: &Path,
-        patch: &str,
-        enforcement: PathEnforcement,
-    ) -> Result<ToolResult, Box<dyn Error + Send + Sync>> {
         ApplyPatchTool {
             working_directory: root.to_path_buf(),
         }
         .execute(
             json!({ "patch": patch }),
-            &ToolContext::new("test", "message").with_enforcement(enforcement),
+            &ToolContext::new("test", "message"),
         )
         .await
     }
@@ -1963,15 +1910,10 @@ mod tests {
             "*** Begin Patch\n*** Update File: {}\n@@\n-before\n+after\n*** End Patch",
             anchor.path().display()
         );
-        let changes = build_plan(
-            root.path(),
-            parse_patch(&patch).unwrap(),
-            PathEnforcement::None,
-        )
-        .await
-        .unwrap();
+        let changes = build_plan(root.path(), parse_patch(&patch).unwrap())
+            .await
+            .unwrap();
         let error = run_commit_task(
-            root.path().into(),
             changes,
             ToolContext::new("scope", "rollback").with_filesystem_scope(scope),
             CommitOptions {
@@ -2503,12 +2445,9 @@ mod tests {
             "*** Begin Patch\n*** Update File: first.txt\n@@\n-first\n+changed first\n*** Update File: second.txt\n@@\n-second\n+changed second\n*** End Patch",
         )
         .unwrap();
-        let mut changes = build_plan(&root, operations, PathEnforcement::Strict)
-            .await
-            .unwrap();
+        let mut changes = build_plan(&root, operations).await.unwrap();
 
         let error = commit_changes(
-            &root,
             &mut changes,
             &ToolContext::new("test", "message"),
             CommitOptions {
@@ -2553,14 +2492,12 @@ mod tests {
                     "*** Begin Patch\n*** Update File: file.txt\n@@\n-before\n+after\n*** End Patch",
                 )
                 .unwrap(),
-                PathEnforcement::Strict,
             )
             .await
             .unwrap();
 
             assert!(
                 commit_changes(
-                    &root,
                     &mut changes,
                     &ToolContext::new("test", "message"),
                     CommitOptions {
@@ -2594,13 +2531,11 @@ mod tests {
                 &root,
                 parse_patch("*** Begin Patch\n*** Add File: file.txt\n+added\n*** End Patch")
                     .unwrap(),
-                PathEnforcement::Strict,
             )
             .await
             .unwrap();
             assert!(
                 commit_changes(
-                    &root,
                     &mut changes,
                     &ToolContext::new("test", "message"),
                     CommitOptions {
@@ -2623,13 +2558,11 @@ mod tests {
         let mut changes = build_plan(
             &root,
             parse_patch("*** Begin Patch\n*** Delete File: delete.txt\n*** End Patch").unwrap(),
-            PathEnforcement::Strict,
         )
         .await
         .unwrap();
         assert!(
             commit_changes(
-                &root,
                 &mut changes,
                 &ToolContext::new("test", "message"),
                 CommitOptions {
@@ -2668,13 +2601,11 @@ mod tests {
                     "*** Begin Patch\n*** Update File: source.txt\n*** Move to: moved.txt\n*** End Patch",
                 )
                 .unwrap(),
-                PathEnforcement::Strict,
             )
             .await
             .unwrap();
             assert!(
                 commit_changes(
-                    &root,
                     &mut changes,
                     &ToolContext::new("test", "message"),
                     CommitOptions {
@@ -2716,7 +2647,6 @@ mod tests {
                 "*** Begin Patch\n*** Update File: first.txt\n@@\n-first\n+changed first\n*** Update File: second.txt\n@@\n-second\n+changed second\n*** End Patch",
             )
             .unwrap(),
-            PathEnforcement::Strict,
         )
         .await
         .unwrap();
@@ -2724,7 +2654,6 @@ mod tests {
         let resume = std::sync::Arc::new(tokio::sync::Notify::new());
         let completed = std::sync::Arc::new(tokio::sync::Notify::new());
         let outer = tokio::spawn(run_commit_task(
-            root,
             changes,
             ToolContext::new("test", "message"),
             CommitOptions {
@@ -2779,7 +2708,6 @@ mod tests {
                 "*** Begin Patch\n*** Update File: first.txt\n@@\n-first\n+changed first\n*** Update File: second.txt\n@@\n-second\n+changed second\n*** End Patch",
             )
             .unwrap(),
-            PathEnforcement::Strict,
         )
         .await
         .unwrap();
@@ -2787,7 +2715,6 @@ mod tests {
         let resume = std::sync::Arc::new(tokio::sync::Notify::new());
         let ctx = ToolContext::new("test", "message");
         let outer = tokio::spawn(run_commit_task(
-            root,
             changes,
             ctx.clone(),
             CommitOptions {
@@ -2860,12 +2787,9 @@ mod tests {
             "*** Begin Patch\n*** Add File: nested/new.txt\n+created\n*** Update File: existing.txt\n@@\n-before\n+after\n*** End Patch",
         )
         .unwrap();
-        let mut changes = build_plan(&root, operations, PathEnforcement::Strict)
-            .await
-            .unwrap();
+        let mut changes = build_plan(&root, operations).await.unwrap();
 
         commit_changes(
-            &root,
             &mut changes,
             &ToolContext::new("test", "message"),
             CommitOptions {
@@ -2897,15 +2821,12 @@ mod tests {
             "*** Begin Patch\n*** Update File: file.txt\n@@\n-before\n+after\n*** End Patch",
         )
         .unwrap();
-        let mut changes = build_plan(&root, operations, PathEnforcement::Strict)
-            .await
-            .unwrap();
+        let mut changes = build_plan(&root, operations).await.unwrap();
         fs::write(dir.path().join("file.txt"), "external change\n")
             .await
             .unwrap();
 
         let error = commit_changes(
-            &root,
             &mut changes,
             &ToolContext::new("test", "message"),
             CommitOptions::default(),
@@ -3026,7 +2947,6 @@ mod tests {
                 "*** Begin Patch\n*** Update File: planned.txt\n@@\n-before\n+after\n*** End Patch",
             )
             .unwrap(),
-            PathEnforcement::Strict,
         )
         .await
         .unwrap();
@@ -3035,7 +2955,6 @@ mod tests {
             .unwrap();
 
         let error = commit_changes(
-            &root,
             &mut changes,
             &ToolContext::new("test", "message"),
             CommitOptions::default(),
@@ -3098,16 +3017,31 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn rejects_symlink_escape() {
+    async fn scoped_patch_rejects_symlink_escape() {
+        use gewu_core::filesystem::{FilesystemScope, PathAccess, PathGrant, PathScope};
         use std::os::unix::fs::symlink;
 
         let root = tempdir().unwrap();
         let outside = tempdir().unwrap();
         symlink(outside.path(), root.path().join("escape")).unwrap();
+        let scope = std::sync::Arc::new(
+            FilesystemScope::new(vec![PathGrant {
+                source: root.path().into(),
+                target: root.path().into(),
+                access: PathAccess::ReadWrite,
+                scope: PathScope::DirectoryTree,
+            }])
+            .unwrap(),
+        );
 
-        let result = run_patch(
-            root.path(),
-            "*** Begin Patch\n*** Add File: escape/outside.txt\n+bad\n*** End Patch",
+        let result = ApplyPatchTool {
+            working_directory: root.path().to_path_buf(),
+        }
+        .execute(
+            json!({"patch": "*** Begin Patch\n*** Add File: escape/outside.txt\n+bad\n*** End Patch"}),
+            &ToolContext::new("test", "scope")
+                .with_working_directory(root.path())
+                .with_filesystem_scope(scope),
         )
         .await;
 
@@ -3126,14 +3060,12 @@ mod tests {
             "*** Begin Patch\n*** Update File: file.txt\n@@\n-before\n+after\n*** End Patch",
         )
         .unwrap();
-        let mut changes = build_plan(&root, operations, PathEnforcement::Strict)
-            .await
-            .unwrap();
+        let mut changes = build_plan(&root, operations).await.unwrap();
         let ctx = ToolContext::new("test", "message");
         ctx.abort();
 
         assert!(
-            commit_changes(&root, &mut changes, &ctx, CommitOptions::default())
+            commit_changes(&mut changes, &ctx, CommitOptions::default())
                 .await
                 .is_err()
         );
@@ -3375,14 +3307,11 @@ mod tests {
             "*** Begin Patch\n*** Update File: file.txt\n@@\n-same\n+changed\n*** End Patch",
         )
         .unwrap();
-        let mut changes = build_plan(&root, operations, PathEnforcement::Strict)
-            .await
-            .unwrap();
+        let mut changes = build_plan(&root, operations).await.unwrap();
         fs::rename(&path, &original).await.unwrap();
         fs::write(&path, "same\n").await.unwrap();
 
         let error = commit_changes(
-            &root,
             &mut changes,
             &ToolContext::new("test", "message"),
             CommitOptions::default(),
@@ -3402,16 +3331,13 @@ mod tests {
         let root = canonicalize_root(dir.path()).await.unwrap();
         let operations =
             parse_patch("*** Begin Patch\n*** Add File: new.txt\n+planned\n*** End Patch").unwrap();
-        let mut changes = build_plan(&root, operations, PathEnforcement::Strict)
-            .await
-            .unwrap();
+        let mut changes = build_plan(&root, operations).await.unwrap();
         fs::write(dir.path().join("new.txt"), "external\n")
             .await
             .unwrap();
 
         assert!(
             commit_changes(
-                &root,
                 &mut changes,
                 &ToolContext::new("test", "message"),
                 CommitOptions::default(),
@@ -3475,19 +3401,10 @@ mod tests {
             "*** Begin Patch\n*** Update File: private.txt\n@@\n-before\n+after\n*** End Patch",
         )
         .unwrap();
-        let mut changes = build_plan(&root, operations, PathEnforcement::Strict)
-            .await
-            .unwrap();
+        let mut changes = build_plan(&root, operations).await.unwrap();
         let mut directories = Vec::new();
 
-        stage_changes(
-            &root,
-            &mut changes,
-            &mut directories,
-            PathEnforcement::Strict,
-        )
-        .await
-        .unwrap();
+        stage_changes(&mut changes, &mut directories).await.unwrap();
         let staged = changes[0].staged.as_ref().unwrap();
         let mode = fs::metadata(staged).await.unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);

@@ -73,7 +73,7 @@ async fn ask(input: &mpsc::Sender<String>, output: &mut mpsc::Receiver<String>, 
 
 #[tokio::test]
 async fn manual_rename_fences_a_pending_title_without_changing_history_or_activity() {
-    let title = RecordingLlm::gated();
+    let title = RecordingLlm::gated_title();
     let state = titled_state(TestLlm::plain(), &title);
     let (id, input, mut output, connection) = connect(&state, None).await;
     ask(&input, &mut output, "first prompt").await;
@@ -242,7 +242,7 @@ async fn a_delayed_title_job_cannot_claim_a_recreated_session() {
 
 #[tokio::test]
 async fn a_late_title_follows_the_current_turn_and_replays_without_another_model_call() {
-    let title = RecordingLlm::gated();
+    let title = RecordingLlm::gated_title();
     let state = titled_state(TestLlm::plain(), &title);
     let (id, input, mut output, connection) = connect(&state, None).await;
     let (_, watch_input, mut watch, watch_connection) = connect(&state, Some(&id)).await;
@@ -262,7 +262,10 @@ async fn a_late_title_follows_the_current_turn_and_replays_without_another_model
         state.turns.lock().await[&id].lock().await.updated_at_ms,
         activity
     );
-    assert_eq!(title.requests(), vec![vec!["first raw prompt".to_string()]]);
+    assert_eq!(
+        title.requests(),
+        vec![vec![crate::session_title::title_prompt("first raw prompt")]]
+    );
     let (_, replay_input, mut replay, replay_connection) = connect(&state, Some(&id)).await;
     assert_eq!(until(&mut replay, "session_title").await["title"], "ok");
     assert_eq!(title.requests().len(), 1);
@@ -309,7 +312,7 @@ impl gewu_core::traits::LlmProvider for FailedTurn {
 
 #[tokio::test]
 async fn a_terminal_error_is_not_mistaken_for_successful_worker_join() {
-    let title = RecordingLlm::gated();
+    let title = RecordingLlm::gated_title();
     let state = titled_state(Arc::new(FailedTurn), &title);
     let (_, input, mut output, connection) = connect(&state, None).await;
     input
@@ -325,7 +328,7 @@ async fn a_terminal_error_is_not_mistaken_for_successful_worker_join() {
 
 #[tokio::test]
 async fn a_user_stop_does_not_request_a_title() {
-    let title = RecordingLlm::gated();
+    let title = RecordingLlm::gated_title();
     let primary = RecordingLlm::gated();
     let state = titled_state(primary.clone(), &title);
     let (_, input, mut output, connection) = connect(&state, None).await;
@@ -349,7 +352,7 @@ async fn a_user_stop_does_not_request_a_title() {
 
 #[tokio::test]
 async fn inbox_auto_continuation_does_not_request_a_second_title_or_lose_the_pending_one() {
-    let title = RecordingLlm::gated();
+    let title = RecordingLlm::gated_title();
     let primary = RecordingLlm::gated();
     primary.release_first_send();
     let state = titled_state(primary.clone(), &title);
@@ -375,7 +378,10 @@ async fn inbox_auto_continuation_does_not_request_a_second_title_or_lose_the_pen
     assert_eq!(title.requests().len(), 1);
     title.release_first_send();
     assert_eq!(until(&mut watch, "session_title").await["session_id"], id);
-    assert_eq!(title.requests(), vec![vec!["run a workflow".to_string()]]);
+    assert_eq!(
+        title.requests(),
+        vec![vec![crate::session_title::title_prompt("run a workflow")]]
+    );
     drop(input);
     drop(watch_input);
     connection.await.unwrap().unwrap();
@@ -450,7 +456,7 @@ impl gewu_core::traits::LlmProvider for FailingTitleLlm {
 }
 
 #[tokio::test]
-async fn a_failed_title_releases_its_claim_and_retries_from_the_stored_first_prompt() {
+async fn a_failed_title_saves_the_first_prompt_fallback_and_stops_retrying() {
     let title = FailingTitleLlm::new();
     let mut state = server_state_with(TestLlm::plain());
     Arc::get_mut(&mut state).unwrap().bootstrap.titles = Some(title.clone());
@@ -459,44 +465,32 @@ async fn a_failed_title_releases_its_claim_and_retries_from_the_stored_first_pro
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let claim = gewu_storage::session_title_claim(&state.bootstrap.pool, &id)
+        let stored = gewu_storage::session_title(&state.bootstrap.pool, &id)
             .await
             .unwrap();
-        if title.sends() >= 1 && claim.is_none() {
+        if title.sends() >= 1 && stored.as_deref() == Some("first prompt") {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "failed title claim was not released"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(title.prompts(), vec!["first prompt".to_string()]);
-    assert_eq!(
-        gewu_storage::session_title(&state.bootstrap.pool, &id)
-            .await
-            .unwrap(),
-        None
-    );
-
-    ask(&input, &mut output, "follow up").await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let claim = gewu_storage::session_title_claim(&state.bootstrap.pool, &id)
-            .await
-            .unwrap();
-        if title.sends() >= 2 && claim.is_none() {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "failed title retry did not run"
+            "failed title did not save its fallback"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(
         title.prompts(),
-        vec!["first prompt".to_string(), "first prompt".to_string()]
+        vec![crate::session_title::title_prompt("first prompt")]
+    );
+
+    ask(&input, &mut output, "follow up").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(title.sends(), 1);
+    assert_eq!(
+        gewu_storage::session_title(&state.bootstrap.pool, &id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("first prompt")
     );
     drop(input);
     connection.await.unwrap().unwrap();
@@ -505,7 +499,7 @@ async fn a_failed_title_releases_its_claim_and_retries_from_the_stored_first_pro
 
 #[tokio::test]
 async fn subscribing_to_an_untitled_session_titles_it_from_stored_history() {
-    let title = RecordingLlm::gated();
+    let title = RecordingLlm::gated_title();
     title.release_first_send();
     let state = titled_state(TestLlm::plain(), &title);
     let id = "stored-untitled";
@@ -541,7 +535,10 @@ async fn subscribing_to_an_untitled_session_titles_it_from_stored_history() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(title.requests(), vec![vec!["earlier prompt".to_string()]]);
+    assert_eq!(
+        title.requests(),
+        vec![vec![crate::session_title::title_prompt("earlier prompt")]]
+    );
     drop(input);
     connection.await.unwrap().unwrap();
     state.shutdown_turns().await;

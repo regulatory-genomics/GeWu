@@ -17,7 +17,7 @@ use futures::{
     future::{BoxFuture, join_all},
     stream::FuturesUnordered,
 };
-use gewu_core::types::{PathEnforcement, ProgressSink};
+use gewu_core::types::ProgressSink;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -37,7 +37,6 @@ pub struct InvocationContext {
     pub session_id: Option<String>,
     pub message_id: Option<String>,
     pub working_directory: Option<PathBuf>,
-    pub enforcement: PathEnforcement,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

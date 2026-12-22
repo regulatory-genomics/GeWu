@@ -32,6 +32,7 @@ pub(super) fn prepare(
     saved: &ResolvedEnvironment,
     root: &Path,
     evidence: &[gewu_core::filesystem::PathGrant],
+    baseline: Option<&crate::sandbox::AgentSandbox>,
 ) -> Result<PreparedEnvironment> {
     saved.verify_files()?;
     let root = root.canonicalize()?;
@@ -151,18 +152,20 @@ pub(super) fn prepare(
     ]);
     let mut grants = saved.filesystem.bind(&root)?;
     grants.extend(evidence.iter().cloned());
+    crate::sandbox::merge_baseline_grants(&mut grants, baseline)?;
     let scope = Arc::new(FilesystemScope::new(grants)?);
-    let process =
-        gewu_tools::process::scoped_environment(&scope, saved.configuration.network, variables)?;
+    let network = crate::sandbox::network_allowed(baseline, saved.configuration.network);
+    let process = gewu_tools::process::scoped_environment(&scope, network, variables)?;
     Ok(PreparedEnvironment {
         scope,
         process,
-        network: saved.configuration.network,
+        network,
     })
 }
 
 pub(super) fn from_context(
     ctx: &gewu_graph::runtime::NodeContext,
+    baseline: Option<&crate::sandbox::AgentSandbox>,
 ) -> Result<Option<PreparedEnvironment>> {
     if ctx.config["environment"].is_null() {
         return Ok(None);
@@ -175,6 +178,7 @@ pub(super) fn from_context(
             .as_ref()
             .context("Attempt directory required")?,
         &[],
+        baseline,
     )
     .map(Some)
 }
@@ -212,7 +216,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let environment = prepare(&saved, &attempt, &[]).unwrap();
+        let environment = prepare(&saved, &attempt, &[], None).unwrap();
         let mounted = attempt.join("resources/atlas/nested/input.tsv");
         assert!(mounted.is_file(), "selected leaf mountpoint was not staged");
         assert!(
@@ -233,6 +237,66 @@ mod tests {
                     gewu_core::filesystem::PathAccess::ReadWrite
                 )
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn baseline_roots_network_and_runtime_merge_into_bound_environment() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let attempt = root.path().join("attempt");
+        let extra = root.path().join("extra");
+        fs::create_dir(&attempt).unwrap();
+        fs::create_dir(&extra).unwrap();
+        fs::write(extra.join("shared.txt"), "shared").unwrap();
+        let runtime = root.path().join("runtime.json");
+        fs::write(&runtime, "{}").unwrap();
+        let registry: ResourceRegistry = serde_json::from_value(json!({
+            "resources": {},
+            "environments": {"runtime": {
+                "runtime_roots": ["/usr", "/bin", "/lib", "/lib64"],
+                "runtime_manifest": runtime,
+                "resources": [],
+                "network": true
+            }}
+        }))
+        .unwrap();
+        let saved = registry
+            .resolve(&serde_json::from_value(json!({"binding":"runtime","resources":[]})).unwrap())
+            .unwrap()
+            .unwrap();
+        let baseline = crate::sandbox::AgentSandbox {
+            read: vec![extra.canonicalize().unwrap()],
+            write: vec![],
+            network: false,
+            runtime: true,
+        };
+        let environment = prepare(&saved, &attempt, &[], Some(&baseline)).unwrap();
+        assert!(
+            !environment.network,
+            "the baseline network cap must override the binding"
+        );
+        assert!(
+            environment
+                .process
+                .args
+                .iter()
+                .any(|arg| arg == "--unshare-net"),
+            "the capped process must run without network"
+        );
+        let shared = extra.canonicalize().unwrap().join("shared.txt");
+        assert!(
+            environment
+                .scope
+                .resolve(
+                    &attempt.canonicalize().unwrap(),
+                    &shared,
+                    gewu_core::filesystem::PathAccess::Read
+                )
+                .is_ok(),
+            "baseline read roots are visible inside the bound environment"
         );
     }
 }

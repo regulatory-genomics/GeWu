@@ -123,7 +123,6 @@ where
                 session_id: Some(ctx.session_id.clone()),
                 message_id: Some(ctx.message_id.clone()),
                 working_directory: ctx.working_directory.clone(),
-                enforcement: ctx.enforcement,
             })
             .with_progress(ctx.progress.clone());
         let id = uuid::Uuid::new_v4().to_string();

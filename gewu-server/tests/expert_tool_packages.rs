@@ -93,6 +93,7 @@ async fn local_binary_larger_than_text_package_limit_is_installed_and_runs_in_sa
         workspace: &workspace,
         session_id: "one-yaml-tool",
         host_state: root.path(),
+        session_store: None,
         configuration_digest: &record.preparation_digest,
         runtime_roots: &roots,
         runtime_manifest: Some(&runtime),
@@ -100,6 +101,7 @@ async fn local_binary_larger_than_text_package_limit_is_installed_and_runs_in_sa
         network: false,
         requires_process: true,
         cli_tools: &record.expert.tools,
+        baseline: None,
     })
     .unwrap();
     let mut ctx = ToolContext::new("one-yaml-tool", uuid::Uuid::new_v4().to_string())

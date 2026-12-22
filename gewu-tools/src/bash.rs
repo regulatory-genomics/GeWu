@@ -155,6 +155,12 @@ impl Tool for BashTool {
         }
 
         let working_directory = ctx.active_working_directory(&self.working_directory);
+        if ctx.filesystem_scope.is_some() && ctx.process_environment.is_none() {
+            return Err(
+                "bash is unavailable: this agent's filesystem sandbox has no process launcher on this host"
+                    .into(),
+            );
+        }
         let work_dir = if let Some(scope) = &ctx.filesystem_scope {
             let directory = crate::scoped_fs::open_read(
                 scope,
@@ -166,9 +172,7 @@ impl Tool for BashTool {
             }
             directory.visible
         } else if let Some(wd) = &input.workdir {
-            crate::fs_utils::resolve_read_path(working_directory, wd, ctx.enforcement)
-                .await
-                .map_err(|e| anyhow::anyhow!(e))?
+            crate::fs_utils::resolve_unchecked(working_directory, wd)
         } else {
             working_directory.to_path_buf()
         };

@@ -72,6 +72,7 @@ async fn a_slot_call_runs_the_listed_reader_on_the_mounted_leaf() {
         workspace: &workspace,
         session_id: "reader-e2e",
         host_state: &root.path().join("state"),
+        session_store: None,
         configuration_digest: "reader-e2e",
         runtime_roots: &binding.runtime_roots,
         runtime_manifest: Some(&binding.runtime_manifest),
@@ -79,6 +80,7 @@ async fn a_slot_call_runs_the_listed_reader_on_the_mounted_leaf() {
         network: false,
         requires_process: true,
         cli_tools: &BTreeMap::new(),
+        baseline: None,
     })
     .unwrap();
     let mut ctx = ToolContext::new("reader-e2e", uuid::Uuid::new_v4().to_string())

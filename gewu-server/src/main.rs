@@ -6,6 +6,7 @@ pub mod mcp_loader;
 pub use gewu_server::plugins;
 mod memory_view;
 pub mod registry;
+pub mod sandbox;
 pub mod server;
 pub mod session_title;
 pub mod tool_policy;
@@ -317,7 +318,6 @@ async fn run(cli: RunArgs) -> Result<()> {
             working_directory: boot.working_directory.clone().into(),
             additional_tools: boot.mcp_tools,
             skills: boot.skills,
-            enforcement: boot.enforcement,
             image_limits: boot.image_limits,
             context_limit: boot.context_limit,
             agents: boot.agents.clone(),
@@ -325,6 +325,8 @@ async fn run(cli: RunArgs) -> Result<()> {
             question_broker: None,
             bash_jobs: None,
             task_host: None,
+            sandboxes: Some(&boot.sandboxes),
+            sandbox_session_store: None,
             session_id: &session_id,
         },
         boot.log_writer,

@@ -5,7 +5,6 @@
 
 use anyhow::{Context, Result};
 use gewu_core::traits::{LlmProvider, RequestLog, SessionBackend};
-use gewu_core::types::PathEnforcement;
 use gewu_protocol::{PROVIDER_DEFAULT_EFFORT, REASONING_EFFORTS};
 use gewu_providers::{
     AnthropicProvider, ChatCompletionsProvider, DeepSeekProvider, GlmProvider, MoonshotProvider,
@@ -129,8 +128,8 @@ pub struct Bootstrap {
     pub working_directory: String,
     /// Canonical named roots available to sessions; always contains `cwd`.
     pub workspace_roots: Arc<BTreeMap<String, std::path::PathBuf>>,
-    /// File-path confinement level for tools and file-tree operations.
-    pub enforcement: PathEnforcement,
+    /// Resolved per-agent filesystem sandboxes; empty leaves tools unscoped.
+    pub sandboxes: crate::sandbox::Sandboxes,
     /// Image limits applied by `read_file` before media reaches the model.
     pub image_limits: gewu_tools::ImageLimits,
     /// Host-wide workflow execution admission limit.
@@ -574,6 +573,7 @@ pub async fn bootstrap_with_host_version(args: &CommonArgs, version: &str) -> Re
         file_config,
         &startup_directory,
     )?);
+    let sandboxes = crate::sandbox::Sandboxes::resolve(file_config, &startup_directory)?;
 
     let (provider, provider_name, model) = build_provider(args, file_config)?;
     info!("Using model: {}", model);
@@ -729,7 +729,7 @@ pub async fn bootstrap_with_host_version(args: &CommonArgs, version: &str) -> Re
         provider_name,
         working_directory: workspace_roots["cwd"].to_string_lossy().to_string(),
         workspace_roots,
-        enforcement: loaded_config.config.sandbox,
+        sandboxes,
         image_limits: (&loaded_config.config.attachment.image).into(),
         workflow_max_concurrency: loaded_config.config.workflows.max_concurrency,
         workflow_resources,

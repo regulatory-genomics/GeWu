@@ -20,7 +20,8 @@ mod tool_packages;
 use crate::plugins::artifacts::ArtifactStore;
 use anyhow::Result;
 pub use chat_environment::{
-    ChatEnvironment, ChatEnvironmentRequest, prepare_chat_environment, stage_skills,
+    ChatEnvironment, ChatEnvironmentRequest, SandboxBaseline, prepare_chat_environment,
+    stage_skills,
 };
 pub use cli::{cli_contract, guard_cli, selected_executables, verify_cli_files};
 pub use gewu_protocol::expert_v2::{
