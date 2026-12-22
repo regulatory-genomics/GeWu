@@ -221,8 +221,8 @@ async fn the_deadline_bounds_stream_setup_as_well_as_stream_consumption() {
         tokio::time::advance(std::time::Duration::from_secs(29)).await;
         assert!(!job.is_finished());
         tokio::time::advance(std::time::Duration::from_secs(2)).await;
-        assert_eq!(job.await.unwrap().as_deref(), Some("prompt"));
         tokio::time::resume();
+        assert_eq!(job.await.unwrap().as_deref(), Some("prompt"));
         assert_eq!(
             session_title(&pool, "one").await.unwrap().as_deref(),
             Some("prompt")
