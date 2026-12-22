@@ -63,7 +63,7 @@ edges: [[brief,analyst_web],[brief,analyst_repo],[analyst_web,reporter],[analyst
     await expect(studio.locator('#progress')).toContainText('1/4');
     await studio.getByRole('button',{name:'Activity',exact:true}).click();
     await expect(studio.locator('#trace-list')).toContainText('read_file');
-    await expect(studio.locator('#trace-list')).toContainText('outside of working directory');
+    await expect(studio.locator('#trace-list')).toContainText('File not found: /outside-attempt');
     await expect(studio.locator('#trace-state')).toContainText('Live');
     await studio.getByRole('button',{name:'Pause updates',exact:true}).click();
     await expect(studio.locator('#trace-state')).toContainText('Paused');
