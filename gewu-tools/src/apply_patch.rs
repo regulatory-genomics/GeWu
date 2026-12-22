@@ -2966,18 +2966,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_traversal_and_existing_add_destination() {
+    async fn rejects_existing_add_destination() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("exists.txt"), "original\n")
             .await
             .unwrap();
-
-        let traversal = run_patch(
-            dir.path(),
-            "*** Begin Patch\n*** Add File: ../outside.txt\n+bad\n*** End Patch",
-        )
-        .await;
-        assert!(traversal.is_err());
 
         let existing = run_patch(
             dir.path(),
@@ -3047,6 +3040,38 @@ mod tests {
 
         assert!(result.is_err());
         assert!(!outside.path().join("outside.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn scoped_patch_rejects_parent_traversal() {
+        use gewu_core::filesystem::{FilesystemScope, PathAccess, PathGrant, PathScope};
+
+        let base = tempdir().unwrap();
+        let root = base.path().join("workspace");
+        fs::create_dir(&root).await.unwrap();
+        let scope = std::sync::Arc::new(
+            FilesystemScope::new(vec![PathGrant {
+                source: root.clone(),
+                target: root.clone(),
+                access: PathAccess::ReadWrite,
+                scope: PathScope::DirectoryTree,
+            }])
+            .unwrap(),
+        );
+
+        let result = ApplyPatchTool {
+            working_directory: root.clone(),
+        }
+        .execute(
+            json!({"patch": "*** Begin Patch\n*** Add File: ../outside.txt\n+bad\n*** End Patch"}),
+            &ToolContext::new("test", "scope")
+                .with_working_directory(&root)
+                .with_filesystem_scope(scope),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(!base.path().join("outside.txt").exists());
     }
 
     #[tokio::test]
