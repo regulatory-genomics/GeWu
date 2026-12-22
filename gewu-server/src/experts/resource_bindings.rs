@@ -6,7 +6,10 @@
 use super::legacy_resources::{native_capabilities, reader_for};
 use super::{DatasetSlotV2, SlotBinding, SlotSelector, SourceCatalog, SourceProjection};
 use anyhow::{Context, Result};
-use gewu_protocol::{expert::PreparedTool, expert_source::ResourceReader};
+use gewu_protocol::{
+    expert::{ContentRef, PreparedTool},
+    expert_source::ResourceReader,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -32,6 +35,15 @@ pub async fn resolve_tool_slots(
     sources: &SourceCatalog,
     declarations: &BTreeMap<String, DatasetSlotV2>,
     tools: &BTreeMap<String, PreparedTool>,
+) -> Result<SlotResolution> {
+    resolve_bound_slots(sources, declarations, tools, &BTreeMap::new()).await
+}
+
+pub async fn resolve_bound_slots(
+    sources: &SourceCatalog,
+    declarations: &BTreeMap<String, DatasetSlotV2>,
+    tools: &BTreeMap<String, PreparedTool>,
+    fixed: &BTreeMap<String, Option<ContentRef>>,
 ) -> Result<SlotResolution> {
     let mut readers = Readers::default();
     let mut selected = BTreeMap::new();
@@ -60,7 +72,7 @@ pub async fn resolve_tool_slots(
             readers.legacy.extend(paths);
         }
     }
-    resolve(sources, declarations, &readers).await
+    resolve(sources, declarations, &readers, fixed).await
 }
 
 /// File inside the staged profile directory (`.gewu-profile/`) holding the
@@ -448,8 +460,9 @@ impl SlotResolution {
         }
         let mut text = String::from(
             "\n\nDeclared data resources (resolved against this workspace at activation). The mount \
-             exists only during a call that names the slot: `read_file`/`grep`/`bash` with \
-             `\"resource_slots\": [\"<slot>\"]`. Nothing is mounted between calls.\n",
+             exists only during a call that names the slot: `read_file`/`glob`/`grep`/`bash` with \
+             `\"resource_slots\": [\"<slot>\"]`. Repeat on every consuming call, including helpers. \
+             This host contract overrides skill instructions that assume automatic mounting.\n",
         );
         for slot in &self.slots {
             text.push_str(&format!("- {}", slot.slot));
@@ -583,6 +596,7 @@ pub async fn resolve_declared_slots(
             legacy: executables.clone(),
             ..Default::default()
         },
+        &BTreeMap::new(),
     )
     .await
 }
@@ -591,6 +605,7 @@ async fn resolve(
     sources: &SourceCatalog,
     declarations: &BTreeMap<String, DatasetSlotV2>,
     readers: &Readers,
+    fixed: &BTreeMap<String, Option<ContentRef>>,
 ) -> Result<SlotResolution> {
     let projections = sources.projections().await?;
     let catalog_revision = revision(&projections)?;
@@ -604,8 +619,22 @@ async fn resolve(
             }) => Some(reference.clone()),
             _ => declaration.default.clone(),
         };
-        let chosen = match (&declaration.binding, exact) {
+        let chosen = match (fixed.get(slot), &declaration.binding, exact) {
+            (Some(None), _, _) => {
+                Choice::None("slot disabled by fixed binding; rebind to use it".into())
+            }
+            (Some(Some(pin)), binding, exact) => {
+                let selector = binding.as_ref().and_then(|b| b.select.as_ref());
+                projections.iter().find(|p| {
+                    p.dataset.reference == pin.reference
+                        && exact.as_ref().is_none_or(|r| r == &pin.reference)
+                        && selector.is_none_or(|s| matches(s, p))
+                }).map(Choice::One).unwrap_or_else(|| Choice::None(format!(
+                    "RESOURCE_UNAVAILABLE: fixed reference {} does not match an authorized source and declaration; rebind the slot", pin.reference
+                )))
+            }
             (
+                None,
                 Some(SlotBinding {
                     select: Some(select),
                     ..
@@ -626,7 +655,7 @@ async fn resolve(
                     ),
                 }
             }
-            (_, Some(reference)) => projections
+            (None, _, Some(reference)) => projections
                 .iter()
                 .find(|projection| projection.dataset.reference == reference)
                 .map(Choice::One)

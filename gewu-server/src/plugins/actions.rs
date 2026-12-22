@@ -846,7 +846,6 @@ impl PluginHost {
             }
             HostAction::ViewReady { view_id } => {
                 let view = self.view(workspace, owner, &view_id)?;
-                ensure!(!view.ready, "view already bound");
                 let output = native_view(&view, &view_id, "view.attach").await?;
                 let mut state = self.calls.lock().unwrap();
                 let binding = state
@@ -854,6 +853,9 @@ impl PluginHost {
                     .get_mut(&view_id)
                     .context("view was closed during binding")?;
                 binding.ready = true;
+                state
+                    .focus
+                    .insert((workspace.into(), owner.into()), view_id.clone());
                 Ok(
                     json!({"binding":output,"viewId":view_id,"workspaceId":workspace,"viewEpoch":view.instance.activation.generation,"instanceId":view.instance.activation.instance_id,"bindingResource":view.instance.activation.binding_resource,"resource":view.resource}),
                 )

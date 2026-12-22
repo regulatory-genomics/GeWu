@@ -108,10 +108,22 @@ impl SourceCatalog {
                     native_leaf(projection, &mut group.1, "metadata/schema.json", "metadata")?;
                     let metadata: Value =
                         serde_json::from_slice(&read_bounded(&schema, 1024 * 1024)?)?;
-                    for key in ["path", "chrom_sizes"] {
+                    for key in ["path", "chrom_sizes", "gene_info"] {
                         if let Some(path) = metadata["annotation"][key].as_str() {
                             native_leaf(projection, &mut group.1, path, "reference")?;
                         }
+                    }
+                    if let Some(path) = metadata["annotation"]["fasta"].as_str() {
+                        native_leaf(projection, &mut group.1, path, "reference")?;
+                        native_leaf(
+                            projection,
+                            &mut group.1,
+                            &format!("{path}.fai"),
+                            "reference",
+                        )?;
+                    }
+                    if let Some(path) = metadata["annotation"]["bias_package"].as_str() {
+                        native_leaf(projection, &mut group.1, path, "reference")?;
                     }
                 }
                 if let Some(path) = projection

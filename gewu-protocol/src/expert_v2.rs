@@ -87,6 +87,8 @@ pub struct ExpertManifestV2 {
     pub tools: BTreeMap<String, ToolSlot>,
     #[serde(default, deserialize_with = "unique_map")]
     pub datasets: BTreeMap<String, DatasetSlotV2>,
+    #[serde(default, deserialize_with = "unique_map")]
+    pub plugins: BTreeMap<String, super::expert::PluginRequirement>,
 }
 
 /// Normalized parse result shared by install, market and preparation.
@@ -160,6 +162,7 @@ impl ExpertManifestV2 {
                 skills: self.skills.clone(),
                 tools: self.tools.clone(),
                 datasets,
+                plugins: self.plugins.clone(),
             },
             resource_slots: self.datasets.clone(),
         }
@@ -238,6 +241,15 @@ impl ExpertManifestV2 {
             if let Some(binding) = &data.binding {
                 binding.validate(&field)?;
             }
+        }
+        if self.plugins.len() > 16 {
+            return Err(invalid("plugins", "at most 16 plugin slots"));
+        }
+        for (slot, requirement) in &self.plugins {
+            if !identifier(slot) {
+                return Err(invalid("plugins", "Plugin slots must be identifiers"));
+            }
+            requirement.validate(&format!("plugins.{slot}"))?;
         }
         Ok(())
     }
@@ -321,6 +333,7 @@ mod tests {
             "description": "fixture", "base": "build", "instructions": "instructions.md",
             "native_tools": ["read_file"],
             "skills": {"transcript": {"ref": "local:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+            "plugins": {"genome": {"requires": ["atac.genome.present@1"], "use_when": ["show ATAC tracks"]}},
             "datasets": {
                 "annotation": {
                     "binding": {"select": {"category": "reference",
@@ -345,6 +358,10 @@ mod tests {
             Some("gene and transcript structure")
         );
         assert_eq!(slot.requires, vec!["reference.intervals"]);
+        assert_eq!(
+            parsed.manifest.plugins["genome"].requires,
+            vec!["atac.genome.present@1"]
+        );
         assert!(
             to_v1_value(&parsed.manifest).unwrap()["datasets"]["annotation"]
                 .get("purpose")
@@ -413,6 +430,26 @@ mod tests {
                 "datasets": {"annotation": {"purpose": "leaked v2 field"}}
             }))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn plugin_requirements_are_optional_and_match_provider_tools() {
+        let parsed = parse_manifest(base()).unwrap();
+        let requirement = &parsed.manifest.plugins["genome"];
+        assert_eq!(
+            requirement.matched_tool(&std::collections::BTreeMap::from([(
+                "atac.genome.present@1".into(),
+                "atac.present_genome".into()
+            ),])),
+            Some("atac.present_genome")
+        );
+        assert_eq!(
+            requirement.matched_tool(&std::collections::BTreeMap::from([(
+                "genome.present@1".into(),
+                "genome.present".into()
+            ),])),
+            None
         );
     }
 }

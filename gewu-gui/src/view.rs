@@ -216,6 +216,16 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
                 label.push_str(" · ");
                 label.push_str(version);
             }
+            if tab.profiles.iter().any(|other| {
+                other.selectable
+                    && other.id == profile.id
+                    && other.version == profile.version
+                    && other.reference != profile.reference
+            }) && let Some(digest) = profile.reference.strip_prefix("prepared:")
+            {
+                label.push_str(" · ");
+                label.extend(digest.chars().take(8));
+            }
             (profile.reference.clone(), label)
         })
         .collect::<Vec<_>>();

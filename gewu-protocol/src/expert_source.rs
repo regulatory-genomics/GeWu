@@ -111,6 +111,8 @@ pub struct ExpertSource {
     pub tools: BTreeMap<String, SourceDependency>,
     #[serde(default, deserialize_with = "unique_map")]
     pub datasets: BTreeMap<String, DatasetSlotV2>,
+    #[serde(default, deserialize_with = "unique_map")]
+    pub plugins: BTreeMap<String, crate::expert::PluginRequirement>,
     #[serde(default)]
     pub catalog: BTreeMap<String, Value>,
 }

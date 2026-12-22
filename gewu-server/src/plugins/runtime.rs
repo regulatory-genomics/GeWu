@@ -51,7 +51,7 @@ pub struct RuntimeEnvironment {
 
 impl RuntimeEnvironment {
     pub fn variables(&self) -> BTreeMap<String, String> {
-        BTreeMap::from([
+        let variables = BTreeMap::from([
             (
                 "GEWU_PLUGIN_ROOT".into(),
                 self.plugin_root.display().to_string(),
@@ -65,7 +65,8 @@ impl RuntimeEnvironment {
                 self.workspace_root.display().to_string(),
             ),
             ("GEWU_RUNTIME_TARGET".into(), self.target.clone()),
-        ])
+        ]);
+        variables
     }
 }
 
@@ -392,4 +393,33 @@ fn contained(root: &Path, relative: &Path) -> Result<PathBuf, RuntimeError> {
         ));
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, OnceLock};
+
+    #[test]
+    fn runtime_environment_isolates_footprint_inputs() {
+        static ENV: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = ENV.get_or_init(|| Mutex::new(())).lock().unwrap();
+        unsafe {
+            std::env::set_var("TACHYON_FOOTPRINT_REFERENCE", "/tmp/hg38.fa");
+            std::env::set_var("TACHYON_FOOTPRINT_BIAS", "/tmp/bias.json");
+        }
+        let variables = RuntimeEnvironment {
+            plugin_root: PathBuf::from("/plugin"),
+            runtime_root: PathBuf::from("/runtime"),
+            workspace_root: PathBuf::from("/workspace"),
+            target: "linux-x86_64".into(),
+        }
+        .variables();
+        unsafe {
+            std::env::remove_var("TACHYON_FOOTPRINT_REFERENCE");
+            std::env::remove_var("TACHYON_FOOTPRINT_BIAS");
+        }
+        assert!(!variables.contains_key("TACHYON_FOOTPRINT_REFERENCE"));
+        assert!(!variables.contains_key("TACHYON_FOOTPRINT_BIAS"));
+    }
 }

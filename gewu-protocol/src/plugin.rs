@@ -192,6 +192,9 @@ pub struct Manifest {
     pub title: String,
     pub scope: Scope,
     pub backend: Backend,
+    /// Capability ID to the exposed tool that provides it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provides: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub views: Vec<View>,
     #[serde(skip_serializing_if = "Option::is_none")]

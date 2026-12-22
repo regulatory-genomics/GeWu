@@ -34,8 +34,8 @@ pub use profile::{
 pub use resolve::selectable;
 pub use resolve::{CachedExpert, PreparedRecord};
 pub use resource_bindings::{
-    ACTIVATION_FILE, ResolvedSlot, SlotResolution, SlotStatus, resolve_declared_slots,
-    resolve_tool_slots, write_activation,
+    ACTIVATION_FILE, ResolvedSlot, SlotResolution, SlotStatus, resolve_bound_slots,
+    resolve_declared_slots, resolve_tool_slots, write_activation,
 };
 pub use resource_calls::ResourceCalls;
 pub use resource_observation::read_resource_use;

@@ -8,7 +8,7 @@ use schemars::schema::RootSchema;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     error::Error,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -60,6 +60,47 @@ impl Tool for ApplicationSkills {
     }
 }
 
+fn match_providers(
+    plugins: &Value,
+    requirements: &BTreeMap<String, gewu_protocol::expert::PluginRequirement>,
+) -> Value {
+    let eligible: Vec<_> = plugins
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| {
+            p["available"] == true
+                && p["blocked"] != true
+                && p["settingsValid"] == true
+                && p["session"]["enabled"] == true
+        })
+        .collect();
+    let mut matches = serde_json::Map::new();
+    for (slot, requirement) in requirements {
+        let mut providers: Vec<_> = eligible.iter().filter_map(|plugin| {
+            let id = plugin["id"].as_str()?;
+            let tools = requirement.requires.iter().map(|cap| {
+                Some((cap, plugin["provides"][cap].as_str()?))
+            }).collect::<Option<BTreeMap<_, _>>>()?;
+            let tool = tools.get(requirement.requires.first()?)?;
+            Some(json!({"pluginId":id,"tool":tool,"tools":tools,"capabilities":requirement.requires}))
+        }).collect();
+        providers.sort_by(|a, b| a["pluginId"].as_str().cmp(&b["pluginId"].as_str()));
+        if let Some(prefer) = &requirement.prefer
+            && providers.iter().any(|p| p["pluginId"] == *prefer)
+        {
+            providers.retain(|p| p["pluginId"] == *prefer);
+        }
+        let status = match providers.len() {
+            0 => "unavailable",
+            1 => "matched",
+            _ => "ambiguous",
+        };
+        matches.insert(slot.clone(), json!({"status":status,"providers":providers}));
+    }
+    Value::Object(matches)
+}
+
 enum Action {
     Typed(Arc<PluginHost>, Arc<Instance>, String),
     Gateway(
@@ -69,6 +110,7 @@ enum Action {
         String,
         Gateway,
         ReadSkills,
+        Option<Arc<BTreeMap<String, gewu_protocol::expert::PluginRequirement>>>,
     ),
 }
 
@@ -131,6 +173,18 @@ impl PluginHost {
         session: &str,
         existing: &[Arc<dyn Tool>],
     ) -> Vec<Arc<dyn Tool>> {
+        self.tools_for_expert(workspace, root, session, existing, None)
+            .await
+    }
+
+    pub async fn tools_for_expert(
+        self: &Arc<Self>,
+        workspace: &str,
+        root: PathBuf,
+        session: &str,
+        existing: &[Arc<dyn Tool>],
+        requirements: Option<&BTreeMap<String, gewu_protocol::expert::PluginRequirement>>,
+    ) -> Vec<Arc<dyn Tool>> {
         if !self.has_configured() {
             return vec![];
         }
@@ -138,6 +192,7 @@ impl PluginHost {
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         // One tool set is installed for all batches of a session turn.
         let read_skills = ReadSkills::default();
+        let requirements = requirements.map(|value| Arc::new(value.clone()));
         let protocol: Value = serde_json::from_str(SCHEMA).expect("embedded plugin schema");
         let mut resource_schema = protocol["$defs"]["ResourceRef"].clone();
         // Inline ResourceRef's scalar definitions so provider tool schemas need no external refs.
@@ -248,6 +303,21 @@ impl PluginHost {
                 json!(["action", "resultId"]),
             ),
         ] {
+            if requirements.is_some() && matches!(kind, Gateway::SetEnabled | Gateway::SetSession) {
+                continue;
+            }
+            let mut description = description.to_owned();
+            if matches!(kind, Gateway::List)
+                && let Some(slots) = requirements.as_deref()
+            {
+                for (slot, requirement) in slots {
+                    description.push_str(&format!(
+                        "\n{slot}: {}. {}",
+                        requirement.requires.join(", "),
+                        requirement.use_when.join(" ")
+                    ));
+                }
+            }
             if names.insert(name.into()) {
                 let schema = serde_json::from_value(json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})).unwrap();
                 tools.push(Arc::new(PluginTool {
@@ -261,6 +331,7 @@ impl PluginHost {
                         session.into(),
                         kind,
                         read_skills.clone(),
+                        requirements.clone(),
                     ),
                 }));
             }
@@ -301,6 +372,9 @@ impl PluginHost {
             )));
         }
         for instance in active {
+            if requirements.is_some() {
+                continue;
+            }
             let state = self
                 .session_state(session, &instance.package.manifest.id)
                 .await
@@ -415,7 +489,7 @@ impl Tool for PluginTool {
             Action::Typed(host, instance, tool) => {
                 Ok(invoke(host, instance, tool, args, ctx).await?)
             }
-            Action::Gateway(host, workspace, root, session, kind, read_skills) => {
+            Action::Gateway(host, workspace, root, session, kind, read_skills, requirements) => {
                 let text = |key| {
                     args.get(key)
                         .and_then(Value::as_str)
@@ -464,6 +538,11 @@ impl Tool for PluginTool {
                         let mut catalog = host
                             .action(workspace, root, session, HostAction::List)
                             .await?;
+                        if let Some(requirements) =
+                            requirements.as_deref().filter(|r| !r.is_empty())
+                        {
+                            catalog["matches"] = match_providers(&catalog["plugins"], requirements);
+                        }
                         if let Some(instances) = catalog["instances"].as_array_mut() {
                             for instance in instances {
                                 let plugin = instance["pluginId"].as_str().ok_or_else(|| {

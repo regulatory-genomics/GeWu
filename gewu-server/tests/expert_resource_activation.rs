@@ -217,6 +217,53 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn fixed_slots_are_filtered_before_ambiguity_and_restored_without_repicking() {
+    use gewu_protocol::expert::ContentRef;
+    use gewu_server::experts::resolve_bound_slots;
+    let f = Fixture::new().await;
+    let reference = f.slots.callable()["genome"].clone().unwrap();
+    let pin = Some(ContentRef {
+        reference: reference.clone(),
+    });
+    let fixed: BTreeMap<String, _> = BTreeMap::from([
+        ("ambiguous".into(), pin.clone()),
+        ("genome".into(), pin.clone()),
+        ("annotation".into(), pin),
+        ("atac".into(), None),
+        (
+            "rna".into(),
+            Some(ContentRef {
+                reference: format!("hg38/alignments@{}", "0".repeat(64)),
+            }),
+        ),
+    ]);
+    let mut slots = declarations();
+    for slot in slots.values_mut() {
+        slot.requires.clear();
+    }
+    for _ in 0..2 {
+        let resolution = resolve_bound_slots(&f.sources, &slots, &BTreeMap::new(), &fixed)
+            .await
+            .unwrap();
+        let callable = resolution.callable();
+        assert_eq!(
+            callable["rna"], None,
+            "stale pin must not select a replacement"
+        );
+        assert_eq!(callable["atac"], None);
+        assert_eq!(callable["annotation"], None, "selector still applies");
+        for slot in ["ambiguous", "genome"] {
+            assert_eq!(
+                callable[slot].as_ref(),
+                Some(&fixed[slot].as_ref().unwrap().reference)
+            );
+        }
+        write_activation(&f.profile_dir, &resolution).unwrap();
+        assert!(resolution.prompt_summary().contains("rebind"));
+    }
+}
+
+#[tokio::test]
 async fn activation_resolves_exact_sources_and_reports_ambiguous_or_missing_slots() {
     let f = Fixture::new().await;
     let slots = &f.slots;

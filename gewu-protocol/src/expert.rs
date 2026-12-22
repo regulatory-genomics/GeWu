@@ -36,6 +36,67 @@ pub struct ExpertManifest {
     pub tools: BTreeMap<String, ToolSlot>,
     #[serde(default, deserialize_with = "unique_map")]
     pub datasets: BTreeMap<String, DatasetSlot>,
+    /// Optional application capabilities used for discovery at execution time.
+    #[serde(default, deserialize_with = "unique_map")]
+    pub plugins: BTreeMap<String, PluginRequirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginRequirement {
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub prefer: Option<String>,
+    #[serde(default)]
+    pub use_when: Vec<String>,
+}
+
+impl PluginRequirement {
+    pub fn validate(&self, field: &str) -> Result<(), ExpertError> {
+        if self.requires.is_empty()
+            || self.requires.len() > 8
+            || has_duplicates(&self.requires)
+            || self.requires.iter().any(|value| !capability_id(value))
+            || self.use_when.len() > 16
+            || self
+                .use_when
+                .iter()
+                .any(|line| line.trim().is_empty() || line.len() > 256)
+            || self
+                .prefer
+                .as_deref()
+                .is_some_and(|value| !identifier(value))
+        {
+            return Err(ExpertError::new(
+                "INVALID_MANIFEST",
+                field,
+                "requires must contain bounded capability IDs and use_when must be bounded",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn matched_tool<'a>(&self, provides: &'a BTreeMap<String, String>) -> Option<&'a str> {
+        self.requires
+            .iter()
+            .all(|required| provides.contains_key(required))
+            .then(|| {
+                self.requires
+                    .first()
+                    .and_then(|required| provides.get(required))
+            })
+            .flatten()
+            .map(String::as_str)
+    }
+}
+
+fn has_duplicates(values: &[String]) -> bool {
+    values
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        != values.len()
 }
 
 /// Exact legacy lists, or an explicit versioned host-baseline request.
@@ -169,6 +230,8 @@ pub struct ProfileSelectionLock {
     pub configuration_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_context: Option<ExecutionContext>,
+    #[serde(default)]
+    pub plugins: BTreeMap<String, PluginRequirement>,
 }
 
 impl ProfileSelectionLock {
@@ -233,6 +296,15 @@ impl ProfileSelectionLock {
             {
                 return Err(err("datasets", "Invalid slot or dataset revision"));
             }
+        }
+        if self.plugins.len() > 16 {
+            return Err(err("plugins", "Too many plugin slots"));
+        }
+        for (slot, requirement) in &self.plugins {
+            if !identifier(slot) {
+                return Err(err("plugins", "Invalid plugin slot"));
+            }
+            requirement.validate(&format!("plugins.{slot}"))?;
         }
         if serde_json::to_vec(self).map_or(true, |bytes| bytes.len() > MAX_PROFILE_SELECTION_BYTES)
         {
@@ -516,6 +588,20 @@ pub fn identifier(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
+pub fn capability_id(value: &str) -> bool {
+    let Some((name, version)) = value.rsplit_once('@') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.len() <= 64
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+        })
+        && !version.starts_with('0')
+        && version.bytes().all(|byte| byte.is_ascii_digit())
+        && version.parse::<u32>().is_ok()
+}
 pub fn content_id(value: &str) -> bool {
     value
         .split_once('/')
@@ -631,6 +717,15 @@ impl ExpertManifest {
                     "Invalid slot, resource revision or metadata schema",
                 ));
             }
+        }
+        if self.plugins.len() > 16 {
+            return Err(invalid("plugins", "Too many plugin slots"));
+        }
+        for (slot, requirement) in &self.plugins {
+            if !identifier(slot) {
+                return Err(invalid("plugins", "Invalid plugin slot name"));
+            }
+            requirement.validate(&format!("plugins.{slot}"))?;
         }
         Ok(())
     }

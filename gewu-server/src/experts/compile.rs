@@ -418,6 +418,7 @@ impl ExpertCatalog {
             skills: declarations,
             tools: tool_declarations,
             datasets,
+            plugins: source.plugins,
         };
         manifest.validate()?;
         let mut files = BTreeMap::from([

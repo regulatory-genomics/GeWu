@@ -576,6 +576,7 @@ impl PluginHost {
                     "title":meta.as_ref().map(|p| &p.manifest.title),
                     "version":meta.as_ref().map(|p| &p.manifest.version),
                     "scope":meta.as_ref().map(|p| p.manifest.scope),
+                    "provides":meta.as_ref().map(|p| p.manifest.provides.clone()).unwrap_or_default(),
                     "views":meta.as_ref().map(|p| &p.manifest.views),
                     "skills":meta.as_ref().map(|p| p.skills.iter().map(|s| json!({"name":s.name,"description":s.description})).collect::<Vec<_>>()),
                     "package":entry.package, "sources":entry.sources,
@@ -1117,6 +1118,19 @@ impl Instance {
                     input,
                     output,
                 },
+            );
+        }
+        for (capability, tool) in &package.manifest.provides {
+            ensure!(
+                gewu_protocol::expert::capability_id(capability),
+                "invalid plugin capability id"
+            );
+            let definition = tools.get(tool).with_context(|| {
+                format!("plugin capability {capability} names unknown tool {tool}")
+            })?;
+            ensure!(
+                definition.definition.expose_to_agent,
+                "plugin capability {capability} names a private tool"
             );
         }
         let mut ids = std::collections::HashSet::new();

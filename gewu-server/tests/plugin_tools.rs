@@ -6,6 +6,75 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 #[tokio::test]
+async fn expert_catalog_resolves_a_preferred_complete_provider_without_admin_tools() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plugin-adapter");
+    let root = tempfile::tempdir().unwrap();
+    let mut entries = BTreeMap::new();
+    for id in ["alpha", "beta", "partial"] {
+        let package = root.path().join(id);
+        std::fs::create_dir_all(package.join("web")).unwrap();
+        for file in ["adapter.py", "web/index.html"] {
+            std::fs::copy(fixture.join(file), package.join(file)).unwrap();
+        }
+        let mut manifest: Value =
+            serde_json::from_slice(&std::fs::read(fixture.join("plugin.json")).unwrap()).unwrap();
+        manifest["id"] = json!(id);
+        manifest["provides"] = json!({"data.read@1":"echo"});
+        if id != "partial" {
+            manifest["provides"]["data.show@1"] = json!("view_echo");
+        }
+        std::fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
+        entries.insert(
+            id.into(),
+            PluginEntry {
+                package,
+                enabled: true,
+                settings: Default::default(),
+                workspace_settings: Default::default(),
+                service_origins: vec![],
+                sources: Default::default(),
+            },
+        );
+    }
+    let host = Arc::new(PluginHost::from_config(&entries, None, Limits::default()).unwrap());
+    let ctx = ToolContext::new("s", "m").with_working_directory(root.path());
+    for declaration in [
+        json!({}),
+        json!({
+            "selected":{"requires":["data.read@1","data.show@1"],"prefer":"beta"},
+            "multiple":{"requires":["data.read@1","data.show@1"],"prefer":"partial"},
+            "absent":{"requires":["data.show@2"]}
+        }),
+    ] {
+        let requirements = serde_json::from_value(declaration).unwrap();
+        let tools = host
+            .tools_for_expert("w", root.path().to_owned(), "s", &[], Some(&requirements))
+            .await;
+        assert!(!tools.iter().any(|t| matches!(
+            t.name(),
+            "plugin_set_enabled" | "plugin_set_session"
+        ) || t.name().starts_with("plg_")));
+        let list = tools.iter().find(|t| t.name() == "plugin_list").unwrap();
+        let result: Value =
+            serde_json::from_str(&list.execute(json!({}), &ctx).await.unwrap().output).unwrap();
+        if requirements.is_empty() {
+            assert!(result.get("matches").is_none());
+            continue;
+        }
+        let m = &result["matches"];
+        assert_eq!(m["selected"]["status"], "matched");
+        assert_eq!(m["selected"]["providers"][0]["pluginId"], "beta");
+        assert_eq!(
+            m["selected"]["providers"][0]["tools"],
+            json!({"data.read@1":"echo", "data.show@1":"view_echo"})
+        );
+        assert_eq!(m["multiple"]["status"], "ambiguous");
+        assert_eq!(m["multiple"]["providers"].as_array().unwrap().len(), 2);
+        assert_eq!(m["absent"]["status"], "unavailable");
+    }
+}
+
+#[tokio::test]
 async fn every_package_id_uses_the_same_typed_tool_naming() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plugin-adapter");
     for id in ["demo", "tachyon"] {
@@ -290,6 +359,16 @@ async fn agent_and_ui_catalog_scenario() {
         "workspace",
         root,
         "conversation",
+        HostAction::ViewReady {
+            view_id: view_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    host.action(
+        "workspace",
+        root,
+        "conversation",
         HostAction::FocusInstance {
             instance_id: now.activation.instance_id.clone(),
         },
@@ -405,6 +484,11 @@ async fn agent_and_ui_catalog_scenario() {
     )
     .await
     .unwrap();
+    let focused_view_call = view_echo.execute(json!({"value": 13}), &ctx).await.unwrap();
+    assert_eq!(
+        focused_view_call.metadata["gewu.plugin"]["context"]["viewId"],
+        second_view_id
+    );
     host.action(
         "workspace",
         root,

@@ -54,10 +54,10 @@ pub fn selectable(expert: &PreparedExpert) -> bool {
     tools && skills
 }
 
-/// One row per exact id@version, preferring a market/installed pin over a local
+/// One row per version and binding set, preferring a market/installed pin over a local
 /// checkout pin. Older installed versions remain selectable.
 fn canonical_records(records: Vec<PreparedRecord>) -> Vec<PreparedRecord> {
-    let mut best: BTreeMap<(String, String), PreparedRecord> = BTreeMap::new();
+    let mut best: BTreeMap<_, PreparedRecord> = BTreeMap::new();
     for record in records
         .into_iter()
         .filter(|record| selectable(&record.expert))
@@ -65,6 +65,8 @@ fn canonical_records(records: Vec<PreparedRecord>) -> Vec<PreparedRecord> {
         let key = (
             record.expert.manifest.id.clone(),
             record.expert.manifest.version.clone(),
+            serde_json::to_vec(&record.expert.bindings)
+                .expect("string-keyed binding maps serialize"),
         );
         let replace = match best.get(&key) {
             None => true,
@@ -548,6 +550,23 @@ mod tests {
     fn raw_install_intermediates_are_not_selectable() {
         assert!(!selectable(&expert("0.6.0", "gewu/rna@0.6.0", false)));
         assert!(selectable(&expert("0.6.0", "gewu/rna@0.6.0", true)));
+    }
+
+    #[test]
+    fn listing_distinguishes_bound_datasets() {
+        let mut first = expert("0.6.0", "gewu/rna@0.6.0", true);
+        let mut second = first.clone();
+        first.bindings.datasets.insert("data".into(), None);
+        second.bindings.datasets.insert(
+            "data".into(),
+            Some(gewu_protocol::expert::ContentRef {
+                reference: "sample/data@v2".into(),
+            }),
+        );
+        assert_eq!(
+            canonical_records(vec![record(first), record(second)]).len(),
+            2
+        );
     }
 
     #[test]

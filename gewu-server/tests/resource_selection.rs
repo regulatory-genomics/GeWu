@@ -105,12 +105,15 @@ async fn project_resource_grant_freezes_enabled_project_closure_as_one_exact_ref
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("atlas");
     std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(data.join("refs")).unwrap();
     for (name, bytes) in [
         ("cells.tsv", "cell_id\tc\n"),
         ("one.ucf", "one"),
         ("one.tsv", "cell_id\tkey\nc1\t0\n"),
         ("two.ucf", "two"),
         ("two.tsv", "cell_id\tkey\nc2\t0\n"),
+        ("refs/hg38.fa", ">chr1\nACGT\n"),
+        ("refs/hg38.fa.fai", "chr1\t4\t6\t4\t5\n"),
     ] {
         std::fs::write(data.join(name), bytes).unwrap();
     }
@@ -142,7 +145,7 @@ async fn project_resource_grant_freezes_enabled_project_closure_as_one_exact_ref
     std::fs::set_permissions(&inspector, std::fs::Permissions::from_mode(0o755)).unwrap();
     let card = root.path().join("card.json");
     let sizes = root.path().join("chrom.sizes");
-    std::fs::write(&card,json!({"schema":"tachyon.metadata.v1","dataset_id":"atlas","fields":{},"card":{"summary":"Synthetic ATAC atlas; accessibility only."},"annotation":{"assembly":"GRCh38","chrom_sizes":"refs/chrom.sizes"}}).to_string()).unwrap();
+    std::fs::write(&card,json!({"schema":"tachyon.metadata.v1","dataset_id":"atlas","fields":{},"card":{"summary":"Synthetic ATAC atlas; accessibility only."},"annotation":{"assembly":"GRCh38","chrom_sizes":"refs/chrom.sizes","fasta":"refs/hg38.fa"}}).to_string()).unwrap();
     std::fs::write(&sizes, "chr1\t1000\n").unwrap();
     let config: ExpertConfig = serde_json::from_value(json!({
         "chat_environments":{"A":"analysis"},
@@ -184,7 +187,7 @@ async fn project_resource_grant_freezes_enabled_project_closure_as_one_exact_ref
         )
         .unwrap()
         .unwrap();
-    assert_eq!(frozen.resources[0].selection.as_ref().unwrap().len(), 8);
+    assert_eq!(frozen.resources[0].selection.as_ref().unwrap().len(), 10);
     assert!(!frozen.index().to_string().contains("__selected_leaves"));
     assert_eq!(
         frozen.index()["resources"][0]["agent_path"],
@@ -237,6 +240,8 @@ async fn project_resource_grant_freezes_enabled_project_closure_as_one_exact_ref
             "one.tsv",
             "one.ucf",
             "refs/chrom.sizes",
+            "refs/hg38.fa",
+            "refs/hg38.fa.fai",
             "two.tsv",
             "two.ucf"
         ]

@@ -125,6 +125,33 @@
       ],
       "description": "Exact legacy lists, or an explicit versioned host-baseline request."
     },
+    "PluginRequirement": {
+      "additionalProperties": false,
+      "properties": {
+        "prefer": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requires": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "use_when": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "SlotBinding": {
       "additionalProperties": false,
       "description": "Either one exact reference or a deterministic selector.",
@@ -255,6 +282,13 @@
         }
       ],
       "default": []
+    },
+    "plugins": {
+      "additionalProperties": {
+        "$ref": "#/definitions/PluginRequirement"
+      },
+      "default": {},
+      "type": "object"
     },
     "schema_version": {
       "format": "uint32",

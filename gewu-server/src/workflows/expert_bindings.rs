@@ -422,9 +422,13 @@ impl WorkflowService {
                     declaration.default = None;
                 }
             }
-            let resolution =
-                crate::experts::resolve_tool_slots(&sources, &declarations, &prepared.tools)
-                    .await?;
+            let resolution = crate::experts::resolve_bound_slots(
+                &sources,
+                &declarations,
+                &prepared.tools,
+                &prepared.bindings.datasets,
+            )
+            .await?;
             let resolution_value = resolution.value();
             let mut updated = prepared.bindings.clone();
             let mut resolved_any = false;

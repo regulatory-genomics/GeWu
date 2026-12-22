@@ -121,6 +121,15 @@ impl Package {
         let wire: Value = serde_json::from_slice(&fs::read(manifest_path)?)?;
         validate(&wire_validator("Manifest")?, &wire)?;
         let manifest: Manifest = serde_json::from_value(wire)?;
+        ensure!(
+            manifest.provides.len() <= 64
+                && manifest
+                    .provides
+                    .iter()
+                    .all(|(cap, tool)| gewu_protocol::expert::capability_id(cap)
+                        && !tool.trim().is_empty()),
+            "invalid plugin capabilities"
+        );
         let Backend::Stdio { entry, .. } = &manifest.backend;
         let executable = contained(&root, relative(entry)?)?;
         ensure!(executable.is_file(), "plugin entry is not a file");
@@ -215,6 +224,55 @@ impl Package {
             command.env(key, value);
         }
         command
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Mutex, OnceLock};
+
+    #[test]
+    fn plugin_command_isolates_footprint_inputs() {
+        static ENV: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = ENV.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("plugin.json"),
+            r#"{"apiVersion":"gewu.plugin/v1","id":"demo","title":"Demo","version":"1.0.0","scope":"workspace","backend":{"connector":"gewu-stdio","config":{"entry":"adapter"}}}"#,
+        )
+        .unwrap();
+        let adapter = temp.path().join("adapter");
+        std::fs::write(&adapter, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let package = Package::read(temp.path()).unwrap();
+
+        let previous_reference = std::env::var_os("TACHYON_FOOTPRINT_REFERENCE");
+        let previous_bias = std::env::var_os("TACHYON_FOOTPRINT_BIAS");
+        unsafe {
+            std::env::set_var("TACHYON_FOOTPRINT_REFERENCE", "/tmp/hg38.fa");
+            std::env::set_var("TACHYON_FOOTPRINT_BIAS", "/tmp/bias.json");
+        }
+        let command = package.command(temp.path());
+        let envs: BTreeMap<_, _> = command
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| Some((key.to_str()?, value?.to_str()?)))
+            .collect();
+        unsafe {
+            match previous_reference {
+                Some(value) => std::env::set_var("TACHYON_FOOTPRINT_REFERENCE", value),
+                None => std::env::remove_var("TACHYON_FOOTPRINT_REFERENCE"),
+            }
+            match previous_bias {
+                Some(value) => std::env::set_var("TACHYON_FOOTPRINT_BIAS", value),
+                None => std::env::remove_var("TACHYON_FOOTPRINT_BIAS"),
+            }
+        }
+
+        assert!(!envs.contains_key("TACHYON_FOOTPRINT_REFERENCE"));
+        assert!(!envs.contains_key("TACHYON_FOOTPRINT_BIAS"));
     }
 }
 

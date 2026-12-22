@@ -57,6 +57,7 @@ pub struct ResolvedProfile {
     pub datasets: BTreeMap<String, gewu_protocol::expert::PreparedDataset>,
     /// v2 declared slot knowledge; empty for v1 packages.
     pub resource_slots: BTreeMap<String, gewu_protocol::expert_v2::DatasetSlotV2>,
+    pub plugins: BTreeMap<String, gewu_protocol::expert::PluginRequirement>,
     pub bindings: ExpertBindings,
     pub environment: Option<ExpertEnvironment>,
     pub recipe_digest: Option<String>,
@@ -167,6 +168,7 @@ impl ResolvedProfile {
                 .and_then(|value| value.get("execution_context"))
                 .map(|value| serde_json::from_value(value.clone()))
                 .transpose()?,
+            plugins: self.plugins.clone(),
         };
         lock.validate().map_err(|error| anyhow::anyhow!(error))?;
         Ok(lock)
@@ -203,6 +205,7 @@ pub fn resolve_profile(
             tools: BTreeMap::new(),
             datasets: BTreeMap::new(),
             resource_slots: BTreeMap::new(),
+            plugins: BTreeMap::new(),
             bindings: ExpertBindings::default(),
             environment: None,
             recipe_digest: None,
@@ -253,6 +256,7 @@ pub fn resolve_profile(
             tools: BTreeMap::new(),
             datasets: BTreeMap::new(),
             resource_slots: BTreeMap::new(),
+            plugins: BTreeMap::new(),
             bindings: ExpertBindings::default(),
             environment: None,
             recipe_digest: None,
@@ -326,6 +330,7 @@ fn from_composed(
         tools: composed.tools,
         datasets: composed.datasets,
         resource_slots: composed.resource_slots,
+        plugins: composed.plugins,
         bindings: composed.bindings,
         environment: composed.environment,
         recipe_digest: Some(composed.recipe_digest),

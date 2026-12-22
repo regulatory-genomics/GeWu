@@ -521,6 +521,7 @@ impl ServerState {
             agent: Arc::new(Mutex::new(agent)),
             session_id: task_id.into(),
             agent_name: child.profile.clone(),
+            expert_plugins: None,
             model: parent.model.clone(),
             provider: parent.provider.clone(),
             reasoning_effort: parent.reasoning_effort.clone(),

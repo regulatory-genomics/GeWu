@@ -442,6 +442,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize, 
         }, {
             getContext: (_, ctx) => ctx,
             isVisible: () => !document.hidden && panel.content.getClientRects().length > 0,
+            view_ready: () => request({action:'view_ready', viewId}),
           callTool: ({tool, args, contextRef}) => request({action: 'call', instanceId: instance.id, viewId, tool, args, contextRef}),
           waitCall: ({callId,timeoutMs}) => request({action:'wait_call', callId, timeoutMs}),
           resolveResource: ({resource}) => request({action: 'resource', instanceId: instance.id, viewId, resource}),

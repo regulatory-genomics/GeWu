@@ -848,6 +848,7 @@ import {mountChat} from '/chat-ui/chat.js';
     }
     state.active=message.active;
     pluginTabs=message.tabs;
+    if (!activeView()?.parent_session_id) loadAgentProfiles(message.active);
     syncJobsChip();
     const child=!!activeView()?.parent_session_id, wasChild=el.app.classList.contains('child-view');
     if (child && !wasChild) {
@@ -875,7 +876,6 @@ import {mountChat} from '/chat-ui/chat.js';
         setSessionSidebarHtml(message.session_sidebar);
         setBusy(message.tabs.some((tab) => tab.id === message.active && tab.busy));
         syncPanels(message);
-        loadAgentProfiles(message.active);
         break;
       case "tabs": {
         if (observation?.tab && observation.tab !== message.active) closeObservation();

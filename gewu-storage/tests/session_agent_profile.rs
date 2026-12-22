@@ -22,6 +22,7 @@ fn lock(revision: u64, agent: &str) -> ProfileSelectionLock {
         scope_digest: DIGEST.into(),
         configuration_digest: DIGEST.into(),
         execution_context: None,
+        plugins: Default::default(),
     }
 }
 

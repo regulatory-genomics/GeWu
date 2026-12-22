@@ -920,6 +920,8 @@ struct ConnectionSession {
     agent: Arc<Mutex<gewu_core::Agent>>,
     session_id: String,
     agent_name: String,
+    expert_plugins:
+        Option<Arc<std::collections::BTreeMap<String, gewu_protocol::expert::PluginRequirement>>>,
     /// The session's model selector (`endpoint/model`) into the bootstrap
     /// catalog; switchable at runtime via `switch_model`.
     model: String,
@@ -1150,6 +1152,15 @@ struct PreparedChatProfile {
 }
 
 impl PreparedChatProfile {
+    fn expert_plugins(
+        &self,
+    ) -> Option<Arc<std::collections::BTreeMap<String, gewu_protocol::expert::PluginRequirement>>>
+    {
+        (self.resolved.source_kind == gewu_protocol::ProfileSourceKind::Expert
+            && matches!(self.resolved.base.as_str(), "agent" | "build"))
+        .then(|| Arc::new(self.resolved.plugins.clone()))
+    }
+
     /// `session_agents` stores the shell used to rebuild a session before the
     /// stored selection is reapplied: the builtin base for Expert content, the
     /// exact configured name otherwise.
@@ -1366,10 +1377,11 @@ impl ServerState {
         };
         let slot_resolution = match &chat_sources {
             Some(sources) if is_expert => Some(Arc::new(
-                crate::experts::resolve_tool_slots(
+                crate::experts::resolve_bound_slots(
                     sources,
                     &resolved.resource_slots,
                     &resolved.tools,
+                    &resolved.fixed_data,
                 )
                 .await?,
             )),
@@ -1729,6 +1741,7 @@ impl ServerState {
         Ok(ConnectionSession {
             workspace: workspace.clone(),
             agent_name: prepared.resolved.agent.clone(),
+            expert_plugins: prepared.expert_plugins(),
             tools,
             profile_error: None,
             ..current.clone()
@@ -2047,6 +2060,7 @@ impl ServerState {
         // published; the creation row stays on the builtin base so a later
         // reconnect can rebuild the shell and restore the exact profile.
         let mut active_name = agent_name.clone();
+        let mut expert_plugins = None;
         let mut profile_error = None;
         if let Some(error) = workspace_unavailable {
             // Keep the persisted workspace untouched; only an explicit
@@ -2101,7 +2115,8 @@ impl ServerState {
                 Ok(prepared) => {
                     let mut agent = agent.lock().await;
                     agent.install_profile(prepared.execution_profile(&workspace_path))?;
-                    active_name = lock.agent.clone();
+                    active_name = prepared.resolved.agent.clone();
+                    expert_plugins = prepared.expert_plugins();
                 }
                 Err(error) => {
                     warn!(
@@ -2184,6 +2199,7 @@ impl ServerState {
             agent,
             session_id,
             agent_name: active_name,
+            expert_plugins,
             model,
             provider,
             reasoning_effort,
@@ -2784,6 +2800,7 @@ async fn apply_agent_switch(
     }
     let tools = agent.list_tools();
     session.agent_name = target.to_string();
+    session.expert_plugins = None;
     session.tools = tools.clone();
     session.tools_unavailable = tools_unavailable.clone();
     Ok((tools, tools_unavailable))
@@ -3436,6 +3453,7 @@ async fn handle_request(
                 drop(agent);
                 let replacement = ConnectionSession {
                     agent_name: prepared.resolved.agent.clone(),
+                    expert_plugins: prepared.expert_plugins(),
                     tools_unavailable: prepared.tools_unavailable.clone(),
                     tools: tools.clone(),
                     profile_error: None,
@@ -4620,13 +4638,16 @@ async fn start_session_turn(
         };
         let plugins = &state.bootstrap.plugins;
         let root = PathBuf::from(&session.workspace.path);
-        let plugin_tools = if session.inbox.child.is_none() && session.agent_name == "build" {
+        let top_level = session.inbox.child.is_none();
+        let expert = session.expert_plugins.as_deref();
+        let plugin_tools = if top_level && (session.agent_name == "build" || expert.is_some()) {
             plugins
-                .tools(
+                .tools_for_expert(
                     &session.workspace.id,
                     root.clone(),
                     &session.session_id,
                     agent.tools(),
+                    expert,
                 )
                 .await
         } else {
@@ -5851,6 +5872,7 @@ mod tests {
             agent: Arc::new(Mutex::new(agent)),
             session_id: "sess-test".to_string(),
             agent_name: "build".to_string(),
+            expert_plugins: None,
             model: "test-model".to_string(),
             provider: llm,
             reasoning_effort: None,
@@ -5880,6 +5902,7 @@ mod tests {
             agent: Arc::new(Mutex::new(agent)),
             session_id: "sess-test".to_string(),
             agent_name: "build".to_string(),
+            expert_plugins: None,
             model: "test-model".to_string(),
             provider: llm,
             reasoning_effort: None,
@@ -10067,6 +10090,7 @@ mod tests {
             agent: Arc::new(Mutex::new(agent)),
             session_id: "sess-test".to_string(),
             agent_name: "build".to_string(),
+            expert_plugins: None,
             model: "test-model".to_string(),
             provider: Arc::new(ToolCallLoopLlm),
             reasoning_effort: None,
@@ -11481,6 +11505,7 @@ print(json.dumps(receipt,sort_keys=True))
             scope_digest: "3".repeat(64),
             configuration_digest: "4".repeat(64),
             execution_context: None,
+            plugins: Default::default(),
         };
         gewu_storage::commit_session_profile(
             &state.bootstrap.pool,

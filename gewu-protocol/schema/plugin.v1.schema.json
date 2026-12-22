@@ -15,8 +15,8 @@
     "Manifest": {"type":"object","additionalProperties":false,
       "required":["apiVersion","id","version","title","scope","backend"],
       "properties":{"$schema":{"type":"string"},"apiVersion":{"$ref":"#/$defs/Version"},"id":{"$ref":"#/$defs/Id"},
-        "version":{"type":"string","maxLength":128,"pattern":"^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?$"},"title":{"$ref":"#/$defs/String"},
-        "scope":{"enum":["workspace","session","resource"]},"backend":{"$ref":"#/$defs/Backend"},"settingsSchema":{"type":"object"},"views":{"type":"array","items":{"$ref":"#/$defs/View"}},"contextProvider":{"$ref":"#/$defs/ContextProvider"}}},
+         "version":{"type":"string","maxLength":128,"pattern":"^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?$"},"title":{"$ref":"#/$defs/String"},
+          "scope":{"enum":["workspace","session","resource"]},"backend":{"$ref":"#/$defs/Backend"},"provides":{"type":"object","maxProperties":64,"propertyNames":{"pattern":"^[a-z][a-z0-9_.-]{0,63}@[0-9]+$"},"additionalProperties":{"$ref":"#/$defs/ToolName"}},"settingsSchema":{"type":"object"},"views":{"type":"array","items":{"$ref":"#/$defs/View"}},"contextProvider":{"$ref":"#/$defs/ContextProvider"}}},
     "Backend": {"type":"object","additionalProperties":false,"required":["connector","config"],"properties":{
       "connector":{"const":"gewu-stdio"},"config":{"type":"object","additionalProperties":false,"required":["entry"],"properties":{"entry":{"$ref":"#/$defs/PackagePath"},"args":{"type":"array","items":{"type":"string"}}}}}},
     "View": {"type":"object","additionalProperties":false,"required":["id","title","kind","placement","resourceTypes"],"properties":{

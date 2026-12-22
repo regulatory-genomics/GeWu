@@ -104,6 +104,7 @@ pub struct ComposedProfile {
     pub recipe_digest: String,
     /// v2 slot knowledge; empty for v1.
     pub resource_slots: BTreeMap<String, gewu_protocol::expert_v2::DatasetSlotV2>,
+    pub plugins: BTreeMap<String, gewu_protocol::expert::PluginRequirement>,
 }
 
 pub fn compose_profile(
@@ -412,6 +413,7 @@ fn compose_profile_for(
         environment: overrides.environment.clone(),
         recipe_digest,
         resource_slots: prepared.resource_slots.clone(),
+        plugins: manifest.plugins.clone(),
     })
 }
 
