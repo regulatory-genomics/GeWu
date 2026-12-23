@@ -2288,9 +2288,8 @@ body {
   opacity: 1;
 }
 
-.session-workspace-menu-trigger:hover,
 .session-workspace-menu-trigger[aria-expanded="true"] {
-  background: var(--bg-hover);
+  color: var(--accent);
 }
 
 .session-workspace-menu-trigger:focus-visible {
@@ -2420,8 +2419,8 @@ body {
 }
 .session-compose svg { width: 18px; height: 18px; }
 .session-menu-trigger svg { width: 16px; height: 16px; }
-.session-compose:hover,
-.session-menu-trigger:hover { color: var(--accent); background: var(--accent-soft); }
+.session-compose:hover { color: var(--accent); background: var(--accent-soft); }
+.session-menu-trigger:hover { color: var(--accent); }
 .session-menu-trigger { opacity: 0; }
 .session-row:hover .session-menu-trigger,
 .session-row:focus-within .session-menu-trigger,
