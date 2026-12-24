@@ -588,6 +588,7 @@ mod tests {
                     None,
                     false,
                     history.clone(),
+                    None,
                 ));
             }
         });
@@ -643,6 +644,7 @@ mod tests {
                     None,
                     false,
                     history.clone(),
+                    None,
                 ));
                 tracked
                     .lock()
@@ -659,6 +661,7 @@ mod tests {
         records: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
         saved: bool,
         history: Arc<std::sync::Mutex<Option<Value>>>,
+        subscribe_gate: Option<Arc<tokio::sync::Semaphore>>,
     ) {
         let (reader, mut writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
@@ -689,7 +692,11 @@ mod tests {
             if !bound && request["session_id"].is_string() {
                 bound = true;
                 if saved {
+                    // Mirror the upstream's persisted session state when a
+                    // fresh connection binds to a stored session.
                     workspace = "tfseq".into();
+                    model = "fake/two".into();
+                    effort = json!("max");
                 }
             }
             match op {
@@ -715,6 +722,13 @@ mod tests {
             if let Some(records) = &records {
                 let _ = records.send(json!({"request":request,"bound":bound,"workspace":workspace,"agent":agent,"model":model,"effort":effort}));
             }
+            let _subscribe_permit = if op == "subscribe_session"
+                && let Some(gate) = &subscribe_gate
+            {
+                gate.acquire().await.ok()
+            } else {
+                None
+            };
             let replies: Vec<Value> = match op {
                 "subscribe_session" => vec![
                     json!({"type":"ready", "id":id, "request_id":"", "session_id":"sess-1", "agent":"build"}),
@@ -1034,7 +1048,14 @@ mod tests {
             tokio::spawn(async move {
                 let history = Arc::new(std::sync::Mutex::new(None));
                 while let Ok((stream, _)) = listener.accept().await {
-                    tokio::spawn(handle_fake_connection(stream, ops.clone(), Some(records.clone()), saved, history.clone()));
+                    tokio::spawn(handle_fake_connection(
+                        stream,
+                        ops.clone(),
+                        Some(records.clone()),
+                        saved,
+                        history.clone(),
+                        None,
+                    ));
                 }
             });
             let addr = spawn_gui(AppState {
@@ -1658,6 +1679,7 @@ mod tests {
                     None,
                     true,
                     history.clone(),
+                    None,
                 ));
             }
         });
@@ -1901,6 +1923,7 @@ mod tests {
                         Some(records.clone()),
                         true,
                         history.clone(),
+                        None,
                     ));
                 }
             });
@@ -1988,6 +2011,7 @@ mod tests {
                         Some(records.clone()),
                         true,
                         history.clone(),
+                        None,
                     ));
                 }
             });
@@ -2050,6 +2074,54 @@ mod tests {
                 reopened.is_some(),
                 "reopening a session must select its stored model"
             );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_snapshot_does_not_wait_for_remembered_session_restore() {
+        timeout(Duration::from_secs(5), async {
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let gate_for_upstream = gate.clone();
+            let (ops, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let history = Arc::new(std::sync::Mutex::new(None));
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(handle_fake_connection(
+                        stream,
+                        ops.clone(),
+                        None,
+                        true,
+                        history.clone(),
+                        Some(gate_for_upstream.clone()),
+                    ));
+                }
+            });
+            let addr = spawn_gui(AppState {
+                endpoint: Endpoint::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: upstream.port(),
+                },
+                ..test_state(None)
+            })
+            .await;
+            let mut socket = connect_gui(
+                addr,
+                json!({"tabs":[{"session_id":"sess-1","workspace":"cwd"}],"active":0}),
+            )
+            .await;
+            // The observer subscribe stays blocked upstream until the gate is
+            // released: the first paint must still arrive.
+            let snapshot = timeout(Duration::from_secs(1), next_json(&mut socket))
+                .await
+                .expect("first snapshot must not wait for observer restoration");
+            assert_eq!(snapshot["type"], "snapshot");
+            gate.add_permits(8);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            socket.close(None).await.unwrap();
         })
         .await
         .unwrap();

@@ -14,7 +14,7 @@ use futures::stream::SplitSink;
 use futures::{SinkExt, StreamExt};
 use gewu_chat_ui::transcript::ExpansionKind;
 use gewu_client::session::{Block, Phase};
-use gewu_client::{AskStream, Client, Error as ClientError};
+use gewu_client::{AskStream, Client, Error as ClientError, ServerInfo};
 use gewu_protocol::{
     AgentEvent, ModelSummary, Observation, PROVIDER_DEFAULT_EFFORT, REASONING_EFFORTS,
     ServerMessage, SubagentSummary, WorkspaceSummary,
@@ -36,13 +36,28 @@ use events::{TabEvent, TabSource, TabUpdate};
 
 type Sender = SplitSink<WebSocket, Message>;
 
-/// Per-tab upstream connection plus the task forwarding its ask frames.
+/// Per-tab upstream connection state.
 #[derive(Default)]
 struct Conn {
-    client: Option<Client>,
+    /// Primary connection for a parent tab: subscribed to the session (while
+    /// `observing`) and used for ordinary requests. For a child view this
+    /// holds the owner-scoped task-watch connection.
     observer: Option<Client>,
+    /// Dedicated ask connection. Opened lazily for a tab that is already
+    /// observing, because the watch occupies the primary stream slot.
+    ask: Option<Client>,
     observing: bool,
+    /// Session the current watch is attached to.
+    observed_session: Option<String>,
+    /// Whether the running ask was sent on the primary connection (used when
+    /// the tab had no observer yet).
+    ask_on_primary: bool,
+    /// Forwarder task for the observer or child watch stream.
     task: Option<JoinHandle<()>>,
+    /// Forwarder task for an ask stream on a tab without an observer.
+    ask_task: Option<JoinHandle<()>>,
+    /// Whether this tab's session workspace has been reconciled from `info`.
+    info_synced: bool,
     plugin_views: Vec<String>,
     /// When the streaming Markdown body was last pushed, throttling
     /// re-renders to [`STREAM_INTERVAL`]. `None` means the next delta is due.
@@ -54,11 +69,16 @@ impl Drop for Conn {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        if let Some(task) = self.ask_task.take() {
+            task.abort();
+        }
     }
 }
 
 /// Minimum time between full Markdown re-renders of a streaming block.
 const STREAM_INTERVAL: Duration = Duration::from_millis(100);
+/// How many remembered tabs restore their upstream watches at once.
+const RESTORE_CONCURRENCY: usize = 8;
 
 /// A workflow run whose graph the zoom panel is showing.
 struct ZoomTarget {
@@ -135,6 +155,11 @@ enum Deferred {
         upper: i64,
         cursor: i64,
         result: gewu_client::Result<serde_json::Value>,
+    },
+    Restore {
+        tab: u64,
+        session_id: String,
+        result: Box<gewu_client::Result<(Client, AskStream, Option<ServerInfo>)>>,
     },
 }
 
@@ -548,76 +573,30 @@ impl GuiSession {
         }
 
         self.ensure_history(self.workspace.active_id()).await?;
-        // Views published by another window keep their published workspace.
-        let shared_views = self.shared.snapshot().1;
-        let ids: Vec<_> = self
-            .workspace
-            .tabs
-            .iter()
-            .filter_map(|tab| tab.model.session_id.clone().map(|s| (tab.id, s)))
-            .collect();
-        for (id, session_id) in ids {
-            if self
-                .workspace
-                .tab(id)
-                .is_some_and(|tab| tab.parent_session_id.is_some())
-            {
-                if let Err(e) = self.observe_child(id).await {
-                    warn!("failed to restore child view {id}: {e}");
-                }
-                continue;
-            }
-            // History stays lazy for background views, but every open session
-            // still needs its observer so the sidebar keeps showing its live
-            // pulse (running turn, waiting form, background jobs).
-            if self
-                .workspace
-                .tab(id)
-                .is_some_and(|tab| !tab.pending_history)
-            {
-                // One bad stored session must not prevent the browser session
-                // from starting; log and continue with the remaining tabs.
-                if let Err(e) = self.ensure_client(id).await {
-                    warn!("failed to restore connection for tab {id}: {e}");
-                    continue;
-                }
-                if let Some(client) = self.client(id)
-                    && let Ok(info) = client.info_for_session(&session_id).await
-                {
-                    for workspace in info.workspaces {
-                        if !self.workspaces.iter().any(|root| root.id == workspace.id) {
-                            self.workspaces.push(workspace);
-                        }
-                    }
-                    if let Some(tab) = self.workspace.tab_mut(id) {
-                        // A view another window published keeps the workspace it
-                        // was published with; overriding it from the session info
-                        // would give the same view a different identity here.
-                        let listed = tab.open_view().is_some_and(|view| {
-                            shared_views.iter().any(|other| other.matches(&view))
-                        });
-                        if !listed {
-                            tab.workspace = info.active_workspace;
-                        }
-                    }
-                }
-            }
-            if let Err(e) = self.observe(id, session_id).await {
-                warn!("failed to restore observer for tab {id}: {e}");
-            }
-        }
         // A window that connected while another one was publishing (or lost
         // the seed race) adopts the set before the first snapshot, so the
         // browser never renders a view it is about to lose.
-        self.apply_shared_views(true).await?;
+        self.apply_shared_views(true, false).await?;
         self.ensure_history(self.workspace.active_id()).await?;
-        // Resolve the active root and visible file cache before the first
-        // snapshot, so reconnect does not emit a second UI state sequence.
-        self.refresh_tree_cache().await?;
+        // Render the active view from what is already cached. Restoring the
+        // other tabs' connections and the focused tab's live state happens
+        // after the snapshot instead of delaying the first paint.
+        if self
+            .workspace
+            .tab(self.workspace.active_id())
+            .is_some_and(|tab| {
+                tab.parent_session_id.is_some()
+                    || tab.model.session_id.is_none()
+                    || tab.workspace != "cwd"
+            })
+        {
+            self.file_cache.clear();
+        }
         send_msg(&mut sender, &self.snapshot()).await?;
 
-        // Refresh context usage for the focused session. This may create the
-        // tab's upstream connection.
+        self.restore_tabs_in_background().await;
+        // Refresh context usage for the focused session. This establishes the
+        // focused tab's one upstream connection and observer.
         self.activate_active(&mut sender).await?;
 
         let mut updates_live = true;
@@ -905,13 +884,23 @@ impl GuiSession {
     /// rendering to the browser.
     async fn send_refreshed_tree(&mut self, sender: &mut Sender) -> Result<()> {
         self.refresh_tree_cache().await?;
+        self.send_file_tree(sender).await
+    }
+
+    /// Push the cached file tree without another upstream listing.
+    async fn send_file_tree(&self, sender: &mut Sender) -> Result<()> {
+        let workspace = self
+            .workspace
+            .tab(self.workspace.active_id())
+            .map(|tab| tab.workspace.as_str())
+            .unwrap_or("cwd");
         send_msg(
             sender,
             &ServerMsg::FileTree {
                 html: view::file_tree_with_workspaces_html(
                     self.active_root_path().as_deref(),
                     &self.workspaces,
-                    &self.workspace.active_tab().workspace,
+                    workspace,
                     &self.expanded_dirs,
                     &self.file_cache,
                 ),
@@ -977,42 +966,85 @@ impl GuiSession {
         self.workspace.active_tab().model.fail(message);
     }
 
-    /// The focused tab's own connection, created on first use and replaced
-    /// when the upstream restarted underneath it.
+    /// Drop connection state that died with the upstream (or a dropped
+    /// socket) so the next use reconnects. Returns whether the primary was
+    /// closed and replaced.
+    fn reset_dead_conn(&mut self, tab_id: u64) -> bool {
+        let mut reconnected = false;
+        if let Some(conn) = self.conns.get_mut(&tab_id) {
+            if conn
+                .observer
+                .as_ref()
+                .is_some_and(|client| client.is_closed())
+            {
+                conn.observer = None;
+                conn.observing = false;
+                conn.observed_session = None;
+                conn.ask_on_primary = false;
+                conn.info_synced = false;
+                if let Some(task) = conn.task.take() {
+                    task.abort();
+                }
+                reconnected = true;
+            }
+            if conn.ask.as_ref().is_some_and(|client| client.is_closed()) {
+                conn.ask = None;
+                if let Some(task) = conn.ask_task.take() {
+                    task.abort();
+                }
+            }
+        }
+        if reconnected && let Some(tab) = self.workspace.tab_mut(tab_id) {
+            tab.model.note("reconnected to server");
+        }
+        reconnected
+    }
+
+    /// The tab's primary connection, created on first use and replaced when
+    /// the upstream restarted underneath it.
     async fn ensure_client(&mut self, tab_id: u64) -> Result<(), ClientError> {
+        self.reset_dead_conn(tab_id);
         if self
             .conns
             .get(&tab_id)
-            .and_then(|conn| conn.client.as_ref())
+            .and_then(|conn| conn.observer.as_ref())
             .is_some_and(|client| !client.is_closed())
         {
             return Ok(());
-        }
-        if let Some(conn) = self.conns.get_mut(&tab_id)
-            && conn
-                .client
-                .as_ref()
-                .is_some_and(|client| client.is_closed())
-        {
-            // The upstream restarted (or the socket dropped): the tab's
-            // observer and ask-forwarding task died with the same
-            // connection. Drop them so the terminal-frame path re-observes.
-            conn.client = None;
-            conn.observer = None;
-            conn.observing = false;
-            if let Some(task) = conn.task.take() {
-                task.abort();
-            }
-            if let Some(tab) = self.workspace.tab_mut(tab_id) {
-                tab.model.note("reconnected to server");
-            }
         }
         let endpoint = self.endpoint.clone();
         let client = endpoint
             .connect_with_token(self.server_token.as_deref())
             .await?;
-        self.conns.entry(tab_id).or_default().client = Some(client);
+        let conn = self.conns.entry(tab_id).or_default();
+        if let Some(task) = conn.task.take() {
+            task.abort();
+        }
+        conn.observer = Some(client);
+        conn.observing = false;
+        conn.observed_session = None;
         Ok(())
+    }
+
+    /// A dedicated ask connection, opened on first use for a tab whose
+    /// primary connection is already watching the session.
+    async fn ensure_ask_client(&mut self, tab_id: u64) -> Result<Client, ClientError> {
+        self.reset_dead_conn(tab_id);
+        if let Some(client) = self
+            .conns
+            .get(&tab_id)
+            .and_then(|conn| conn.ask.as_ref())
+            .filter(|client| !client.is_closed())
+            .cloned()
+        {
+            return Ok(client);
+        }
+        let endpoint = self.endpoint.clone();
+        let client = endpoint
+            .connect_with_token(self.server_token.as_deref())
+            .await?;
+        self.conns.entry(tab_id).or_default().ask = Some(client.clone());
+        Ok(client)
     }
 
     /// The admin connection, reconnected when the upstream restarted since
@@ -1032,7 +1064,28 @@ impl GuiSession {
     fn client(&self, tab_id: u64) -> Option<Client> {
         self.conns
             .get(&tab_id)
-            .and_then(|conn| conn.client.as_ref())
+            .and_then(|conn| conn.observer.as_ref())
+            .filter(|client| !client.is_closed())
+            .cloned()
+    }
+
+    /// The connection that can control a running turn on this tab. Switch
+    /// requests are queued on the connection that started the ask (the server
+    /// tracks the running ask per connection); idle requests use the primary.
+    fn control_client(&self, tab_id: u64) -> Option<Client> {
+        let conn = self.conns.get(&tab_id)?;
+        if self.workspace.tab(tab_id).is_some_and(|tab| tab.busy()) {
+            if conn.ask_on_primary {
+                if let Some(client) = conn.observer.as_ref().filter(|client| !client.is_closed()) {
+                    return Some(client.clone());
+                }
+            } else if let Some(client) = conn.ask.as_ref().filter(|client| !client.is_closed()) {
+                return Some(client.clone());
+            }
+        }
+        conn.observer
+            .as_ref()
+            .filter(|client| !client.is_closed())
             .cloned()
     }
 
@@ -1071,6 +1124,9 @@ impl GuiSession {
             let tab = self.workspace.tab_mut(tab_id).expect("known tab");
             tab.model.set_session(Some(session_id));
             tab.workspace = workspace.id;
+            if let Some(conn) = self.conns.get_mut(&tab_id) {
+                conn.info_synced = false;
+            }
         }
         Ok(())
     }
@@ -1121,18 +1177,61 @@ impl GuiSession {
                 if let Some(conn) = self.conns.get_mut(&tab_id) {
                     conn.observing = false;
                     conn.observer = None;
+                    conn.observed_session = None;
                 }
             }
         }
         Ok(())
     }
 
+    /// Make sure `tab_id` has a live observer attached to `session_id`.
+    async fn ensure_observe(&mut self, tab_id: u64, session_id: String) -> Result<()> {
+        let attached = self.conns.get(&tab_id).is_some_and(|conn| {
+            conn.observing
+                && conn.observed_session.as_deref() == Some(session_id.as_str())
+                && conn
+                    .observer
+                    .as_ref()
+                    .is_some_and(|client| !client.is_closed())
+        });
+        if attached {
+            return Ok(());
+        }
+        self.observe(tab_id, session_id).await
+    }
+
+    /// Attach (or re-attach) a watch on the session. A fresh replay needs a
+    /// connection without a stream slot already occupied, so an active watch
+    /// is replaced by a new connection.
     async fn observe(&mut self, tab_id: u64, session_id: String) -> Result<()> {
-        let observer = self
-            .endpoint
-            .connect_with_token(self.server_token.as_deref())
-            .await?;
-        let mut stream = observer.watch_session(session_id).await?;
+        let (client, reused) = match self.conns.get(&tab_id) {
+            Some(conn)
+                if !conn.observing
+                    && !(conn.ask_on_primary && conn.ask_task.is_some())
+                    && conn
+                        .observer
+                        .as_ref()
+                        .is_some_and(|client| !client.is_closed()) =>
+            {
+                (conn.observer.clone().expect("checked"), true)
+            }
+            _ => {
+                let endpoint = self.endpoint.clone();
+                let client = endpoint
+                    .connect_with_token(self.server_token.as_deref())
+                    .await?;
+                (client, false)
+            }
+        };
+        let mut stream = match client.watch_session(session_id.clone()).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                if !reused {
+                    client.close().await;
+                }
+                return Err(error.into());
+            }
+        };
         let tx = self.tab_tx.clone().expect("running event loop");
         let task = tokio::spawn(async move {
             while let Some(frame) = stream.next_frame().await {
@@ -1148,14 +1247,38 @@ impl GuiSession {
                 }
             }
         });
-        let conn = self.conns.entry(tab_id).or_default();
-        if let Some(previous) = conn.task.replace(task) {
-            previous.abort();
+        let mut previous_client = None;
+        let mut idle_ask = None;
+        {
+            let conn = self.conns.entry(tab_id).or_default();
+            if !reused && let Some(old_primary) = conn.observer.take() {
+                if conn.ask_on_primary && conn.ask_task.is_some() {
+                    // The running turn lives on the old primary connection.
+                    // Keep it alive as the ask connection, let the observer
+                    // take over event delivery, and stop forwarding duplicates.
+                    if let Some(task) = conn.ask_task.take() {
+                        task.abort();
+                    }
+                    idle_ask = conn.ask.take();
+                    conn.ask = Some(old_primary);
+                    conn.ask_on_primary = false;
+                } else {
+                    previous_client = Some(old_primary);
+                }
+            }
+            conn.observer = Some(client);
+            if let Some(previous) = conn.task.replace(task) {
+                previous.abort();
+            }
+            conn.observing = true;
+            conn.observed_session = Some(session_id);
         }
-        if let Some(previous) = conn.observer.replace(observer) {
+        if let Some(idle) = idle_ask {
+            idle.close().await;
+        }
+        if let Some(previous) = previous_client {
             previous.close().await;
         }
-        conn.observing = true;
         Ok(())
     }
 
@@ -1172,13 +1295,135 @@ impl GuiSession {
         }
     }
 
+    /// Restore observers for remembered tabs that are not focused, without
+    /// blocking the first snapshot. Every result flows back through the event
+    /// loop as a normal tab event, so the sidebar keeps its live pulses,
+    /// waiting forms, and background-job indicators.
+    async fn restore_tabs_in_background(&mut self) {
+        let active = self.workspace.active_id();
+        let mut jobs: Vec<(u64, String)> = Vec::new();
+        let mut children: Vec<u64> = Vec::new();
+        for tab in &self.workspace.tabs {
+            if tab.id == active {
+                continue;
+            }
+            let Some(session_id) = tab.model.session_id.clone() else {
+                continue;
+            };
+            if tab.parent_session_id.is_some() {
+                children.push(tab.id);
+            } else {
+                jobs.push((tab.id, session_id));
+            }
+        }
+        for child in children {
+            if let Err(error) = self.observe_child(child).await {
+                warn!("failed to restore child view {child}: {error}");
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let Some(out) = self.out_tx.clone() else {
+            return;
+        };
+        let endpoint = self.endpoint.clone();
+        let token = self.server_token.clone();
+        tokio::spawn(async move {
+            futures::stream::iter(jobs)
+                .for_each_concurrent(Some(RESTORE_CONCURRENCY), |(tab, session_id)| {
+                    let endpoint = endpoint.clone();
+                    let token = token.clone();
+                    let out = out.clone();
+                    async move {
+                        let result: gewu_client::Result<(Client, AskStream, Option<ServerInfo>)> =
+                            async {
+                                let client = endpoint.connect_with_token(token.as_deref()).await?;
+                                let info = client.info_for_session(&session_id).await.ok();
+                                let stream = client.watch_session(session_id.clone()).await?;
+                                Ok((client, stream, info))
+                            }
+                            .await;
+                        let _ = out.send(Deferred::Restore {
+                            tab,
+                            session_id,
+                            result: Box::new(result),
+                        });
+                    }
+                })
+                .await;
+        });
+    }
+
+    /// Merge a session's server-side workspace state into its tab, unless
+    /// another window published this view with its own workspace. Returns
+    /// whether the tab moved to a different workspace.
+    fn apply_session_info(&mut self, tab_id: u64, info: &ServerInfo) -> bool {
+        if self.conns.get(&tab_id).is_some_and(|conn| conn.info_synced) {
+            return false;
+        }
+        for workspace in &info.workspaces {
+            if !self.workspaces.iter().any(|root| root.id == workspace.id) {
+                self.workspaces.push(workspace.clone());
+            }
+        }
+        let shared_views = self.shared.snapshot().1;
+        let mut changed = false;
+        if let Some(tab) = self.workspace.tab_mut(tab_id) {
+            let listed = tab
+                .open_view()
+                .is_some_and(|view| shared_views.iter().any(|other| other.matches(&view)));
+            if !listed && tab.workspace != info.active_workspace {
+                tab.workspace = info.active_workspace.clone();
+                changed = true;
+            }
+        }
+        self.conns.entry(tab_id).or_default().info_synced = true;
+        if changed {
+            self.expanded_dirs.clear();
+            self.file_cache.clear();
+            self.publish_views();
+        }
+        changed
+    }
+
+    /// Reconcile a tab's workspace with the session's server-side workspace,
+    /// unless another window published this view with its own workspace.
+    async fn sync_active_workspace(
+        &mut self,
+        tab_id: u64,
+        session_id: &str,
+        client: &Client,
+    ) -> bool {
+        if self.conns.get(&tab_id).is_some_and(|conn| conn.info_synced) {
+            return false;
+        }
+        let Ok(info) = client.info_for_session(session_id).await else {
+            return false;
+        };
+        self.apply_session_info(tab_id, &info)
+    }
+
     async fn activate_active(&mut self, sender: &mut Sender) -> Result<()> {
         let tab_id = self.workspace.active_id();
-        if self.workspace.active_tab().parent_session_id.is_some() {
+        if self
+            .workspace
+            .tab(tab_id)
+            .is_some_and(|tab| tab.parent_session_id.is_some())
+        {
             if !self.conns.get(&tab_id).is_some_and(|c| c.observing) {
                 self.observe_child(tab_id).await?;
             }
             return self.send_status(sender).await;
+        }
+        let had_tree = self.file_cache.contains_key("");
+        let draft_other = self
+            .workspace
+            .tab(tab_id)
+            .is_some_and(|tab| tab.model.session_id.is_none() && tab.workspace != "cwd");
+        let mut tree_refreshed = false;
+        if draft_other && self.refresh_tree_cache().await.is_ok() {
+            tree_refreshed = true;
         }
         let Some(session_id) = self
             .workspace
@@ -1190,6 +1435,10 @@ impl GuiSession {
             // slow server must not delay activation.
             self.load_global_profiles(tab_id).await;
             self.send_status(sender).await?;
+            if tree_refreshed {
+                self.send_tabs(sender).await?;
+                self.send_file_tree(sender).await?;
+            }
             return Ok(());
         };
 
@@ -1203,14 +1452,32 @@ impl GuiSession {
             return Ok(());
         }
 
-        if !self.conns.get(&tab_id).is_some_and(|conn| conn.observing)
-            && let Err(error) = self.observe(tab_id, session_id.clone()).await
-        {
+        let client = self.client(tab_id).expect("just ensured");
+        let workspace_changed = self
+            .sync_active_workspace(tab_id, &session_id, &client)
+            .await;
+        let mut tree_loaded = self.file_cache.contains_key("");
+        if workspace_changed {
+            tree_loaded = false;
+        }
+        if let Err(error) = self.ensure_observe(tab_id, session_id.clone()).await {
             self.workspace
                 .tab_mut(tab_id)
                 .expect("active tab")
                 .model
                 .note(format!("could not observe session: {error}"));
+        }
+        if !tree_loaded
+            && (!had_tree || workspace_changed || draft_other)
+            && self.refresh_tree_cache().await.is_ok()
+        {
+            tree_loaded = self.file_cache.contains_key("");
+        }
+        if workspace_changed || draft_other {
+            self.send_tabs(sender).await?;
+        }
+        if tree_loaded && (!had_tree || workspace_changed || draft_other) {
+            self.send_file_tree(sender).await?;
         }
         let client = self.client(tab_id).expect("just ensured");
         if let Ok(Ok(list)) = tokio::time::timeout(
@@ -1385,14 +1652,20 @@ impl GuiSession {
                 .send_error(sender, "open children from their parent session")
                 .await;
         }
-        self.open_child_view(parent, child_id, true).await?;
+        self.open_child_view(parent, child_id, true, true).await?;
         self.send_active_full(sender).await
     }
 
     /// Open (or focus) a parent's child view. Shared-view sync passes
     /// `focus: false` so another browser's click does not steal this window's
     /// focus.
-    async fn open_child_view(&mut self, parent: u64, child_id: String, focus: bool) -> Result<u64> {
+    async fn open_child_view(
+        &mut self,
+        parent: u64,
+        child_id: String,
+        focus: bool,
+        connect: bool,
+    ) -> Result<u64> {
         let tab = self
             .workspace
             .tab_mut(parent)
@@ -1449,7 +1722,7 @@ impl GuiSession {
             tab.child = Some(Default::default());
             id
         };
-        if !self.conns.get(&id).is_some_and(|c| c.observing) {
+        if connect && !self.conns.get(&id).is_some_and(|c| c.observing) {
             self.observe_child(id).await?;
         }
         Ok(id)
@@ -1479,8 +1752,14 @@ impl GuiSession {
             if let Some(task) = conn.task.take() {
                 task.abort();
             }
+            if let Some(task) = conn.ask_task.take() {
+                task.abort();
+            }
             if let Some(observer) = conn.observer.take() {
                 observer.close().await;
+            }
+            if let Some(ask) = conn.ask.take() {
+                ask.close().await;
             }
         }
     }
@@ -1695,7 +1974,9 @@ impl GuiSession {
                         let history = self.workspace.tab_mut(tab).unwrap().child.as_mut().unwrap();
                         history.connecting = false;
                         history.error = Some(error.to_string());
-                        self.conns.entry(tab).or_default().observing = false;
+                        let conn = self.conns.entry(tab).or_default();
+                        conn.observing = false;
+                        conn.observed_session = None;
                         self.send_after_tab_change(tab, sender).await?;
                     }
                 }
@@ -1727,6 +2008,65 @@ impl GuiSession {
                 }
                 if joining {
                     self.load_child_history(tab, true).await?;
+                }
+            }
+            Deferred::Restore {
+                tab,
+                session_id,
+                result,
+            } => {
+                let result = *result;
+                let still_wanted = self.workspace.tab(tab).is_some_and(|view| {
+                    view.parent_session_id.is_none()
+                        && view.model.session_id.as_deref() == Some(session_id.as_str())
+                });
+                let occupied = self.conns.get(&tab).is_some_and(|conn| {
+                    conn.observing || (conn.ask_on_primary && conn.ask_task.is_some())
+                });
+                match result {
+                    Ok((client, mut stream, info)) => {
+                        if !still_wanted || occupied {
+                            client.close().await;
+                            return Ok(());
+                        }
+                        if let Some(info) = info
+                            && self.apply_session_info(tab, &info)
+                        {
+                            self.send_tabs(sender).await?;
+                        }
+                        let tx = self.tab_tx.clone().context("GUI tab channel unavailable")?;
+                        let task = tokio::spawn(async move {
+                            while let Some(frame) = stream.next_frame().await {
+                                if tx
+                                    .send(TabEvent {
+                                        tab_id: tab,
+                                        frame: Some(frame),
+                                        source: TabSource::Observer,
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        });
+                        let (previous_client, previous_task) = {
+                            let conn = self.conns.entry(tab).or_default();
+                            conn.observing = true;
+                            conn.observed_session = Some(session_id);
+                            (conn.observer.replace(client), conn.task.replace(task))
+                        };
+                        if let Some(previous) = previous_task {
+                            previous.abort();
+                        }
+                        if let Some(previous) = previous_client {
+                            previous.close().await;
+                        }
+                    }
+                    Err(error) => {
+                        if still_wanted {
+                            warn!("failed to restore observer for tab {tab}: {error}");
+                        }
+                    }
                 }
             }
         }
@@ -2095,7 +2435,7 @@ impl GuiSession {
                 if let Err(e) = self.ensure_session(tab).await {
                     return self.send_error(sender, e.to_string()).await;
                 }
-                let client = self.client(tab).expect("ensured");
+                let client = self.control_client(tab).expect("ensured");
                 match client
                     .switch_agent_at_with_base(agent.clone(), None, base)
                     .await
@@ -2138,7 +2478,7 @@ impl GuiSession {
                 if let Err(e) = self.ensure_session(tab).await {
                     return self.send_error(sender, e.to_string()).await;
                 }
-                let client = self.client(tab).expect("ensured");
+                let client = self.control_client(tab).expect("ensured");
                 match client.switch_model(model.clone()).await {
                     Ok((id, label, reasoning_effort, pending)) => {
                         let tab_state = self.workspace.tab_mut(tab).expect("known tab");
@@ -2158,7 +2498,7 @@ impl GuiSession {
                 if let Err(e) = self.ensure_session(tab).await {
                     return self.send_error(sender, e.to_string()).await;
                 }
-                let client = self.client(tab).expect("ensured");
+                let client = self.control_client(tab).expect("ensured");
                 match client.switch_reasoning_effort(effort.as_deref()).await {
                     Ok((id, effort, pending)) => {
                         let tab_state = self.workspace.tab_mut(tab).expect("known tab");
@@ -2347,6 +2687,14 @@ impl GuiSession {
                 request_id,
                 answers,
             } => {
+                if self.workspace.tab(tab).is_none() {
+                    return self.send_error(sender, "unknown tab").await;
+                }
+                if let Err(e) = self.ensure_client(tab).await {
+                    return self
+                        .send_error(sender, format!("could not answer question: {e}"))
+                        .await;
+                }
                 let Some(client) = self.client(tab) else {
                     return self.send_error(sender, "unknown tab").await;
                 };
@@ -2356,6 +2704,14 @@ impl GuiSession {
                 }
             }
             ClientMsg::RejectQuestion { tab, request_id } => {
+                if self.workspace.tab(tab).is_none() {
+                    return self.send_error(sender, "unknown tab").await;
+                }
+                if let Err(e) = self.ensure_client(tab).await {
+                    return self
+                        .send_error(sender, format!("could not dismiss question: {e}"))
+                        .await;
+                }
                 let Some(client) = self.client(tab) else {
                     return self.send_error(sender, "unknown tab").await;
                 };
@@ -2365,9 +2721,26 @@ impl GuiSession {
                 }
             }
             ClientMsg::Interrupt { tab } => {
-                if let Some(client) = self.client(tab)
-                    && let Err(e) = client.interrupt().await
-                {
+                if self.workspace.tab(tab).is_none() {
+                    return self.send_error(sender, "unknown tab").await;
+                }
+                if let Err(e) = self.ensure_client(tab).await {
+                    return self
+                        .send_error(sender, format!("could not interrupt: {e}"))
+                        .await;
+                }
+                let session_id = self
+                    .workspace
+                    .tab(tab)
+                    .and_then(|tab| tab.model.session_id.clone());
+                let Some(client) = self.client(tab) else {
+                    return self.send_error(sender, "unknown tab").await;
+                };
+                let result = match session_id.as_deref() {
+                    Some(session_id) => client.interrupt_session(session_id).await,
+                    None => client.interrupt().await,
+                };
+                if let Err(e) = result {
                     self.send_error(sender, format!("could not interrupt: {e}"))
                         .await?;
                 }
@@ -3142,6 +3515,17 @@ impl GuiSession {
                     .send_error(sender, format!("could not connect: {e}"))
                     .await;
             }
+            if !self
+                .conns
+                .get(&tab_id)
+                .is_some_and(|conn| conn.observing || conn.ask_on_primary)
+                && let Some(session_id) = self
+                    .workspace
+                    .tab(tab_id)
+                    .and_then(|tab| tab.model.session_id.clone())
+            {
+                let _ = self.ensure_observe(tab_id, session_id).await;
+            }
             let client = self.client(tab_id).expect("just ensured");
             return match client.steer(prompt.clone()).await {
                 Ok(()) => {
@@ -3191,7 +3575,40 @@ impl GuiSession {
             .workspace
             .tab(tab_id)
             .and_then(|tab| tab.model.session_id.clone());
-        let client = self.client(tab_id).expect("just ensured");
+        let observing = self.conns.get(&tab_id).is_some_and(|conn| {
+            conn.observing
+                && conn
+                    .observer
+                    .as_ref()
+                    .is_some_and(|client| !client.is_closed())
+        });
+        let (client, on_primary) = if observing {
+            match self.ensure_ask_client(tab_id).await {
+                Ok(client) => (client, false),
+                Err(e) => {
+                    self.workspace
+                        .tab_mut(tab_id)
+                        .expect("tab exists")
+                        .model
+                        .fail(format!("could not connect: {e}"));
+                    self.send_error(sender, format!("could not connect: {e}"))
+                        .await?;
+                    return self.send_after_tab_change(tab_id, sender).await;
+                }
+            }
+        } else {
+            if let Err(e) = self.ensure_client(tab_id).await {
+                self.workspace
+                    .tab_mut(tab_id)
+                    .expect("tab exists")
+                    .model
+                    .fail(format!("could not connect: {e}"));
+                self.send_error(sender, format!("could not connect: {e}"))
+                    .await?;
+                return self.send_after_tab_change(tab_id, sender).await;
+            }
+            (self.client(tab_id).expect("just ensured"), true)
+        };
         let workspace = self.workspace.tab(tab_id).map(|tab| tab.workspace.clone());
         let mut builder = client.ask(prompt.clone());
         if !attachments.is_empty() {
@@ -3219,7 +3636,7 @@ impl GuiSession {
                         tab.first_prompt = Some(prompt.clone());
                     }
                 }
-                if self.conns.get(&tab_id).is_some_and(|conn| conn.observing) {
+                if observing {
                     // The observer receives the authoritative new-turn snapshot;
                     // do not also apply the initiating connection's deltas.
                     drop(stream);
@@ -3233,7 +3650,12 @@ impl GuiSession {
                 };
                 let task = spawn_ask_forwarder(tab_id, stream, tab_tx.clone());
                 if let Some(conn) = self.conns.get_mut(&tab_id) {
-                    conn.task = Some(task);
+                    if let Some(previous) = conn.ask_task.replace(task) {
+                        previous.abort();
+                    }
+                    if on_primary {
+                        conn.ask_on_primary = true;
+                    }
                 }
                 // Push just the new user block: every streaming update that
                 // follows is targeted, so no full transcript render is needed.
@@ -3418,17 +3840,22 @@ impl GuiSession {
     async fn release_tab_conn(&mut self, tab_id: u64) {
         if let Some(mut conn) = self.conns.remove(&tab_id) {
             detach_views(&mut conn).await;
+            let observing = conn.observing;
             if let Some(task) = conn.task.take() {
-                if conn.observing {
+                task.abort();
+                let _ = task.await;
+            }
+            if let Some(task) = conn.ask_task.take() {
+                if observing {
                     task.abort();
                 }
                 let _ = task.await;
             }
-            if let Some(client) = conn.client.take() {
-                client.close().await;
-            }
             if let Some(observer) = conn.observer.take() {
                 observer.close().await;
+            }
+            if let Some(ask) = conn.ask.take() {
+                ask.close().await;
             }
         }
     }
@@ -3467,7 +3894,7 @@ impl GuiSession {
     /// and scroll position stay this window's own.
     async fn reconcile_views(&mut self, sender: &mut Sender) -> Result<()> {
         let focused = self.workspace.active_id();
-        if !self.apply_shared_views(false).await? {
+        if !self.apply_shared_views(false, true).await? {
             return Ok(());
         }
         self.ensure_history(self.workspace.active_id()).await?;
@@ -3484,12 +3911,12 @@ impl GuiSession {
     /// anything changed; [reconcile_views] pushes the result to the browser.
     /// Startup passes `force`, because restoring connections can move a tab to
     /// the workspace the server reports.
-    async fn apply_shared_views(&mut self, force: bool) -> Result<bool> {
+    async fn apply_shared_views(&mut self, force: bool, connect_new: bool) -> Result<bool> {
         let (rev, shared) = self.shared.snapshot();
         if !force && rev <= self.views_rev {
             return Ok(false);
         }
-        self.sync_views(&shared).await?;
+        self.sync_views(&shared, connect_new).await?;
         self.workspace.align_views(&shared);
         self.reported_views = self.current_views();
         self.views_rev = rev;
@@ -3499,7 +3926,7 @@ impl GuiSession {
     /// Open the shared views this window is missing and release the ones the
     /// set no longer lists. Nothing here stops an upstream session: the window
     /// that closed the view already did.
-    async fn sync_views(&mut self, shared: &[OpenView]) -> Result<()> {
+    async fn sync_views(&mut self, shared: &[OpenView], connect_new: bool) -> Result<()> {
         let preferred = self
             .workspace
             .tab(self.workspace.active_id())
@@ -3577,14 +4004,16 @@ impl GuiSession {
                 tab.workspace = view.workspace.clone();
                 seed_tab_model(tab, &self.models, self.model_label.as_deref());
             }
-            self.ensure_history(id).await?;
-            if let Err(error) = self.ensure_client(id).await {
-                warn!("could not connect shared view {session_id}: {error}");
-                deferred.push(view.clone());
-                continue;
-            }
-            if let Err(error) = self.observe(id, session_id.to_string()).await {
-                warn!("could not observe shared view {session_id}: {error}");
+            if connect_new {
+                self.ensure_history(id).await?;
+                if let Err(error) = self.ensure_client(id).await {
+                    warn!("could not connect shared view {session_id}: {error}");
+                    deferred.push(view.clone());
+                    continue;
+                }
+                if let Err(error) = self.ensure_observe(id, session_id.to_string()).await {
+                    warn!("could not observe shared view {session_id}: {error}");
+                }
             }
         }
         for view in missing
@@ -3610,7 +4039,10 @@ impl GuiSession {
                 deferred.push(view.clone());
                 continue;
             };
-            if let Err(error) = self.open_child_view(parent, child_id, false).await {
+            if let Err(error) = self
+                .open_child_view(parent, child_id, false, connect_new)
+                .await
+            {
                 warn!("could not open shared child view: {error}");
                 deferred.push(view.clone());
             }
@@ -3679,8 +4111,9 @@ impl GuiSession {
         if effects.terminal
             && let Some(conn) = self.conns.get_mut(&tab_id)
         {
+            conn.ask_on_primary = false;
             if !conn.observing {
-                conn.task = None;
+                conn.ask_task = None;
             }
             conn.last_stream_render = None;
         }
@@ -3715,7 +4148,7 @@ impl GuiSession {
             if !self.conns.get(&tab_id).is_some_and(|conn| conn.observing)
                 && let Some(session_id) = session_id
             {
-                self.observe(tab_id, session_id).await?;
+                self.ensure_observe(tab_id, session_id).await?;
             }
             if effects.active && !self.file_cache.contains_key("") {
                 self.send_refreshed_tree(sender).await?;
@@ -3832,11 +4265,14 @@ impl GuiSession {
             if let Some(task) = conn.task.take() {
                 task.abort();
             }
-            if let Some(client) = conn.client.take() {
-                client.close().await;
+            if let Some(task) = conn.ask_task.take() {
+                task.abort();
             }
             if let Some(observer) = conn.observer.take() {
                 observer.close().await;
+            }
+            if let Some(ask) = conn.ask.take() {
+                ask.close().await;
             }
         }
         self.admin.close().await;
@@ -3844,7 +4280,7 @@ impl GuiSession {
 }
 
 async fn detach_views(conn: &mut Conn) {
-    if let Some(client) = &conn.client {
+    if let Some(client) = conn.observer.as_ref().filter(|client| !client.is_closed()) {
         for view_id in conn.plugin_views.drain(..) {
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),

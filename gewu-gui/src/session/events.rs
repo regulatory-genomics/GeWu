@@ -575,6 +575,7 @@ pub(super) fn apply_tab_event(
                 if let Some(conn) = conn {
                     conn.observing = false;
                     conn.observer = None;
+                    conn.observed_session = None;
                 }
                 tab.model
                     .note("connection lost; will reconnect on next use");
