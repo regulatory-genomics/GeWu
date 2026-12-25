@@ -6,6 +6,9 @@ mod environment;
 mod execution;
 mod expert_api;
 mod expert_bindings;
+mod expert_run;
+use expert_run::ExpertRun;
+pub use expert_run::{ExpertReceipt, ExpertRunOptions};
 pub mod experts;
 pub(crate) mod host;
 mod inspection;
@@ -57,6 +60,12 @@ pub struct RunView {
     pub outputs: BTreeMap<String, BTreeMap<String, Value>>,
     pub nodes: Value,
     pub progress: Value,
+}
+
+enum Submission<'a> {
+    Inline,
+    Definition(&'a str, u32),
+    Expert(Arc<ExpertRun>),
 }
 
 struct ActiveRun {
@@ -411,12 +420,21 @@ impl WorkflowService {
             &package,
             self.host.clone(),
             self.store.clone(),
+            None,
         )?)?;
         Ok(package)
     }
 
-    fn verified_runtime(&self, package: &ExecutionPackage) -> Result<GraphRuntime<WorkflowState>> {
-        let runtime = self.bound_runtime(package)?;
+    fn verified_runtime(
+        &self,
+        package: &ExecutionPackage,
+        expert: Option<Arc<ExpertRun>>,
+    ) -> Result<GraphRuntime<WorkflowState>> {
+        ensure!(
+            expert.is_some() || !package.requires_host(),
+            "Cannot resume a process-local Expert invocation"
+        );
+        let runtime = self.bound_runtime(package, expert)?;
         for node in &package.plan.nodes {
             if !node.config["environment"].is_null() {
                 let environment = serde_json::from_value(node.config["environment"].clone())?;
@@ -444,13 +462,18 @@ impl WorkflowService {
         Ok(runtime)
     }
 
-    fn bound_runtime(&self, package: &ExecutionPackage) -> Result<GraphRuntime<WorkflowState>> {
+    fn bound_runtime(
+        &self,
+        package: &ExecutionPackage,
+        expert: Option<Arc<ExpertRun>>,
+    ) -> Result<GraphRuntime<WorkflowState>> {
         package.verify(&self.build)?;
         Ok(
             GraphRuntime::new(package.plan.validate_and_bind(&execution::registry(
                 package,
                 self.host.clone(),
                 self.store.clone(),
+                expert,
             )?)?)
             .with_store(self.store.clone())
             .with_options(RuntimeOptions {
@@ -513,8 +536,8 @@ impl WorkflowService {
                 .into());
             }
             ensure!(
-                package.source == source,
-                "Idempotency conflict: run_id already names different YAML"
+                package.source == source && !package.requires_host(),
+                "Idempotency conflict: run_id already names different YAML or a host invocation"
             );
             return self.get(owner, run_id).await;
         }
@@ -527,8 +550,15 @@ impl WorkflowService {
             )
             .into());
         }
-        self.submit_package(owner, &root, run_id, package, invocation, None)
-            .await
+        self.submit_package(
+            owner,
+            &root,
+            run_id,
+            package,
+            invocation,
+            Submission::Inline,
+        )
+        .await
     }
 
     async fn submit_package(
@@ -538,14 +568,19 @@ impl WorkflowService {
         run_id: &str,
         package: ExecutionPackage,
         invocation: InvocationContext,
-        definition: Option<(&str, u32)>,
+        submission: Submission<'_>,
     ) -> Result<RunView> {
         ensure!(
             identifier(run_id),
             "run_id must be 1..64 letters, digits, - or _"
         );
+        let (definition, expert) = match submission {
+            Submission::Inline => (None, None),
+            Submission::Definition(id, rev) => (Some((id, rev)), None),
+            Submission::Expert(run) => (None, Some(run)),
+        };
         let runtime = self
-            .verified_runtime(&package)?
+            .verified_runtime(&package, expert)?
             .with_invocation(InvocationContext {
                 working_directory: Some(root.to_path_buf()),
                 ..invocation
@@ -718,7 +753,8 @@ impl WorkflowService {
             record.status == "running",
             "Only interrupted, nonterminal runs can resume; cancellation/failure does not reset budgets"
         );
-        self.start(id, self.verified_runtime(&package)?).await?;
+        self.start(id, self.verified_runtime(&package, None)?)
+            .await?;
         self.get(owner, id).await
     }
 
@@ -740,7 +776,7 @@ impl WorkflowService {
         if !active {
             let package = self.saved_package(&mapping.package_digest).await?;
             // Cleanup needs the saved handlers, not a runnable model/interpreter.
-            self.start(id, self.bound_runtime(&package)?).await?;
+            self.start(id, self.bound_runtime(&package, None)?).await?;
         }
         self.get(owner, id).await
     }
@@ -957,7 +993,7 @@ impl WorkflowService {
                                 &run_id,
                                 package,
                                 invocation,
-                                Some((&workflow_id, revision)),
+                                Submission::Definition(&workflow_id, revision),
                             )
                             .await?,
                         )

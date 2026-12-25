@@ -64,6 +64,31 @@ impl LlmProvider for Provider {
                 std::future::pending::<()>().await;
             }
         }
+        if messages.contains("CALL_HOST") && !messages.contains("HOST_OK") {
+            assert_eq!(request["tools"], json!(["submit_answer"]));
+            return Ok(Box::pin(stream::iter([
+                Ok(ProviderEvent::ToolCallStart {
+                    id: "call".into(),
+                    name: "submit_answer".into(),
+                }),
+                Ok(ProviderEvent::ToolCallDelta {
+                    id: "call".into(),
+                    delta: "{}".into(),
+                }),
+                Ok(ProviderEvent::Usage {
+                    usage: gewu_core::types::TokenUsage {
+                        input_tokens: 12,
+                        ..Default::default()
+                    },
+                }),
+                Ok(ProviderEvent::Finish {
+                    reason: Some("tool_calls".into()),
+                }),
+            ])));
+        }
+        if messages.contains("PLAIN_EXPERT") {
+            assert_eq!(request["tools"], json!([]));
+        }
         if messages.contains("LOAD_COMPARATIVE") {
             let call = if !messages.contains("<skill_content") {
                 Some(("skill", json!({"name":"comparative"})))
@@ -1241,5 +1266,128 @@ async fn ensure_uses_the_explicit_environment_and_reports_slot_candidates() {
     assert!(
         unknown.to_string().contains("ENVIRONMENT_REQUIRED"),
         "{unknown}"
+    );
+}
+
+struct AnswerTool(&'static str, Arc<AtomicUsize>);
+
+#[async_trait]
+impl Tool for AnswerTool {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn description(&self) -> &str {
+        "Submit an answer"
+    }
+    fn schema(&self) -> schemars::schema::RootSchema {
+        schemars::schema_for!(BTreeMap<String, String>)
+    }
+    async fn execute(
+        &self,
+        _: Value,
+        _: &gewu_core::types::ToolContext,
+    ) -> Result<gewu_core::types::ToolResult, Box<dyn Error + Send + Sync>> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        Ok(gewu_core::types::ToolResult::new("answer", "HOST_OK"))
+    }
+}
+
+#[tokio::test]
+async fn host_tools_and_turn_limits_belong_to_one_expert_run() {
+    use gewu_server::workflows::ExpertRunOptions;
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    write_expert(&workspace.join("evolution"));
+    let catalog =
+        Arc::new(ExpertCatalog::new(root.path().join("cache"), ExpertConfig::default()).unwrap());
+    let prepared = catalog
+        .ensure_source(&workspace, "evolution", &Default::default())
+        .unwrap();
+    let source = format!(
+        "schema_version: 4\nname: expert\nnodes:\n - id: scientist\n   expert: {}\n   with: {{prompt: CALL_HOST}}\n   outputs: {{answer: {{type: text}}}}\n",
+        prepared.reference
+    );
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = service(pool, root.path(), catalog, calls.clone()).await;
+    let digest = service.check(&source, &workspace).unwrap().digest;
+    let options = |max_turns, counter: &Arc<AtomicUsize>| ExpertRunOptions {
+        expected_package_digest: digest.clone(),
+        max_turns,
+        tools: vec![Arc::new(AnswerTool("submit_answer", counter.clone()))],
+    };
+    let invoke = |id, opts| service.run_expert("owner", &workspace, id, &source, opts);
+    let a = Arc::new(AtomicUsize::new(0));
+    let b = Arc::new(AtomicUsize::new(0));
+    let mut stale = options(2, &a);
+    stale.expected_package_digest = "0".repeat(64);
+    let mut duplicate = options(2, &a);
+    duplicate.tools.push(duplicate.tools[0].clone());
+    let mut reserved = options(2, &a);
+    reserved.tools = vec![Arc::new(AnswerTool("workflow", a.clone()))];
+    let mut builtin = options(2, &a);
+    builtin.tools = vec![Arc::new(AnswerTool("apply_patch", a.clone()))];
+    for invalid in [options(0, &a), stale, duplicate, reserved, builtin] {
+        assert!(invoke("invalid", invalid).await.is_err());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let (success, limited) = tokio::join!(
+        invoke("success", options(3, &a)),
+        invoke("limited", options(1, &b))
+    );
+    let (run, receipt) = success.unwrap();
+    assert_eq!(run.status, "succeeded", "{run:?}");
+    assert_eq!(
+        run.outputs["scientist"]["answer"],
+        "accepted evolution evidence"
+    );
+    let receipt = receipt.unwrap();
+    assert_eq!(receipt.run_id, "success");
+    assert_eq!(receipt.node, "scientist");
+    assert_eq!(receipt.activation_id, run.nodes[0]["activation_id"]);
+    assert_eq!(receipt.package_digest, run.package_digest);
+    assert_eq!(receipt.model, "fixture");
+    assert_eq!(receipt.host_tools, ["submit_answer"]);
+    assert_eq!(receipt.max_turns, 3);
+    assert_eq!(receipt.usage.unwrap().input_tokens, 12);
+    let (failed, receipt) = limited.unwrap();
+    assert_eq!(failed.status, "failed", "{failed:?}");
+    assert!(
+        failed.nodes.to_string().contains("Max turns reached"),
+        "{failed:?}"
+    );
+    assert!(receipt.is_none());
+    assert_ne!(failed.package_digest, run.package_digest);
+    assert!(invoke("success", options(3, &a)).await.is_err());
+    assert_eq!((a.load(Ordering::SeqCst), b.load(Ordering::SeqCst)), (1, 1));
+    assert!(
+        service
+            .submit("owner", &workspace, "success", &source)
+            .await
+            .is_err()
+    );
+    let plain = source.replace("CALL_HOST", "PLAIN_EXPERT");
+    let (_, receipt) = service
+        .run_expert(
+            "owner",
+            &workspace,
+            "no-usage",
+            &plain,
+            ExpertRunOptions {
+                expected_package_digest: service.check(&plain, &workspace).unwrap().digest,
+                max_turns: 2,
+                tools: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(receipt.unwrap().usage.is_none());
+    service
+        .submit("owner", &workspace, "plain", &plain)
+        .await
+        .unwrap();
+    assert_eq!(
+        service.wait("owner", "plain").await.unwrap().status,
+        "succeeded"
     );
 }

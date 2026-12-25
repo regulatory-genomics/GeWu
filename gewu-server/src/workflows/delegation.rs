@@ -134,8 +134,15 @@ impl WorkflowService {
             }
         };
         let package = self.check_revision(&row, &root).await?;
-        self.submit_package(owner, &root, id, package, context, Some((id, 1)))
-            .await?;
+        self.submit_package(
+            owner,
+            &root,
+            id,
+            package,
+            context,
+            Submission::Definition(id, 1),
+        )
+        .await?;
         self.delegation_view(owner, id).await
     }
 }

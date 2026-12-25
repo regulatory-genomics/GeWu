@@ -87,6 +87,7 @@ pub(crate) fn registry(
     package: &ExecutionPackage,
     host: Arc<WorkflowHost>,
     store: Arc<dyn GraphStore>,
+    expert: Option<Arc<super::ExpertRun>>,
 ) -> anyhow::Result<BindingRegistry<WorkflowState>> {
     let mut registry = BindingRegistry::new(&package.build)?;
     registry.register_state_schema("workflow-state",1,json!({"type":"object","required":["results"],"properties":{"results":{"type":"object"},"loops":{"type":"object","additionalProperties":{"type":"object"}}},"additionalProperties":false}))?;
@@ -95,7 +96,9 @@ pub(crate) fn registry(
     for handler in ["workflow-agent", "workflow-script"] {
         let (host, store, calls, sources) =
             (host.clone(), store.clone(), calls.clone(), sources.clone());
+        let expert = expert.clone();
         registry.register_handler(handler, 1, move |state, ctx| {
+            let expert = expert.clone();
             let (host, store, calls, sources) =
                 (host.clone(), store.clone(), calls.clone(), sources.clone());
             async move {
@@ -103,7 +106,8 @@ pub(crate) fn registry(
                 // The handler owns the receiver; cleanup owns/drains the task.
                 let (sender, receiver) = tokio::sync::oneshot::channel();
                 let task = tokio::spawn(async move {
-                    let result = execute(state, ctx, host, store, &sources).await;
+                    let result =
+                        execute(state, ctx, host, store, &sources, expert.as_deref()).await;
                     let _ = sender.send(result.clone());
                     result
                 });
@@ -192,6 +196,7 @@ async fn execute(
     host: Arc<WorkflowHost>,
     store: Arc<dyn GraphStore>,
     sources: &BTreeMap<String, super::package::FrozenSourceBundle>,
+    expert: Option<&super::ExpertRun>,
 ) -> Result<WorkflowState, NodeError> {
     let node = config(&ctx)?;
     let root = ctx
@@ -222,11 +227,17 @@ async fn execute(
                     serde_json::to_string(previous).unwrap()
                 ));
             }
+            if let Some(run) = expert {
+                run.claim(&ctx)
+                    .map_err(|e| error("AGENT_RESOURCE", e, false))?;
+            } else if ctx.config.get("host_invocation").is_some() {
+                return Err(error("AGENT_RESOURCE", "Missing Expert host", false));
+            }
             let (mut agent, session) = host
-                .agent(&resource, &ctx)
+                .agent(&resource, &ctx, expert.map(|run| &run.options))
                 .await
                 .map_err(|e| error("AGENT_RESOURCE", e, false))?;
-            let unsafe_replay = resource.tools.contains_key("bash");
+            let unsafe_replay = expert.is_some() || resource.tools.contains_key("bash");
             let receipt =
                 json!({"session_id":session,"unsafe_replay":unsafe_replay,"drained":false});
             write_receipt(&root.join(".workflow-agent.json"), &receipt)?;
@@ -245,6 +256,9 @@ async fn execute(
             let output = output?;
             host.verify(&resource)
                 .map_err(|e| error("AGENT_RESOURCE", e, false))?;
+            if let Some(run) = expert {
+                run.record(&ctx, session, resource.model, agent.provider_usage());
+            }
             Value::String(output)
         }
         Some("@script@1") => {
