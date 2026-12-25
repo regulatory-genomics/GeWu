@@ -926,6 +926,23 @@ async fn frozen_expert_skill_beats_global_alias_calls_real_tools_and_reopens_wit
     let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let first = service(pool.clone(), root.path(), catalog.clone(), calls.clone()).await;
+    let ensured = first
+        .handle_expert(
+            &workspace,
+            serde_json::from_value(json!({"action":"ensure","source":"evolution"})).unwrap(),
+        )
+        .await;
+    assert_eq!(ensured["ok"], true, "{ensured}");
+    let manifest = &ensured["data"]["component_manifest"];
+    assert_eq!(
+        manifest["components"][0]["digest"],
+        prepared.expert.pin.sha256
+    );
+    let skill = &manifest["components"][1];
+    assert_eq!(skill["slot"], "comparative");
+    assert_eq!(skill["reference"], "gewu/comparative@0.1.0");
+    assert_eq!(skill["parent_id"], "expert:expert");
+    assert!(!manifest.to_string().contains("ORIGINAL_COMPANION"));
     let package = first.check(&source, &workspace).unwrap();
     assert_eq!(package.schema_version, 2);
     assert_eq!(
