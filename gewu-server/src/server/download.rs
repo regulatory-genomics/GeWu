@@ -70,7 +70,9 @@ async fn prepare(
     head_only: bool,
 ) -> Result<Response, DownloadError> {
     authorize(&state, &headers)?;
-    let root = session_root(&state, &query.session_id).await?;
+    let root = super::session_workspace_root(&state, &query.session_id)
+        .await
+        .map_err(DownloadError::internal)?;
     let path = super::resolve_workspace_path(&root, &query.path)
         .map_err(|error| DownloadError::BadRequest(error.to_string()))?;
     let metadata = std::fs::metadata(&path)
@@ -87,38 +89,23 @@ async fn prepare(
 }
 
 fn authorize(state: &ServerState, headers: &HeaderMap) -> Result<(), DownloadError> {
-    let Some(expected) = state.token.as_deref() else {
-        return Ok(());
-    };
-    let supplied = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if supplied == Some(expected) {
+    if token_authorized(state, headers) {
         Ok(())
     } else {
         Err(DownloadError::Unauthorized)
     }
 }
 
-/// Resolve the workspace root for a session, falling back to the stored
-/// session workspace and finally `cwd`, mirroring session creation.
-async fn session_root(state: &ServerState, session_id: &str) -> Result<String, DownloadError> {
-    {
-        let sessions = state.sessions.lock().await;
-        if let Some(session) = sessions.get(session_id) {
-            return Ok(session.workspace.path.clone());
-        }
-    }
-    let stored = gewu_storage::session_workspace(&state.bootstrap.pool, session_id)
-        .await
-        .map_err(DownloadError::internal)?;
-    let workspace_id = stored.unwrap_or_else(|| "cwd".to_string());
-    let workspace = state
-        .workspace(&workspace_id)
-        .or_else(|_| state.workspace("cwd"))
-        .map_err(DownloadError::internal)?;
-    Ok(workspace.path)
+/// Whether the request carries the server token, when one is configured.
+pub(super) fn token_authorized(state: &ServerState, headers: &HeaderMap) -> bool {
+    let Some(expected) = state.token.as_deref() else {
+        return true;
+    };
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        == Some(expected)
 }
 
 async fn file_response(

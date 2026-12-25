@@ -9,6 +9,7 @@
 //! Then every client sends `{"op":"initialize","views":null}` (or saved views).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Json;
@@ -16,9 +17,10 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
+use futures::StreamExt;
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -26,7 +28,7 @@ use tokio::time::timeout;
 use tracing::{info, warn};
 
 use crate::cli::Endpoint;
-use crate::download::DownloadTickets;
+use crate::download::{DownloadTickets, UploadKind};
 use crate::protocol::{ClientMsg, OpenViews, ServerMsg};
 use crate::session::{GuiSession, SessionServices};
 use crate::shared_views::SharedViews;
@@ -118,6 +120,7 @@ pub fn router(state: AppState) -> Router {
         .route("/fonts/{name}", get(font))
         .route("/api/config", get(config))
         .route("/download/{ticket}", get(download).head(download_head))
+        .route("/upload/{ticket}", post(upload))
         .route("/preview/{ticket}", get(preview))
         .route(
             "/plugin-data/{ticket}/{*path}",
@@ -288,6 +291,146 @@ async fn proxy_download(state: AppState, ticket: String, head_only: bool) -> Res
         )
             .into_response()
     })
+}
+
+/// Largest workspace file a browser may stream through the GUI.
+const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+/// Largest attachment a browser may stream through the GUI.
+const MAX_ATTACHMENT_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+
+/// Stream one ticket-authorized upload to the upstream HTTP endpoint.
+async fn upload(
+    State(state): State<AppState>,
+    Path(ticket): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let Ok(id) = uuid::Uuid::parse_str(&ticket) else {
+        return (StatusCode::NOT_FOUND, "upload link is invalid or expired").into_response();
+    };
+    let Some((kind, session_id, name)) = state.downloads.take_upload(&id) else {
+        return (StatusCode::NOT_FOUND, "upload link is invalid or expired").into_response();
+    };
+    let (path, limit) = match kind {
+        UploadKind::Workspace => ("/upload", MAX_UPLOAD_BYTES),
+        UploadKind::Attachment => ("/upload/attachment", MAX_ATTACHMENT_UPLOAD_BYTES),
+    };
+    let declared = content_length(&headers);
+    if declared.is_some_and(|length| length > limit as u64) {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            upload_limit_message(kind, limit),
+        )
+            .into_response();
+    }
+
+    let url = format!("{}{path}", state.server_http.trim_end_matches('/'));
+    let mut request = state
+        .http_client
+        .post(&url)
+        .query(&[("session_id", session_id.as_str()), ("name", name.as_str())]);
+    if let Some(token) = state.server_token.as_deref() {
+        request = request.bearer_auth(token);
+    }
+    if let Some(length) = declared {
+        request = request.header(header::CONTENT_LENGTH, length);
+    }
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let body = limited_upload_body(body, limit, Arc::clone(&exceeded));
+    let request = request.body(reqwest::Body::wrap_stream(body));
+    let upstream = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            if exceeded.load(Ordering::Relaxed) {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    upload_limit_message(kind, limit),
+                )
+                    .into_response();
+            }
+            return (StatusCode::BAD_GATEWAY, format!("upload failed: {error}")).into_response();
+        }
+    };
+    let status = StatusCode::from_u16(upstream.status().as_u16())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+    let bytes = match upstream.bytes().await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return (StatusCode::BAD_GATEWAY, format!("upload failed: {error}")).into_response();
+        }
+    };
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(value) = content_type {
+        builder = builder.header(header::CONTENT_TYPE, value);
+    }
+    builder.body(Body::from(bytes)).unwrap_or_else(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("upload response failed: {error}"),
+        )
+            .into_response()
+    })
+}
+
+fn content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
+}
+
+fn upload_limit_message(kind: UploadKind, limit: usize) -> String {
+    match kind {
+        UploadKind::Workspace => {
+            format!("file exceeds the {} MB upload limit", limit / (1024 * 1024))
+        }
+        UploadKind::Attachment => {
+            format!("attachment exceeds the {} MB limit", limit / (1024 * 1024))
+        }
+    }
+}
+
+/// Relay the browser body while enforcing the same cap as the upstream route.
+fn limited_upload_body(
+    body: Body,
+    limit: usize,
+    exceeded: Arc<AtomicBool>,
+) -> impl futures::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send + 'static {
+    let stream = body.into_data_stream();
+    futures::stream::unfold(
+        (stream, 0usize, false),
+        move |(mut stream, mut total, failed)| {
+            let exceeded = Arc::clone(&exceeded);
+            async move {
+                if failed {
+                    return None;
+                }
+                match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        total = total.saturating_add(chunk.len());
+                        if total > limit {
+                            exceeded.store(true, Ordering::Relaxed);
+                            let error = std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "upload exceeds the size limit",
+                            );
+                            Some((Err(error), (stream, total, true)))
+                        } else {
+                            Some((Ok(chunk), (stream, total, false)))
+                        }
+                    }
+                    Some(Err(error)) => {
+                        let error = std::io::Error::other(error.to_string());
+                        Some((Err(error), (stream, total, true)))
+                    }
+                    None => None,
+                }
+            }
+        },
+    )
 }
 
 async fn preview(State(state): State<AppState>, Path(ticket): Path<String>) -> Response {
@@ -844,6 +987,7 @@ mod tests {
                     json!({"type":"error", "id":id, "error":"session deletion forbidden by test upstream"}),
                 ],
                 "ping" => vec![json!({"type": "pong", "id": id})],
+                "auth" => vec![json!({"type": "auth", "id": id, "ok": true})],
                 "usage" => vec![json!({
                     "type": "usage", "id": id, "used_tokens": 1000, "context_limit": 10000,
                     "measured": true,
@@ -2180,6 +2324,279 @@ mod tests {
                 }
             }
         }).await.unwrap();
+    }
+
+    type UploadRecords =
+        Arc<std::sync::Mutex<Vec<(String, String, String, Option<String>, Vec<u8>)>>>;
+
+    async fn spawn_fake_upload_http() -> (String, UploadRecords) {
+        let records: UploadRecords = Arc::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/upload", post(fake_upload_handler))
+            .route("/upload/attachment", post(fake_upload_handler))
+            .with_state(records.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), records)
+    }
+
+    async fn fake_upload_handler(
+        State(records): State<UploadRecords>,
+        uri: axum::http::Uri,
+        headers: HeaderMap,
+        axum::extract::Query(query): axum::extract::Query<
+            std::collections::HashMap<String, String>,
+        >,
+        body: Body,
+    ) -> Response {
+        let bytes = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        let name = query.get("name").cloned().unwrap_or_default();
+        let session_id = query.get("session_id").cloned().unwrap_or_default();
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        records.lock().unwrap().push((
+            uri.path().to_string(),
+            session_id,
+            name.clone(),
+            auth,
+            bytes.clone(),
+        ));
+        axum::Json(json!({"name": name, "bytes": bytes.len()})).into_response()
+    }
+
+    async fn prepare_upload(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        request: u64,
+        name: &str,
+        attachment: bool,
+    ) -> Value {
+        ws.send(WsMessage::text(
+            json!({"op": "prepare_upload", "request": request, "name": name, "attachment": attachment})
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+        loop {
+            let value = next_json(ws).await;
+            if value["type"] == "upload_ready" {
+                return value;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_upload_streams_large_file_through_http() {
+        let upstream = spawn_fake_upstream().await;
+        let (http_base, records) = spawn_fake_upload_http().await;
+        let addr = spawn_gui(AppState {
+            endpoint: Endpoint::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: upstream.port(),
+            },
+            server_http: http_base,
+            server_token: Some("server-secret".to_string()),
+            ..test_state(None)
+        })
+        .await;
+        let mut ws = connect_gui(addr, Value::Null).await;
+        let snapshot = next_json(&mut ws).await;
+        assert_eq!(snapshot["type"], "snapshot");
+
+        let ready = prepare_upload(&mut ws, 7, "../少年.MP4", false).await;
+        assert_eq!(ready["request"], 7);
+        assert_eq!(ready["name"], "少年.MP4");
+        assert_eq!(ready["error"], Value::Null);
+        let url = ready["url"].as_str().unwrap().to_string();
+        assert!(url.starts_with("/upload/"), "{url}");
+
+        // Larger than the 1 MiB WebSocket frame the old base64 path used.
+        let payload: Vec<u8> = (0u8..=255).cycle().take(2 * 1024 * 1024 + 5).collect();
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("http://{addr}{url}"))
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        assert_eq!(body["name"], "少年.MP4");
+        assert_eq!(body["bytes"], payload.len());
+        {
+            let records = records.lock().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].0, "/upload");
+            assert_eq!(records[0].1, "sess-1");
+            assert_eq!(records[0].2, "少年.MP4");
+            assert_eq!(records[0].3.as_deref(), Some("Bearer server-secret"));
+            assert_eq!(records[0].4, payload);
+        }
+
+        // Tickets are single-use.
+        let reused = client
+            .post(format!("http://{addr}{url}"))
+            .body("again")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reused.status(), StatusCode::NOT_FOUND);
+
+        // The browser socket stayed up throughout.
+        ws.send(WsMessage::text(json!({"op": "refresh_tree"}).to_string()))
+            .await
+            .unwrap();
+        let tree = loop {
+            let value = next_json(&mut ws).await;
+            if value["type"] == "file_tree" {
+                break value;
+            }
+        };
+        assert!(tree["html"].as_str().unwrap().contains("data-tree-upload"));
+    }
+
+    #[tokio::test]
+    async fn prepare_upload_streams_attachments_to_the_session_store() {
+        let upstream = spawn_fake_upstream().await;
+        let (http_base, records) = spawn_fake_upload_http().await;
+        let addr = spawn_gui(AppState {
+            endpoint: Endpoint::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: upstream.port(),
+            },
+            server_http: http_base,
+            ..test_state(None)
+        })
+        .await;
+        let mut ws = connect_gui(addr, Value::Null).await;
+        let snapshot = next_json(&mut ws).await;
+        assert_eq!(snapshot["type"], "snapshot");
+
+        let ready = prepare_upload(&mut ws, 8, "shot.png", true).await;
+        assert_eq!(ready["error"], Value::Null);
+        let url = ready["url"].as_str().unwrap().to_string();
+        let payload = b"\x89PNG data".to_vec();
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}{url}"))
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let records = records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, "/upload/attachment");
+        assert_eq!(records[0].1, "sess-1");
+        assert_eq!(records[0].2, "shot.png");
+        assert_eq!(records[0].4, payload);
+    }
+
+    #[tokio::test]
+    async fn prepare_upload_reports_invalid_names_as_upload_errors() {
+        let upstream = spawn_fake_upstream().await;
+        let addr = spawn_gui(AppState {
+            endpoint: Endpoint::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: upstream.port(),
+            },
+            ..test_state(None)
+        })
+        .await;
+        let mut ws = connect_gui(addr, Value::Null).await;
+        let snapshot = next_json(&mut ws).await;
+        assert_eq!(snapshot["type"], "snapshot");
+
+        let ready = prepare_upload(&mut ws, 9, "..", false).await;
+        assert_eq!(ready["url"], Value::Null);
+        assert!(
+            ready["error"]
+                .as_str()
+                .unwrap()
+                .contains("not a valid file name"),
+            "{ready}"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_rejects_declared_oversize_bodies_before_forwarding() {
+        let upstream = spawn_fake_upstream().await;
+        let (http_base, records) = spawn_fake_upload_http().await;
+        let addr = spawn_gui(AppState {
+            endpoint: Endpoint::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: upstream.port(),
+            },
+            server_http: http_base,
+            ..test_state(None)
+        })
+        .await;
+        let mut ws = connect_gui(addr, Value::Null).await;
+        let snapshot = next_json(&mut ws).await;
+        assert_eq!(snapshot["type"], "snapshot");
+        let ready = prepare_upload(&mut ws, 10, "big.bin", false).await;
+        let url = ready["url"].as_str().unwrap().to_string();
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "POST {url} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_UPLOAD_BYTES + 1
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+            .await
+            .expect("timed out reading the rejection")
+            .unwrap();
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 413"), "{text}");
+        assert!(text.contains("upload limit"), "{text}");
+        assert!(records.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_files_rejects_oversize_websocket_payload_without_dropping_connection() {
+        let upstream = spawn_fake_upstream().await;
+        let addr = spawn_gui(AppState {
+            endpoint: Endpoint::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: upstream.port(),
+            },
+            ..test_state(None)
+        })
+        .await;
+        let mut ws = connect_gui(addr, Value::Null).await;
+        let snapshot = next_json(&mut ws).await;
+        assert_eq!(snapshot["type"], "snapshot");
+
+        let payload = "A".repeat(512 * 1024 + 1);
+        ws.send(WsMessage::text(
+            json!({"op":"upload_files","files":[{"name":"big.bin","content_base64":payload}]})
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+        let error = loop {
+            let value = next_json(&mut ws).await;
+            if value["type"] == "error" {
+                break value;
+            }
+        };
+        assert!(
+            error["message"].as_str().unwrap().contains("too large"),
+            "{error}"
+        );
+        // The browser socket and its upstream connection are still usable.
+        let ready = prepare_upload(&mut ws, 11, "ok.bin", false).await;
+        assert!(ready["url"].is_string(), "{ready}");
     }
 
     #[tokio::test]

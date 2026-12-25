@@ -29,7 +29,7 @@ pub struct Cli {
     #[arg(long, env = "GEWU_SERVER", default_value = "ws://127.0.0.1:8420")]
     pub server: String,
 
-    /// Upstream HTTP file-download endpoint
+    /// Upstream HTTP file-transfer endpoint (downloads and uploads)
     #[arg(
         long,
         env = "GEWU_SERVER_HTTP",

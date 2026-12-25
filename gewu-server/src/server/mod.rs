@@ -56,6 +56,7 @@ mod download;
 mod subagents;
 mod tasks;
 mod transport;
+mod upload;
 mod workspaces;
 
 pub use transport::MAX_LINE_BYTES;
@@ -66,7 +67,7 @@ pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_WS_PORT: u16 = 8420;
 /// Default port for the TCP listener.
 pub const DEFAULT_TCP_PORT: u16 = 8421;
-/// Default port for the HTTP file-download listener.
+/// Default port for the HTTP file-transfer listener.
 pub const DEFAULT_HTTP_PORT: u16 = 8422;
 
 /// Shared server context handed to each connection handler.
@@ -1034,7 +1035,7 @@ pub async fn serve(
     info!("gewu server listening:");
     info!("  WebSocket: ws://{}", ws_addr);
     info!("  TCP (newline-delimited JSON): {}", tcp_addr);
-    info!("  HTTP downloads: http://{}", http_addr);
+    info!("  HTTP files: http://{}", http_addr);
     if state.token.is_some() {
         info!("authentication required (clients send the 'auth' op first)");
     }
@@ -1057,7 +1058,9 @@ pub async fn serve(
         conn_tx.clone(),
     ));
     tasks.spawn(accept_loop(tcp_listener, Transport::Tcp, conn_tx.clone()));
-    let http_router = download::router(state.clone()).merge(state.bootstrap.plugins.data_router());
+    let http_router = download::router(state.clone())
+        .merge(upload::router(state.clone()))
+        .merge(state.bootstrap.plugins.data_router());
     tasks.spawn(async move {
         if let Err(error) = axum::serve(http_listener, http_router).await {
             warn!("HTTP listener failed: {error}");
@@ -2570,6 +2573,29 @@ fn resolve_workspace_path(root: &str, path: &str) -> Result<PathBuf, RequestErro
     Ok(Path::new(root).join(path))
 }
 
+/// Resolve the workspace root for a session, falling back to the stored
+/// session workspace and finally `cwd`, mirroring session creation.
+async fn session_workspace_root(
+    state: &ServerState,
+    session_id: &str,
+) -> Result<String, RequestError> {
+    {
+        let sessions = state.sessions.lock().await;
+        if let Some(session) = sessions.get(session_id) {
+            return Ok(session.workspace.path.clone());
+        }
+    }
+    let stored = gewu_storage::session_workspace(&state.bootstrap.pool, session_id)
+        .await
+        .map_err(|error| RequestError::Failed(error.to_string()))?;
+    let workspace_id = stored.unwrap_or_else(|| "cwd".to_string());
+    state
+        .workspace(&workspace_id)
+        .or_else(|_| state.workspace("cwd"))
+        .map(|workspace| workspace.path)
+        .map_err(|error| RequestError::Failed(error.to_string()))
+}
+
 /// Refresh a session under a fresh claim.
 ///
 /// A finishing turn may have applied a queued switch between this
@@ -4006,15 +4032,11 @@ async fn handle_request(
             path,
             content_base64,
         } => {
-            const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
             // Only a bare file name is accepted: uploads land in the
             // working-directory root, and the browser-provided name is
             // untrusted. Directory components are stripped, so traversal
             // like `../evil` collapses to `evil`.
-            let name = std::path::Path::new(&path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+            let name = upload::bare_file_name(&path)
                 .ok_or_else(|| RequestError::Invalid("path must be a file name".into()))?;
             use base64::Engine as _;
             let bytes = base64::engine::general_purpose::STANDARD
@@ -4022,10 +4044,10 @@ async fn handle_request(
                 .map_err(|e| {
                     RequestError::Invalid(format!("content_base64 is not valid base64: {e}"))
                 })?;
-            if bytes.len() > MAX_UPLOAD_BYTES {
+            if bytes.len() > upload::MAX_UPLOAD_BYTES {
                 return Err(RequestError::Invalid(format!(
                     "file exceeds the {} MB upload limit",
-                    MAX_UPLOAD_BYTES / (1024 * 1024)
+                    upload::MAX_UPLOAD_BYTES / (1024 * 1024)
                 )));
             }
             let root = session
@@ -4061,14 +4083,10 @@ async fn handle_request(
             name,
             content_base64,
         } => {
-            const MAX_ATTACHMENT_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
             // Only a bare file name is accepted; the store is per-session, so
             // a same-name re-attach replaces the earlier file instead of
             // colliding across sessions or workspace files.
-            let name = std::path::Path::new(&name)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+            let name = upload::bare_file_name(&name)
                 .ok_or_else(|| RequestError::Invalid("name must be a file name".into()))?;
             use base64::Engine as _;
             let bytes = base64::engine::general_purpose::STANDARD
@@ -4076,10 +4094,10 @@ async fn handle_request(
                 .map_err(|e| {
                     RequestError::Invalid(format!("content_base64 is not valid base64: {e}"))
                 })?;
-            if bytes.len() > MAX_ATTACHMENT_UPLOAD_BYTES {
+            if bytes.len() > upload::MAX_ATTACHMENT_UPLOAD_BYTES {
                 return Err(RequestError::Invalid(format!(
                     "attachment exceeds the {} MB limit",
-                    MAX_ATTACHMENT_UPLOAD_BYTES / (1024 * 1024)
+                    upload::MAX_ATTACHMENT_UPLOAD_BYTES / (1024 * 1024)
                 )));
             }
             let session = session.as_ref().ok_or_else(|| {
@@ -8776,6 +8794,135 @@ mod tests {
         };
         assert!(err.to_string().contains("upload limit"), "{err}");
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    async fn add_upload_session(state: &Arc<ServerState>, id: &str, root: &std::path::Path) {
+        let mut session = plain_session();
+        session.session_id = id.to_string();
+        session.workspace = gewu_protocol::WorkspaceSummary {
+            id: "cwd".into(),
+            path: root.to_string_lossy().to_string(),
+            name: None,
+        };
+        state.sessions.lock().await.insert(id.to_string(), session);
+    }
+
+    #[tokio::test]
+    async fn http_upload_streams_large_files_into_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let state = server_state_with(TestLlm::plain());
+        add_upload_session(&state, "sess-upload", root.path()).await;
+
+        // Well above the 1 MiB WebSocket frame limit that broke base64 uploads.
+        let payload: Vec<u8> = (0u8..=255).cycle().take(2 * 1024 * 1024 + 17).collect();
+        let uploaded = upload::store_upload(
+            &state,
+            upload::UploadKind::Workspace,
+            "sess-upload",
+            "../clip.mp4",
+            Some(payload.len() as u64),
+            axum::body::Body::from(payload.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(uploaded.name, "clip.mp4");
+        assert_eq!(uploaded.bytes, payload.len() as u64);
+        assert_eq!(
+            std::fs::read(root.path().join("clip.mp4")).unwrap(),
+            payload
+        );
+        // Only the final file remains; the staging file was renamed away.
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn http_upload_rejects_oversize_and_partial_bodies() {
+        let root = tempfile::tempdir().unwrap();
+        let state = server_state_with(TestLlm::plain());
+        add_upload_session(&state, "sess-upload", root.path()).await;
+
+        let error = upload::store_upload(
+            &state,
+            upload::UploadKind::Workspace,
+            "sess-upload",
+            "big.bin",
+            Some(upload::MAX_UPLOAD_BYTES as u64 + 1),
+            axum::body::Body::from("ignored"),
+        )
+        .await
+        .err()
+        .expect("oversize upload must be rejected");
+        match error {
+            upload::UploadError::TooLarge(message) => {
+                assert!(message.contains("upload limit"), "{message}")
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+
+        let stream = futures::stream::iter(vec![
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"partial")),
+            Err(std::io::Error::other("connection reset")),
+        ]);
+        let result = upload::store_upload(
+            &state,
+            upload::UploadKind::Workspace,
+            "sess-upload",
+            "interrupted.bin",
+            None,
+            axum::body::Body::from_stream(stream),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(upload::UploadError::BadRequest(_))),
+            "an interrupted body must fail the upload"
+        );
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn http_upload_stores_attachments_in_the_session_store() {
+        let root = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let mut state = server_state_with(TestLlm::plain());
+        Arc::get_mut(&mut state).unwrap().bootstrap.attachment_store = store.path().to_path_buf();
+        add_upload_session(&state, "sess-attach", root.path()).await;
+
+        let payload = b"\x89PNG data".to_vec();
+        let uploaded = upload::store_upload(
+            &state,
+            upload::UploadKind::Attachment,
+            "sess-attach",
+            "shot.png",
+            Some(payload.len() as u64),
+            axum::body::Body::from(payload.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(uploaded.name, "shot.png");
+        assert_eq!(
+            std::fs::read(store.path().join("sess-attach").join("shot.png")).unwrap(),
+            payload
+        );
+        assert!(!root.path().join("shot.png").exists());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn http_upload_auth_requires_the_server_token() {
+        let state = server_state_with_token(TestLlm::plain(), Some("secret"));
+        let mut headers = axum::http::HeaderMap::new();
+        assert!(!download::token_authorized(&state, &headers));
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer wrong".parse().unwrap(),
+        );
+        assert!(!download::token_authorized(&state, &headers));
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer secret".parse().unwrap(),
+        );
+        assert!(download::token_authorized(&state, &headers));
     }
 
     #[tokio::test]

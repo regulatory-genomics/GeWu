@@ -1090,6 +1090,9 @@ import {mountChat} from '/chat-ui/chat.js';
         void startDownload(message.url);
         break;
       }
+      case "upload_ready":
+        uploadReadyReply(message);
+        break;
       case "preview_ready": {
         if (typeof message.url !== "string" || !message.url.startsWith("/preview/")) break;
         const pending = state.previewWindow;
@@ -2924,7 +2927,8 @@ import {mountChat} from '/chat-ui/chat.js';
   // -- file upload ---------------------------------------------------------
 
   // Uploads always land in the working-directory root; the server sanitizes
-  // names and enforces the size cap.
+  // names and enforces the size cap. The body streams over HTTP so large
+  // files never ride the WebSocket's frame limit.
   const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 
   function bytesToBase64(buffer) {
@@ -2937,6 +2941,52 @@ import {mountChat} from '/chat-ui/chat.js';
     return btoa(binary);
   }
 
+  const uploadPending = new Map();
+  let uploadRequest = 0;
+
+  function prepareUpload(name, attachment) {
+    return new Promise((resolve, reject) => {
+      const request = ++uploadRequest;
+      const timer = setTimeout(() => {
+        uploadPending.delete(request);
+        reject(Error("Upload preparation timed out"));
+      }, 30000);
+      uploadPending.set(request, { resolve, reject, timer });
+      if (!send({ op: "prepare_upload", request, name, attachment: !!attachment })) {
+        clearTimeout(timer);
+        uploadPending.delete(request);
+        reject(Error("Not connected to gewu-gui"));
+      }
+    });
+  }
+
+  function uploadReadyReply(message) {
+    const pending = uploadPending.get(message.request);
+    if (!pending) return;
+    uploadPending.delete(message.request);
+    clearTimeout(pending.timer);
+    if (message.error || typeof message.url !== "string") {
+      pending.reject(Error(message.error || "Upload preparation failed"));
+    } else {
+      pending.resolve(message.url);
+    }
+  }
+
+  async function streamUpload(name, file, attachment) {
+    const url = await prepareUpload(name, attachment);
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+    if (!response.ok) {
+      const message = (await response.text()).trim() || `Upload failed (${response.status})`;
+      throw Error(message);
+    }
+    const result = await response.json().catch(() => ({}));
+    return { name: result.name || name, bytes: Number.isFinite(result.bytes) ? result.bytes : file.size };
+  }
+
   async function uploadFiles(fileList) {
     const files = [...fileList].filter((file) => file.size <= MAX_UPLOAD_BYTES);
     const skipped = fileList.length - files.length;
@@ -2944,13 +2994,17 @@ import {mountChat} from '/chat-ui/chat.js';
       showAlert(`Skipped ${skipped} file(s) over the 50 MB upload limit`, "warning");
     }
     if (!files.length) return;
-    const payloads = await Promise.all(
-      files.map(async (file) => ({
-        name: file.name,
-        content_base64: bytesToBase64(await file.arrayBuffer()),
-      })),
-    );
-    send({ op: "upload_files", files: payloads });
+    let uploaded = 0;
+    for (const file of files) {
+      try {
+        const result = await streamUpload(file.name, file, false);
+        toast(`Uploaded ${result.name} (${Math.floor(result.bytes / 1024)} kB)`);
+        uploaded++;
+      } catch (error) {
+        showAlert(`Could not upload '${file.name}': ${error.message}`, "error");
+      }
+    }
+    if (uploaded) send({ op: "refresh_tree" });
   }
 
   el.fileUpload = document.getElementById("file-upload");
@@ -2961,13 +3015,17 @@ import {mountChat} from '/chat-ui/chat.js';
 
   // -- ask attachments -----------------------------------------------------
 
-  // Inline base64 ceiling for a single attachment; the server enforces the
-  // same 20 MB bound and anything larger (or non-media) is stored in the
-  // session's attachment store and referenced by name instead.
-  const MAX_INLINE_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+  // Inline base64 rides the WebSocket ask frame (capped at 1 MiB upstream),
+  // so only small images/PDFs ride inline and the inline total stays under
+  // half that cap; everything else streams to the session's attachment store
+  // and is referenced by name instead.
+  const MAX_INLINE_ATTACHMENT_BYTES = 256 * 1024;
+  const MAX_INLINE_TOTAL_BASE64 = 512 * 1024;
   const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
   const ATTACHMENT_MEDIA_TYPES = (mime) =>
     mime === "application/pdf" || mime.startsWith("image/");
+  const inlineAttachmentBytes = () =>
+    state.attachments.reduce((total, attachment) => total + (attachment.data?.length || 0), 0);
 
   function renderAttachments() {
     el.attachments.classList.toggle("hidden", !state.attachments.length);
@@ -3008,36 +3066,42 @@ import {mountChat} from '/chat-ui/chat.js';
   async function addAttachmentFiles(fileList) {
     if (activeView()?.parent_session_id) {showAlert('Attachments are unavailable in child views');return;}
     for (const file of [...fileList]) {
+      const name = file.name || "pasted-image.png";
       const mime = file.type || "application/octet-stream";
       if (file.size > MAX_ATTACHMENT_BYTES) {
         showAlert(
-          `Can't attach ${file.name} — over the ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB attachment limit`,
+          `Can't attach ${name} — over the ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB attachment limit`,
           "warning",
         );
         continue;
       }
-      if (file.size <= MAX_INLINE_ATTACHMENT_BYTES && ATTACHMENT_MEDIA_TYPES(mime)) {
+      const encodedSize = Math.ceil(file.size / 3) * 4;
+      if (
+        file.size <= MAX_INLINE_ATTACHMENT_BYTES &&
+        inlineAttachmentBytes() + encodedSize <= MAX_INLINE_TOTAL_BASE64 &&
+        ATTACHMENT_MEDIA_TYPES(mime)
+      ) {
         // Small images and PDFs ride inline so the model sees them directly.
         state.attachments.push({
-          name: file.name || "pasted-image.png",
+          name,
           mime_type: mime,
           data: bytesToBase64(await file.arrayBuffer()),
         });
       } else {
         // Large or non-media files are stored in the session's attachment
         // store (outside every workspace) and referenced by name; the agent
-        // inspects them via the path the server resolves. The attach op is
-        // processed before the ask on the same connection, so the file
-        // exists when the server resolves the attachment.
-        send({
-          op: "attach_files",
-          files: [{ name: file.name, content_base64: bytesToBase64(await file.arrayBuffer()) }],
-        });
-        state.attachments.push({
-          name: file.name,
-          mime_type: mime,
-          path: file.name,
-        });
+        // inspects them via the path the server resolves. Wait for the
+        // streamed upload so the file exists before a later ask resolves it.
+        try {
+          const result = await streamUpload(name, file, true);
+          state.attachments.push({
+            name: result.name,
+            mime_type: mime,
+            path: result.name,
+          });
+        } catch (error) {
+          showAlert(`Could not attach '${name}': ${error.message}`, "error");
+        }
       }
     }
     renderAttachments();

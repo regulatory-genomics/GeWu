@@ -24,7 +24,7 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = server::DEFAULT_TCP_PORT)]
     pub tcp_port: u16,
 
-    /// Port for the HTTP file-download listener
+    /// Port for the HTTP file-transfer (download/upload) listener
     #[arg(long, default_value_t = server::DEFAULT_HTTP_PORT)]
     pub http_port: u16,
 

@@ -299,6 +299,15 @@ pub enum ClientMsg {
     },
     /// Refresh the file tree.
     RefreshTree,
+    /// Mint a single-use URL for streaming one upload over HTTP. The body
+    /// never rides the WebSocket, so large files stay under its frame cap.
+    PrepareUpload {
+        request: u64,
+        name: String,
+        /// Store in the session's attachment store instead of the workspace.
+        #[serde(default)]
+        attachment: bool,
+    },
     /// Upload files into the working-directory root. Names are sanitized
     /// server-side; contents are base64-encoded.
     UploadFiles {
@@ -499,6 +508,14 @@ pub enum ServerMsg {
     PreviewReady {
         url: String,
     },
+    /// Reply to `prepare_upload`: a single-use same-origin upload URL, or an
+    /// error when the name or active session is unusable.
+    UploadReady {
+        request: u64,
+        name: String,
+        url: Option<String>,
+        error: Option<String>,
+    },
     /// Close the file preview overlay.
     ClosePreview,
     /// Show or refresh the workflow graph zoom panel.
@@ -690,6 +707,28 @@ mod tests {
                 path: "docs/a.html".into()
             }
         );
+        assert_eq!(
+            serde_json::from_str::<ClientMsg>(
+                r#"{"op":"prepare_upload","request":9,"name":"clip.mp4"}"#
+            )
+            .unwrap(),
+            ClientMsg::PrepareUpload {
+                request: 9,
+                name: "clip.mp4".into(),
+                attachment: false,
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<ClientMsg>(
+                r#"{"op":"prepare_upload","request":10,"name":"shot.png","attachment":true}"#
+            )
+            .unwrap(),
+            ClientMsg::PrepareUpload {
+                request: 10,
+                name: "shot.png".into(),
+                attachment: true,
+            }
+        );
     }
 
     #[test]
@@ -850,6 +889,17 @@ mod tests {
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["type"], "download_ready");
         assert_eq!(json["url"], "/download/abc");
+
+        let msg = ServerMsg::UploadReady {
+            request: 9,
+            name: "clip.mp4".to_string(),
+            url: Some("/upload/abc".to_string()),
+            error: None,
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["type"], "upload_ready");
+        assert_eq!(json["request"], 9);
+        assert_eq!(json["url"], "/upload/abc");
     }
 
     #[test]

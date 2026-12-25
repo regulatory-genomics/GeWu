@@ -32,7 +32,7 @@ browser, so the server does not need to be exposed to every browser.
 | `--host` | `127.0.0.1` | Host the GUI's HTTP/WebSocket listener binds to; use `0.0.0.0` for remote browsers |
 | `--port` | `8430` | Port for the GUI's HTTP and WebSocket listener |
 | `--server` | `ws://127.0.0.1:8420` | Upstream server: `ws://`, `wss://`, or `tcp://host:port` (also `GEWU_SERVER`) |
-| `--server-http` | `http://127.0.0.1:8422` | Upstream HTTP file-download endpoint (also `GEWU_SERVER_HTTP`) |
+| `--server-http` | `http://127.0.0.1:8422` | Upstream HTTP file-transfer endpoint (also `GEWU_SERVER_HTTP`) |
 | `--token` | — | Shared token required from browsers (also `GEWU_GUI_TOKEN`) |
 | `--allow-anonymous` | off | Permit a non-loopback bind without a token |
 | `--open` | off | Open the GUI in the default browser after starting |
@@ -65,7 +65,11 @@ reverse proxy, TLS, and a strong token.
 
 File uploads (picker or drag-and-drop) are part of the same surface: they
 write into the upstream server's working-directory root, capped at 50 MB per
-file, with traversal names sanitized and existing files overwritten.
+file, with traversal names sanitized and existing files overwritten. The
+browser streams the raw file to a single-use same-origin `/upload/<ticket>`
+URL, which the GUI streams to the upstream HTTP endpoint with the server token;
+the WebSocket message caps do not bound upload size. Large attachments use the
+same streamed path into the session's attachment store.
 
 Downloads use a separate HTTP path because a browser download cannot carry the
 WebSocket auth frame. Right-clicking a file or folder in the tree offers

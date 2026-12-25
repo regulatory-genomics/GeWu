@@ -55,7 +55,7 @@ struct Cli {
     #[arg(long, default_value_t = 0)]
     tcp_port: u16,
 
-    /// HTTP file-download port of the agent server (0 = pick a free port)
+    /// HTTP file-transfer port of the agent server (0 = pick a free port)
     #[arg(long, default_value_t = 0)]
     http_port: u16,
 

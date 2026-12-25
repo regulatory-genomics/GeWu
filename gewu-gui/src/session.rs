@@ -79,6 +79,10 @@ impl Drop for Conn {
 const STREAM_INTERVAL: Duration = Duration::from_millis(100);
 /// How many remembered tabs restore their upstream watches at once.
 const RESTORE_CONCURRENCY: usize = 8;
+/// The server caps inbound WebSocket lines at 1 MiB. The legacy base64 upload
+/// ops reject payloads above this so they fail cleanly instead of killing the
+/// tab's connection; the browser now streams uploads over HTTP instead.
+const MAX_WS_UPLOAD_BASE64_BYTES: usize = 512 * 1024;
 
 /// A workflow run whose graph the zoom panel is showing.
 struct ZoomTarget {
@@ -3323,6 +3327,69 @@ impl GuiSession {
             ClientMsg::RefreshTree => {
                 self.send_refreshed_tree(sender).await?;
             }
+            ClientMsg::PrepareUpload {
+                request,
+                name,
+                attachment,
+            } => {
+                let reply = |name: String, url: Option<String>, error: Option<String>| {
+                    ServerMsg::UploadReady {
+                        request,
+                        name,
+                        url,
+                        error,
+                    }
+                };
+                let Some(clean) = sanitize_upload_name(&name) else {
+                    send_msg(
+                        sender,
+                        &reply(
+                            name.clone(),
+                            None,
+                            Some(format!("'{name}' is not a valid file name")),
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                if attachment && self.workspace.active_tab().parent_session_id.is_some() {
+                    send_msg(
+                        sender,
+                        &reply(
+                            clean,
+                            None,
+                            Some("attachments are unavailable in child views".into()),
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                if let Err(error) = self.file_client().await {
+                    send_msg(
+                        sender,
+                        &reply(clean, None, Some(format!("could not connect: {error}"))),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                let tab_id = self.workspace.active_id();
+                let session_id = self
+                    .workspace
+                    .tab(tab_id)
+                    .and_then(|tab| tab.model.session_id.clone());
+                let message = match session_id {
+                    Some(session_id) => {
+                        let id = if attachment {
+                            self.downloads.mint_attachment(session_id, clean.clone())
+                        } else {
+                            self.downloads.mint_upload(session_id, clean.clone())
+                        };
+                        reply(clean, Some(format!("/upload/{id}")), None)
+                    }
+                    None => reply(clean, None, Some("no active session to upload to".into())),
+                };
+                send_msg(sender, &message).await?;
+            }
             ClientMsg::UploadFiles { files } => {
                 let client = self.file_client().await?;
                 let mut uploaded = Vec::new();
@@ -3332,6 +3399,12 @@ impl GuiSession {
                         failures.push(format!("'{}' is not a valid file name", file.name));
                         continue;
                     };
+                    if file.content_base64.len() > MAX_WS_UPLOAD_BASE64_BYTES {
+                        failures.push(format!(
+                            "'{name}' is too large for the WebSocket upload path"
+                        ));
+                        continue;
+                    }
                     use base64::Engine as _;
                     let bytes = match base64::engine::general_purpose::STANDARD
                         .decode(file.content_base64.as_bytes())
@@ -3367,6 +3440,12 @@ impl GuiSession {
                         failures.push(format!("'{}' is not a valid file name", file.name));
                         continue;
                     };
+                    if file.content_base64.len() > MAX_WS_UPLOAD_BASE64_BYTES {
+                        failures.push(format!(
+                            "'{name}' is too large for the WebSocket attachment path"
+                        ));
+                        continue;
+                    }
                     use base64::Engine as _;
                     let bytes = match base64::engine::general_purpose::STANDARD
                         .decode(file.content_base64.as_bytes())

@@ -21,7 +21,7 @@ pub struct UpArgs {
     pub ws_port: u16,
     /// TCP port (`0` = pick a free port).
     pub tcp_port: u16,
-    /// HTTP file-download port (`0` = pick a free port).
+    /// HTTP file-transfer port (`0` = pick a free port).
     pub http_port: u16,
     /// Host the web GUI binds to.
     pub gui_host: String,
