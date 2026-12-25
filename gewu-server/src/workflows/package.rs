@@ -100,6 +100,18 @@ impl ExecutionPackage {
         self.authoring = Some(authoring);
         self.preparation = Some(preparation);
         self.experts = experts;
+        self.reseal()?;
+        Ok(self)
+    }
+
+    pub(super) fn requires_host(&self) -> bool {
+        self.plan
+            .nodes
+            .iter()
+            .any(|node| node.config.get("host_invocation").is_some())
+    }
+
+    pub(super) fn reseal(&mut self) -> Result<()> {
         self.digest = self.content_digest()?;
         for node in &mut self.plan.nodes {
             node.config["package_digest"] = json!(self.digest);
@@ -108,7 +120,7 @@ impl ExecutionPackage {
             serde_json::to_vec(&self)?.len() <= 16 * 1024 * 1024,
             "Execution package exceeds 16 MiB"
         );
-        Ok(self)
+        Ok(())
     }
 
     pub fn verify(&self, build: &str) -> Result<()> {

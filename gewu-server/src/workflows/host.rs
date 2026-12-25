@@ -561,10 +561,45 @@ impl WorkflowHost {
         }
     }
 
+    pub(super) fn check_expert_tools(
+        &self,
+        resource: &ResolvedAgent,
+        tools: &[Arc<dyn Tool>],
+        bound: bool,
+    ) -> Result<()> {
+        ensure!(
+            tools.is_empty()
+                || (!bound
+                    && self
+                        .sandboxes
+                        .as_ref()
+                        .and_then(|s| s.for_agent(&resource.base))
+                        .is_none()),
+            "Scoped Experts require a scoped tool adapter"
+        );
+        let policy = registry::profile_tool_policy(&resource.base, &self.agents, tools);
+        let mut names = BTreeSet::new();
+        for tool in tools {
+            let name = tool.name();
+            ensure!(
+                gewu_tools::workflow::definition::identifier(name)
+                    && !FORBIDDEN.contains(&name)
+                    && !registry::RESERVED_ADDITIONAL_TOOL_NAMES.contains(&name)
+                    && !resource.tools.contains_key(name)
+                    && !resource.cli_tools.contains_key(name),
+                "Invalid or reserved host tool: {name}"
+            );
+            ensure!(names.insert(name), "Duplicate host tool: {name}");
+            ensure!(!policy.is_denied(name), "Profile denies host tool: {name}");
+        }
+        Ok(())
+    }
+
     pub(crate) async fn agent(
         &self,
         resource: &ResolvedAgent,
         context: &NodeContext,
+        expert: Option<&super::ExpertRunOptions>,
     ) -> Result<(Agent, String)> {
         self.verify(resource)?;
         let root = context
@@ -596,10 +631,12 @@ impl WorkflowHost {
             });
         }
         let (tools, _) = self.profile(&resource.base, skills, root)?;
-        let tools: Vec<Arc<dyn Tool>> = tools
+        let mut tools: Vec<Arc<dyn Tool>> = tools
             .into_iter()
             .filter(|t| resource.tools.contains_key(t.name()))
             .collect();
+        let external = expert.map_or(&[][..], |e| e.tools.as_slice());
+        tools.extend_from_slice(external);
         let policy = self
             .sandboxes
             .as_ref()
@@ -637,8 +674,11 @@ impl WorkflowHost {
             .with_tool_policy(registry::profile_tool_policy(
                 &resource.base,
                 &self.agents,
-                &[],
+                external,
             ));
+        if let Some(options) = expert {
+            builder = builder.max_turns(Some(options.max_turns));
+        }
         if let Some(scope) = scope {
             builder = builder.with_filesystem_scope(scope);
         }
@@ -761,7 +801,7 @@ mod tests {
             config: json!({"environment": null}),
             ..Default::default()
         };
-        let (agent, _) = host.agent(&resolved, &context).await.unwrap();
+        let (agent, _) = host.agent(&resolved, &context, None).await.unwrap();
         assert!(agent.filesystem_scope().is_some());
         assert!(
             !agent
@@ -786,7 +826,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            changed.agent(&resolved, &context).await.is_err(),
+            changed.agent(&resolved, &context, None).await.is_err(),
             "A frozen read-only shell must not become an unrestricted shell after alias reconfiguration"
         );
     }
@@ -814,7 +854,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            changed.agent(&resolved, &context).await.is_err(),
+            changed.agent(&resolved, &context, None).await.is_err(),
             "The same schema does not imply the same image/tool settings"
         );
     }

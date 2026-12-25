@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use crate::config::AgentEntry;
 use crate::tool_policy;
 
-const RESERVED_ADDITIONAL_TOOL_NAMES: &[&str] = &[
+pub(crate) const RESERVED_ADDITIONAL_TOOL_NAMES: &[&str] = &[
     "apply_patch",
     "write_file",
     "edit_file",

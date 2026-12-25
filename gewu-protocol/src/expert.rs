@@ -333,6 +333,38 @@ pub struct PreparedTool {
     pub binding: Value,
 }
 
+/// Portable identities for the selected slots of a composed Expert. Only pins
+/// cross this boundary; skill content and local tool bindings stay on the host.
+pub fn component_manifest(
+    expert: &ContentPin,
+    skills: &BTreeMap<String, PreparedSkill>,
+    tools: &BTreeMap<String, PreparedTool>,
+) -> Result<Value, String> {
+    let mut components = Vec::with_capacity(1 + skills.len() + tools.len());
+    let mut add = |kind: &str, slot: &str, pin: &ContentPin| -> Result<(), String> {
+        if slot.trim().is_empty() || pin.reference.trim().is_empty() || !digest_valid(&pin.sha256) {
+            return Err(format!("invalid {kind} pin for slot {slot}"));
+        }
+        let mut item = serde_json::json!({
+            "id": format!("{kind}:{slot}"), "kind": kind, "slot": slot,
+            "reference": pin.reference, "digest": pin.sha256,
+        });
+        if kind != "expert" {
+            item["parent_id"] = Value::from("expert:expert");
+        }
+        components.push(item);
+        Ok(())
+    };
+    add("expert", "expert", expert)?;
+    for (slot, skill) in skills {
+        add("skill", slot, &skill.pin)?;
+    }
+    for (slot, tool) in tools {
+        add("tool", slot, &tool.pin)?;
+    }
+    Ok(serde_json::json!({"schema_version": 1, "components": components}))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreparedDataset {
@@ -808,4 +840,34 @@ where
         }
     }
     deserializer.deserialize_map(Unique(std::marker::PhantomData))
+}
+
+#[test]
+fn component_manifest_keeps_only_pins_and_rejects_invalid_digests() {
+    let pin = ContentPin {
+        reference: "org/expert@1.0.0".into(),
+        sha256: "a".repeat(64),
+    };
+    let tool = PreparedTool {
+        pin: ContentPin {
+            reference: "org/tool@1.0.0".into(),
+            sha256: "b".repeat(64),
+        },
+        interface: ToolInterface::Cli {
+            executables: vec!["tool".into()],
+        },
+        binding: Value::from("private"),
+        identity: Value::from("local"),
+    };
+    let mut tools = BTreeMap::from([("analysis".into(), tool)]);
+    let manifest = component_manifest(&pin, &BTreeMap::new(), &tools).unwrap();
+    assert_eq!(
+        manifest["components"][1],
+        serde_json::json!({
+            "id":"tool:analysis", "slot":"analysis", "kind":"tool", "parent_id":"expert:expert",
+            "reference":"org/tool@1.0.0", "digest":"b".repeat(64),
+        })
+    );
+    tools.get_mut("analysis").unwrap().pin.sha256.clear();
+    assert!(component_manifest(&pin, &BTreeMap::new(), &tools).is_err());
 }

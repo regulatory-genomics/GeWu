@@ -89,6 +89,13 @@ impl WorkflowService {
                     };
                     match gewu_tools::expert::compose(&prepared.expert, &invocation) {
                         Ok(composed) => {
+                            value["component_manifest"] =
+                                gewu_protocol::expert::component_manifest(
+                                    &composed.pin,
+                                    &composed.skills,
+                                    &composed.tools,
+                                )
+                                .map_err(anyhow::Error::msg)?;
                             value["recipe_digest"] = json!(composed.recipe_digest);
                             value["blockers"] = json!([]);
                         }
