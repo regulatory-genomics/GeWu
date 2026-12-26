@@ -14,9 +14,6 @@ pub const MAX_LINES: usize = 2000;
 /// Maximum bytes to retain before truncation.
 pub const MAX_BYTES: usize = 50 * 1024;
 
-/// Directory name for storing truncated output files.
-pub const TRUNCATION_DIR: &str = "truncation";
-
 struct TruncationPlan {
     preview: String,
     removed: usize,
@@ -57,14 +54,15 @@ fn plan_truncation(text: &str, max_lines: usize, max_bytes: usize) -> Option<Tru
 /// Service for truncating long tool outputs.
 ///
 /// The `TruncationService` limits the size of tool outputs by truncating
-/// them to a maximum number of lines or bytes. When output is truncated,
+/// them to a maximum number of lines or bytes. When output is truncated and
+/// a storage directory was configured with [`with_dir`](Self::with_dir),
 /// the full content is saved to a file and a placeholder message is
-/// returned instead.
+/// returned instead. Without a directory, nothing is written to disk.
 #[derive(Clone)]
 pub struct TruncationService {
     max_lines: usize,
     max_bytes: usize,
-    truncation_dir: PathBuf,
+    truncation_dir: Option<PathBuf>,
     filesystem_scope: Option<Arc<FilesystemScope>>,
 }
 
@@ -78,18 +76,21 @@ impl TruncationService {
     /// Creates a new `TruncationService` with default limits.
     ///
     /// Default limits are 2000 lines or 50KB, whichever is reached first.
+    /// No output directory is configured, so truncated output is summarized
+    /// without spooling the full text; call [`with_dir`](Self::with_dir) to
+    /// save it.
     pub fn new() -> Self {
         Self {
             max_lines: MAX_LINES,
             max_bytes: MAX_BYTES,
-            truncation_dir: PathBuf::from(TRUNCATION_DIR),
+            truncation_dir: None,
             filesystem_scope: None,
         }
     }
 
     /// Sets a custom directory for storing truncated files.
     pub fn with_dir(mut self, dir: PathBuf) -> Self {
-        self.truncation_dir = dir;
+        self.truncation_dir = Some(dir);
         self
     }
 
@@ -135,21 +136,21 @@ impl TruncationService {
                 output_path: None,
             };
         };
-        let file_name = format!("tool_{}.txt", uuid::Uuid::new_v4());
-        let file_path = self.truncation_dir.join(&file_name);
-
-        let output_path = if let Some(scope) = &self.filesystem_scope {
-            crate::filesystem::io::create_new(
-                scope,
-                std::path::Path::new("/"),
-                &file_path,
-                text.as_bytes(),
-            )
-            .ok()
-        } else {
-            let dir_created = std::fs::create_dir_all(&self.truncation_dir).is_ok();
-            (dir_created && std::fs::write(&file_path, text).is_ok()).then_some(file_path)
-        };
+        let output_path = self.truncation_dir.as_ref().and_then(|dir| {
+            let file_path = dir.join(format!("tool_{}.txt", uuid::Uuid::new_v4()));
+            if let Some(scope) = &self.filesystem_scope {
+                crate::filesystem::io::create_new(
+                    scope,
+                    std::path::Path::new("/"),
+                    &file_path,
+                    text.as_bytes(),
+                )
+                .ok()
+            } else {
+                let dir_created = std::fs::create_dir_all(dir).is_ok();
+                (dir_created && std::fs::write(&file_path, text).is_ok()).then_some(file_path)
+            }
+        });
         let hint = if output_path.is_some() {
             "The tool call succeeded but the output was truncated. \
             Full output saved to the file above. \
@@ -163,7 +164,7 @@ impl TruncationService {
             plan.preview, plan.removed, plan.unit, hint
         );
 
-        if output_path.is_none() {
+        if output_path.is_none() && self.truncation_dir.is_some() {
             tracing::warn!("Failed to write truncation file in authorized storage");
         }
 
@@ -224,21 +225,35 @@ mod tests {
 
     #[test]
     fn test_truncation_by_lines() {
-        let service = TruncationService::new();
+        let dir = tempfile::tempdir().unwrap();
+        let service = TruncationService::new().with_dir(dir.path().to_path_buf());
         let text: String = (0..3000).map(|i| format!("line {}\n", i)).collect();
         let result = service.truncate(&text);
         assert!(result.truncated);
-        assert!(result.output_path.is_some());
+        let path = result.output_path.expect("saved full output");
+        assert!(path.starts_with(dir.path()));
+        assert!(path.exists());
         assert!(result.content.contains("truncated"));
     }
 
     #[test]
     fn test_truncation_by_bytes() {
-        let service = TruncationService::new();
+        let dir = tempfile::tempdir().unwrap();
+        let service = TruncationService::new().with_dir(dir.path().to_path_buf());
         let line = "x".repeat(100);
         let text: String = (0..600).map(|_| format!("{}\n", line)).collect();
         let result = service.truncate(&text);
         assert!(result.truncated);
         assert!(result.output_path.is_some());
+    }
+
+    #[test]
+    fn truncation_without_a_directory_skips_spooling() {
+        let service = TruncationService::new();
+        let text: String = (0..3000).map(|i| format!("line {}\n", i)).collect();
+        let result = service.truncate(&text);
+        assert!(result.truncated);
+        assert!(result.output_path.is_none());
+        assert!(result.content.contains("could not be saved"));
     }
 }
