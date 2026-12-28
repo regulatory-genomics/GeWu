@@ -1,7 +1,9 @@
 use crate::mcp::types::*;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,10 +31,12 @@ enum Transport {
     Sse {
         client: reqwest::Client,
         endpoint: String,
+        headers: HeaderMap,
     },
     HttpPost {
         client: reqwest::Client,
         url: String,
+        headers: HeaderMap,
     },
 }
 
@@ -54,7 +58,7 @@ impl McpClient {
             McpServerConfig::Stdio { command, args, env } => {
                 Self::connect_stdio(command, args, env).await
             }
-            McpServerConfig::Sse { url } => Self::connect_sse(url).await,
+            McpServerConfig::Sse { url, headers } => Self::connect_sse(url, headers).await,
         }
     }
 
@@ -115,11 +119,12 @@ impl McpClient {
         })
     }
 
-    async fn connect_sse(url: &str) -> Result<Self> {
+    async fn connect_sse(url: &str, configured_headers: &HashMap<String, String>) -> Result<Self> {
+        let headers = build_headers(configured_headers)?;
         let client = reqwest::Client::new();
         let response = client
             .get(url)
-            .header("Accept", "text/event-stream")
+            .headers(with_accept(&headers, "text/event-stream"))
             .send()
             .await
             .context("Failed to connect to SSE endpoint")?;
@@ -131,6 +136,7 @@ impl McpClient {
                 transport: Arc::new(Mutex::new(Transport::HttpPost {
                     client,
                     url: url.to_string(),
+                    headers,
                 })),
                 pending_requests: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 next_id: Arc::new(Mutex::new(1)),
@@ -226,6 +232,7 @@ impl McpClient {
             transport: Arc::new(Mutex::new(Transport::Sse {
                 client,
                 endpoint: endpoint_url,
+                headers,
             })),
             pending_requests,
             next_id: Arc::new(Mutex::new(1)),
@@ -395,8 +402,17 @@ impl McpClient {
                     stdin.flush().await?;
                     Ok(None)
                 }
-                Transport::Sse { client, endpoint } => {
-                    let response = client.post(endpoint.as_str()).json(&request).send().await?;
+                Transport::Sse {
+                    client,
+                    endpoint,
+                    headers,
+                } => {
+                    let response = client
+                        .post(endpoint.as_str())
+                        .headers(post_headers(headers))
+                        .json(&request)
+                        .send()
+                        .await?;
                     if !response.status().is_success() {
                         return Err(anyhow::anyhow!(
                             "Failed to send request via SSE: {}",
@@ -405,11 +421,14 @@ impl McpClient {
                     }
                     Ok(None)
                 }
-                Transport::HttpPost { client, url } => {
+                Transport::HttpPost {
+                    client,
+                    url,
+                    headers,
+                } => {
                     let response = client
                         .post(url.as_str())
-                        .header("Accept", "application/json, text/event-stream")
-                        .header("Content-Type", "application/json")
+                        .headers(post_headers(headers))
                         .json(&request)
                         .send()
                         .await?;
@@ -583,8 +602,17 @@ impl McpClient {
                 stdin.write_all(b"\n").await?;
                 stdin.flush().await?;
             }
-            Transport::Sse { client, endpoint } => {
-                let response = client.post(endpoint.as_str()).json(&request).send().await?;
+            Transport::Sse {
+                client,
+                endpoint,
+                headers,
+            } => {
+                let response = client
+                    .post(endpoint.as_str())
+                    .headers(post_headers(headers))
+                    .json(&request)
+                    .send()
+                    .await?;
                 if !response.status().is_success() {
                     return Err(anyhow::anyhow!(
                         "Failed to send notification via SSE: {}",
@@ -592,11 +620,14 @@ impl McpClient {
                     ));
                 }
             }
-            Transport::HttpPost { client, url } => {
+            Transport::HttpPost {
+                client,
+                url,
+                headers,
+            } => {
                 let response = client
                     .post(url.as_str())
-                    .header("Accept", "application/json, text/event-stream")
-                    .header("Content-Type", "application/json")
+                    .headers(post_headers(headers))
                     .json(&request)
                     .send()
                     .await?;
@@ -610,5 +641,116 @@ impl McpClient {
             }
         }
         Ok(())
+    }
+}
+
+fn is_sensitive_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "authorization"
+        || lower == "proxy-authorization"
+        || lower == "cookie"
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("token")
+        || lower.contains("secret")
+}
+
+fn build_headers(config: &HashMap<String, String>) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    for (name, value) in config {
+        let header_name = HeaderName::from_bytes(name.as_bytes())
+            .with_context(|| format!("Invalid MCP header name: {}", name))?;
+        let mut header_value = HeaderValue::from_str(value)
+            .with_context(|| format!("Invalid value for MCP header: {}", name))?;
+        header_value.set_sensitive(true);
+        if is_sensitive_header(name) {
+            gewu_core::redaction::register_secret(value.clone());
+        }
+        headers.insert(header_name, header_value);
+    }
+    Ok(headers)
+}
+
+fn with_accept(headers: &HeaderMap, accept: &'static str) -> HeaderMap {
+    let mut merged = headers.clone();
+    merged
+        .entry(reqwest::header::ACCEPT)
+        .or_insert_with(|| HeaderValue::from_static(accept));
+    merged
+}
+
+fn post_headers(headers: &HeaderMap) -> HeaderMap {
+    let mut merged = with_accept(headers, "application/json, text/event-stream");
+    merged
+        .entry(reqwest::header::CONTENT_TYPE)
+        .or_insert_with(|| HeaderValue::from_static("application/json"));
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sse_config(url: String, headers: &[(&str, &str)]) -> McpServerConfig {
+        McpServerConfig::Sse {
+            url,
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn applies_headers_to_probe_and_post() {
+        let mut server = mockito::Server::new_async().await;
+        let key = "mcp-header-secret-0123456789";
+        let probe = server
+            .mock("GET", "/mcp")
+            .match_header("x-api-key", key)
+            .with_status(405)
+            .create_async()
+            .await;
+        let result_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "content": [{ "type": "text", "text": "ok" }] }
+        });
+        let post = server
+            .mock("POST", "/mcp")
+            .match_header("x-api-key", key)
+            .match_header("content-type", "application/json")
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body(format!("event: message\ndata: {result_body}\n\n"))
+            .create_async()
+            .await;
+
+        let config = sse_config(format!("{}/mcp", server.url()), &[("x-api-key", key)]);
+        let client = McpClient::connect(&config).await.unwrap();
+        let output = client.call_tool("echo", json!({})).await.unwrap();
+
+        probe.assert_async().await;
+        post.assert_async().await;
+        assert_eq!(output, "ok");
+        assert!(
+            !gewu_core::redaction::redact_text(&format!("x-api-key: {key}")).contains(key),
+            "configured credential must be registered for redaction"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_header_value_is_rejected_without_echo() {
+        let config = sse_config(
+            "http://127.0.0.1:9/mcp".to_string(),
+            &[("x-api-key", "bad\nvalue-secret")],
+        );
+
+        let error = match McpClient::connect(&config).await {
+            Ok(_) => panic!("expected invalid header value to fail"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("x-api-key"));
+        assert!(!error.contains("value-secret"));
     }
 }

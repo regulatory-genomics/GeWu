@@ -244,6 +244,7 @@ If both `.json` and `.jsonc` exist in the same location, `.json` takes precedenc
 - `OPENAI_API_KEY`
 - `OPENAI_BASE_URL`
 - `OPENAI_MODEL`
+- `EXA_API_KEY` (optional) — Exa credential for the built-in `websearch` tool, sent as the `x-api-key` header. Without it, `websearch` uses Exa's shared keyless endpoint and free allowance.
 
 **Example `config.json`:**
 
@@ -260,6 +261,19 @@ If both `.json` and `.jsonc` exist in the same location, `.json` takes precedenc
     "filesystem": {
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"]
+    }
+  }
+}
+```
+
+**Remote MCP servers:** a server configured with `url` is tried as an SSE endpoint and falls back to JSON-RPC over HTTP POST. Set optional `headers` to authenticate; they are sent on every request, redacted from logs and debug output, and never need to be placed in the URL.
+
+```jsonc
+{
+  "mcpServers": {
+    "exa": {
+      "url": "https://mcp.exa.ai/mcp",
+      "headers": { "x-api-key": "your-exa-api-key" }
     }
   }
 }

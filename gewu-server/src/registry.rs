@@ -695,7 +695,7 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
                     working_directory: working_directory.clone(),
                 }),
                 Box::new(WebFetchTool),
-                Box::new(WebSearchTool),
+                Box::new(WebSearchTool::from_env()),
                 Box::new(TodoWriteTool),
             ]
         }
@@ -717,7 +717,7 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
                     working_directory: working_directory.clone(),
                 }),
                 Box::new(WebFetchTool),
-                Box::new(WebSearchTool),
+                Box::new(WebSearchTool::from_env()),
             ]
         }
         _ => {

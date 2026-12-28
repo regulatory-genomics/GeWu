@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::fmt;
 
 // JSON-RPC 2.0 Base Types
 
@@ -160,10 +162,10 @@ pub enum ToolContent {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct McpConfig {
     #[serde(rename = "mcpServers")]
-    pub mcp_servers: std::collections::HashMap<String, McpServerConfig>,
+    pub mcp_servers: HashMap<String, McpServerConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum McpServerConfig {
     Stdio {
@@ -171,9 +173,105 @@ pub enum McpServerConfig {
         #[serde(default)]
         args: Vec<String>,
         #[serde(default)]
-        env: std::collections::HashMap<String, String>,
+        env: HashMap<String, String>,
     },
     Sse {
         url: String,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        headers: HashMap<String, String>,
     },
+}
+
+struct RedactedHeaders<'a>(&'a HashMap<String, String>);
+
+impl fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut keys: Vec<&String> = self.0.keys().collect();
+        keys.sort();
+        let mut map = f.debug_map();
+        for key in keys {
+            map.entry(key, &"[redacted]");
+        }
+        map.finish()
+    }
+}
+
+impl fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stdio { command, args, env } => f
+                .debug_struct("Stdio")
+                .field("command", command)
+                .field("args", args)
+                .field("env", env)
+                .finish(),
+            Self::Sse { url, headers } => f
+                .debug_struct("Sse")
+                .field("url", url)
+                .field("headers", &RedactedHeaders(headers))
+                .finish(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sse_config_keeps_headers() {
+        let config: McpServerConfig = serde_json::from_value(json!({
+            "url": "https://example.com/mcp",
+            "headers": { "x-api-key": "secret-value" }
+        }))
+        .unwrap();
+
+        match config {
+            McpServerConfig::Sse { url, headers } => {
+                assert_eq!(url, "https://example.com/mcp");
+                assert_eq!(
+                    headers.get("x-api-key").map(String::as_str),
+                    Some("secret-value")
+                );
+            }
+            other => panic!("expected Sse config, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sse_headers_default_to_empty() {
+        let config: McpServerConfig =
+            serde_json::from_value(json!({ "url": "https://example.com/mcp" })).unwrap();
+
+        match config {
+            McpServerConfig::Sse { headers, .. } => assert!(headers.is_empty()),
+            other => panic!("expected Sse config, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stdio_config_still_parses() {
+        let config: McpServerConfig = serde_json::from_value(json!({
+            "command": "npx",
+            "args": ["-y", "server"],
+            "env": { "A": "B" }
+        }))
+        .unwrap();
+
+        assert!(matches!(config, McpServerConfig::Stdio { .. }));
+    }
+
+    #[test]
+    fn debug_redacts_header_values() {
+        let config = McpServerConfig::Sse {
+            url: "https://example.com/mcp".to_string(),
+            headers: HashMap::from([("x-api-key".to_string(), "secret-value".to_string())]),
+        };
+
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("secret-value"));
+        assert!(debug.contains("x-api-key"));
+        assert!(debug.contains("[redacted]"));
+    }
 }
