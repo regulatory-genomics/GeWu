@@ -332,6 +332,45 @@ async fn cold_http_publication_loads_real_skill_and_preserves_old_prepared_versi
 
 #[tokio::test]
 #[ignore = "Requires the external Artifact Hub Python publisher; run explicitly"]
+async fn signed_index_replay_cannot_replace_a_newer_cached_snapshot() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use gewu_server::{packages::ContentMarketplace, plugins::marketplace::MarketplaceRepository};
+
+    let market = Market::new().await;
+    market.publish("1.0.0");
+    let config = market.config();
+    let client = ContentMarketplace::new(
+        MarketplaceRepository {
+            id: config.id,
+            key_id: config.key_id,
+            public_key: STANDARD.decode(config.public_key_b64).unwrap(),
+            index_url: config.index_url,
+            signature_url: config.signature_url,
+        },
+        market.root.path().join("replay-cache"),
+    );
+    let public = market.root.path().join("public");
+    let previous = ["index.v1.json", "index.v1.json.sig"].map(|name| {
+        let path = public.join(name);
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    let first = client.refresh_content().await.unwrap();
+    market.publish("1.1.0");
+    let current = client.refresh_content().await.unwrap();
+    assert_ne!(first.generated_at, current.generated_at);
+    for (path, bytes) in previous {
+        std::fs::write(path, bytes).unwrap();
+    }
+    let error = client.refresh_content().await.unwrap_err();
+    assert!(error.to_string().contains("backwards"), "{error}");
+    let cached = client.load_cached_content(&current.generated_at).unwrap();
+    assert_eq!(cached.generated_at, current.generated_at);
+    assert_eq!(cached.releases, current.releases);
+}
+
+#[tokio::test]
+#[ignore = "Requires the external Artifact Hub Python publisher; run explicitly"]
 async fn invalid_signature_and_corrupt_archive_fail_closed_then_retry_recovers() {
     let market = Market::new().await;
     market.publish("1.0.0");
