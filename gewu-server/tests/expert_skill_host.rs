@@ -1,4 +1,4 @@
-//! Consume the real Skill Hub publisher over HTTP, never pre-seeded caches.
+//! Consume the real Artifact Hub publisher over HTTP, never pre-seeded caches.
 use async_trait::async_trait;
 use axum::{Router, extract::State, http::StatusCode, routing::get};
 use futures::stream::{self, BoxStream};
@@ -83,10 +83,7 @@ impl Market {
                 .arg(self.root.path())
                 .arg(&self.base)
                 .arg(version)
-                .env(
-                    "PYTHONPATH",
-                    std::env::var("SKM_PUBLISH_ROOT").expect("Set SKM_PUBLISH_ROOT"),
-                )
+                .env_remove("PYTHONPATH")
                 .output()
                 .unwrap();
         assert!(
@@ -244,7 +241,7 @@ async fn load_skill(root: &Path, workspace: &Path, catalog: Arc<ExpertCatalog>, 
 }
 
 #[tokio::test]
-#[ignore = "Requires the external Skill Hub Python publisher; run explicitly"]
+#[ignore = "Requires the external Artifact Hub Python publisher; run explicitly"]
 async fn cold_http_publication_loads_real_skill_and_preserves_old_prepared_versions() {
     let market = Market::new().await;
     market.publish("1.0.0");
@@ -334,7 +331,7 @@ async fn cold_http_publication_loads_real_skill_and_preserves_old_prepared_versi
 }
 
 #[tokio::test]
-#[ignore = "Requires the external Skill Hub Python publisher; run explicitly"]
+#[ignore = "Requires the external Artifact Hub Python publisher; run explicitly"]
 async fn invalid_signature_and_corrupt_archive_fail_closed_then_retry_recovers() {
     let market = Market::new().await;
     market.publish("1.0.0");
@@ -431,7 +428,7 @@ async fn invalid_signature_and_corrupt_archive_fail_closed_then_retry_recovers()
 }
 
 #[tokio::test]
-#[ignore = "Requires Skill Hub publisher and the Expert content checkout; run explicitly"]
+#[ignore = "Requires Artifact Hub publisher and the Expert content checkout; run explicitly"]
 async fn real_rna_skill_closure_prepares_from_hub_without_source_mappings() {
     let market = Market::new().await;
     let expert_root = PathBuf::from(std::env::var("SKM_EXPERT_ROOT").expect("Set SKM_EXPERT_ROOT"));
@@ -451,7 +448,7 @@ async fn real_rna_skill_closure_prepares_from_hub_without_source_mappings() {
         .arg(market.root.path().join("public"))
         .arg("--base-url")
         .arg(&market.base)
-        .env("PYTHONPATH", std::env::var("SKM_PUBLISH_ROOT").unwrap())
+        .env_remove("PYTHONPATH")
         .output()
         .unwrap();
     assert!(
@@ -466,13 +463,13 @@ async fn real_rna_skill_closure_prepares_from_hub_without_source_mappings() {
     let prepared = catalog
         .ensure(
             &workspace,
-            Some("gewu/rna@1.0.0"),
+            Some("gewu/rna@0.12.1"),
             None,
             &Default::default(),
         )
         .await
         .unwrap();
-    assert_eq!(prepared.expert.pin.reference, "gewu/rna@1.0.0");
+    assert_eq!(prepared.expert.pin.reference, "gewu/rna@0.12.1");
     assert_eq!(prepared.expert.skills.len(), 7);
     assert!(
         prepared

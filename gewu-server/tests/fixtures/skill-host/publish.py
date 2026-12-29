@@ -6,7 +6,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from skm_publish.store import publish
+from artifact_hub import publish
 
 
 def pin(directory):
@@ -35,7 +35,7 @@ skill = source / "method"
 expert = source / "reader"
 expert.mkdir(exist_ok=True)
 (expert / "expert.yaml").write_text(
-    "schema_version: 1\nid: test/reader\nversion: 0.1.0\ndescription: Hosted reader\n"
+    f"schema_version: 1\nid: test/reader\nversion: {version}\ndescription: Hosted reader\n"
     "base: agent\ninstructions: instructions.md\nnative_tools: [skill, read_file]\n"
     f"skills:\n  comparative: {{ref: 'local:{pin(skill)}', required: true}}\n")
 (expert / "instructions.md").write_text("Load the method and read its companion.")
