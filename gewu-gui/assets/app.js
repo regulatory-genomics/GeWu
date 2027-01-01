@@ -169,7 +169,6 @@ import {mountChat} from '/chat-ui/chat.js';
     el.app.classList.toggle("sidebar-collapsed", !open);
     el.filesExpand.setAttribute("aria-expanded", String(open));
     el.filesExpand.setAttribute("aria-label", open ? "Hide files" : "Show files");
-    el.filesExpand.title = open ? "Hide files (Ctrl+B)" : "Show files (Ctrl+B)";
     if (open && !narrowScreen()) setPanelWidth(loadPanelWidth(), false);
     if (!remember) return;
     try {

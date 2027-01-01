@@ -3,6 +3,64 @@ import {DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
 import {startFixture, openPreview, reply} from './fixtures.mjs';
 
+test('floating panel controls mirror one another', async ({page}) => {
+  const fixture = await startFixture({disabled:true});
+  try {
+    await page.setViewportSize({width:1440,height:900});
+    await page.goto(fixture.url);
+    await expect(page.locator('#transcript')).toContainText('connected');
+    await page.locator('[data-sessions-collapse]').click();
+    await expect(page.locator('#sessions-expand')).toBeVisible();
+    await expect(page.locator('#files-expand')).toBeVisible();
+    await page.evaluate(() => Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => {}))));
+    const geometry = () => page.evaluate(() => {
+      const rect = selector => {
+        const box = document.querySelector(selector).getBoundingClientRect();
+        return {left:box.left,right:box.right,top:box.top,width:box.width,height:box.height};
+      };
+      const icon = selector => {
+        const box = document.querySelector(`${selector} svg`).getBoundingClientRect();
+        return {x:box.x+box.width/2,y:box.y+box.height/2,width:box.width,height:box.height};
+      };
+      return {left:rect('#sessions-expand'),right:rect('#files-expand'),leftIcon:icon('#sessions-expand'),rightIcon:icon('#files-expand'),viewport:window.innerWidth};
+    });
+    const before = await geometry();
+    expect(before.left.width).toBe(28);
+    expect(before.left.height).toBe(28);
+    expect(before.right.width).toBe(before.left.width);
+    expect(before.right.height).toBe(before.left.height);
+    expect(before.right.top).toBe(before.left.top);
+    expect(before.left.left).toBe(8);
+    expect(before.right.right).toBe(before.viewport-8);
+    expect(before.leftIcon.y).toBe(before.rightIcon.y);
+    expect(before.leftIcon.x+before.rightIcon.x).toBe(before.viewport);
+    expect(before.leftIcon.width).toBe(20);
+    expect(before.rightIcon.width).toBe(before.leftIcon.width);
+    expect(before.rightIcon.height).toBe(before.leftIcon.height);
+    const rightBorder = await page.locator('#files-expand').evaluate(node => getComputedStyle(node).borderTopWidth);
+    expect(rightBorder).toBe('0px');
+    await page.locator('#sessions-expand').hover();
+    expect(await geometry()).toEqual(before);
+    const hoverColors = async selector => {
+      await page.locator(selector).hover();
+      await page.evaluate(() => Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => {}))));
+      return page.locator(selector).evaluate(node => {
+        const style = getComputedStyle(node);
+        return {color:style.color,background:style.backgroundColor};
+      });
+    };
+    expect(await hoverColors('#files-expand')).toEqual(await hoverColors('#sessions-expand'));
+    await expect(page.locator('#files-expand .floating-tip')).toHaveCount(0);
+    await page.locator('#sessions-expand').click();
+    await page.locator('#files-expand').click();
+    for (const selector of ['[data-sessions-collapse] svg', '[data-sidebar-collapse] svg']) {
+      const size = await page.locator(selector).evaluate(node => node.getBoundingClientRect().width);
+      expect(size).toBeCloseTo(20, 3);
+    }
+    expect(await hoverColors('[data-sidebar-collapse]')).toEqual(await hoverColors('[data-sessions-collapse]'));
+  } finally { await fixture.close(); }
+});
+
 test('reopening either sidebar preserves room for the conversation', async ({page}) => {
   const fixture = await startFixture({disabled:true});
   const column = () => page.locator('.workspace').evaluate(node => Number.parseFloat(getComputedStyle(node).gridTemplateColumns.split(' ')[1]));

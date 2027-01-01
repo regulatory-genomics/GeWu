@@ -324,115 +324,71 @@ body {
 
 /* -- floating sidebar controls ----------------------------------------- */
 
-.floating-right {
-  position: absolute;
-  top: 4px;
-  right: 8px;
-  z-index: 6;
-}
-
+.floating-right,
 .floating-brand-toggle {
   position: absolute;
   top: 16px;
-  left: 8px;
-  z-index: 7;
-  display: flex;
-  align-items: center;
-  gap: 8px;
+  z-index: 6;
+  display: grid;
+  place-items: center;
+  width: 28px;
   height: 28px;
-  padding: 0 7px;
-  border: 1px solid transparent;
+  padding: 0;
+  border: 0;
   border-radius: 8px;
   background: transparent;
   color: var(--text-dim);
   cursor: pointer;
   transition:
     background 0.15s var(--ease),
-    border-color 0.15s var(--ease),
     color 0.15s var(--ease),
     opacity 0.16s var(--ease),
     visibility 0s linear 0s;
 }
 
+.floating-right { right: 8px; }
+.floating-brand-toggle { left: 8px; }
+
 .floating-brand-toggle:hover,
-.floating-brand-toggle:focus-visible {
-  border-color: var(--line);
-  background: var(--bg-hover);
+.floating-toggle:hover {
   color: var(--text);
+  background: var(--bg-hover);
 }
 
-.floating-brand-mark {
+.floating-brand-toggle:focus-visible,
+.floating-toggle:focus-visible {
+  color: var(--text);
+  background: var(--bg-hover);
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.floating-panel-icon {
+  display: block;
+  flex: 0 0 auto;
   width: 20px;
   height: 20px;
-  font-size: 20px;
-}
-
-.floating-menu-icon {
-  display: grid;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  opacity: 0;
-  transform: translateX(-4px);
-  transition: opacity 0.14s var(--ease), transform 0.18s var(--ease);
-}
-
-.floating-menu-icon svg {
-  width: 18px;
-  height: 18px;
 }
 
 .floating-tip {
+  position: absolute;
+  top: 50%;
+  left: calc(100% + 4px);
   max-width: 0;
   overflow: hidden;
   opacity: 0;
   color: var(--text-dim);
   white-space: nowrap;
   font: 13px var(--sans);
+  transform: translateY(-50%);
+  pointer-events: none;
   transition: max-width 0.2s var(--ease), opacity 0.14s var(--ease);
-}
-
-.floating-brand-toggle:hover .floating-menu-icon,
-.floating-brand-toggle:focus-visible .floating-menu-icon {
-  opacity: 1;
-  transform: none;
 }
 
 .floating-brand-toggle:hover .floating-tip,
 .floating-brand-toggle:focus-visible .floating-tip {
   max-width: 120px;
   opacity: 1;
-}
-
-.floating-toggle {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius);
-  background: var(--bg-panel);
-  color: var(--text-dim);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
-  cursor: pointer;
-  transition:
-    background 0.15s var(--ease),
-    border-color 0.15s var(--ease),
-    color 0.15s var(--ease),
-    opacity 0.16s var(--ease),
-    visibility 0s linear 0s;
-}
-
-.floating-toggle svg {
-  width: 16px;
-  height: 16px;
-}
-
-.floating-toggle:hover {
-  color: var(--accent);
-  border-color: var(--accent-dim);
-  background: var(--accent-soft);
 }
 
 .app:not(.sessions-collapsed) .floating-brand-toggle {
@@ -2104,8 +2060,8 @@ body {
 }
 
 .session-collapse svg {
-  width: 17px;
-  height: 17px;
+  width: 20px;
+  height: 20px;
 }
 
 .session-primary-actions {
@@ -2546,7 +2502,7 @@ body {
 
 .sidebar-head .sidebar-collapse:hover {
   background: var(--bg-hover);
-  color: var(--accent);
+  color: var(--text);
 }
 
 .sidebar-head .sidebar-collapse:focus-visible {
@@ -2555,8 +2511,8 @@ body {
 }
 
 .sidebar-head .sidebar-collapse svg {
-  width: 17px;
-  height: 17px;
+  width: 20px;
+  height: 20px;
 }
 
 .sidebar-panel[hidden] {
