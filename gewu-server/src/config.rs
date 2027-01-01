@@ -202,6 +202,9 @@ pub struct Config {
     /// may narrow it with their own `sandbox`. Absent leaves tools unscoped.
     #[serde(default)]
     pub sandbox: Option<SandboxConfig>,
+    /// Lab-specific settings; the server accepts and ignores this section.
+    #[serde(default)]
+    pub lab: Option<serde_json::Value>,
     #[serde(rename = "mcpServers", default)]
     pub mcp_servers: std::collections::HashMap<String, McpServerConfig>,
     #[serde(default)]
@@ -688,6 +691,17 @@ mod tests {
     fn sandbox_defaults_to_none() {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert!(config.sandbox.is_none());
+    }
+
+    #[test]
+    fn lab_section_is_optional_and_accepts_lab_settings() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert!(config.lab.is_none());
+        let config: Config = serde_json::from_str(
+            r#"{"lab":{"sandbox":{"read":["/opt/tools"],"path":["/opt/tools/bin"],"env":{"TOOL_HOME":"/opt/tools"}}}}"#,
+        )
+        .unwrap();
+        assert!(config.lab.is_some());
     }
 
     #[test]
